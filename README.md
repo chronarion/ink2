@@ -88,8 +88,8 @@ warm-up. Boots differ by 2-4%.
   GB300 reads them in place over NVLink-C2C. For every decode step, the rows routed to the RTX's experts go to it
   through pinned host memory; the RTX computes them while the GB300 computes its own experts and the Grace-resident
   ones; one combine adds the three. One kernel routes each token once for all three places (the router, its top 8
-  experts, the GPU parts' layouts and the RTX's hand-off). Prompts (long calls) do not use the RTX: they read the
-  Grace-resident copies of those experts instead.
+  experts, the GPU parts' layouts and the RTX's hand-off), for calls of up to 32 tokens. Prompts (long calls) do not
+  use the RTX: they read the Grace-resident copies of those experts instead.
 - **The 3-bit copies.** They follow brandonmusic's TR3v4 recipe for 3-bit trellis quantization (the EXL3 format of
   ExLlamaV3, based on QTIP): randomized Hadamard rotations, per-expert channel orderings and scales, error-feedback
   rounding against each expert's own captured inputs, with the down projection calibrated on the quantized gate and
@@ -117,6 +117,21 @@ warm-up. Boots differ by 2-4%.
   whose order does not matter, so the same call gives the same result bit for bit.
 - **Faster prompt reading.** vLLM's preview image sends all prompt attention on this GPU through a slower fallback
   kernel; here it uses the faster kernel, which halves the time to read a 128K-token prompt.
+- **Small kernels that start cold.** Between two layers about a hundred other kernels run and stream gigabytes of
+  weights, so each small kernel starts with its own program out of the GPU's caches, and a long program then runs
+  several times slower than in isolation. The routing kernel was rebuilt around this: its three jobs per token (the
+  GPU-memory experts, the Grace-resident experts and the RTX's hand-off) run side by side on one shared, shorter
+  program, and the state it needs loads while the previous kernel finishes. It now also covers calls of 17-32 tokens
+  (16 requests with one draft each), which before took three separate routing launches.
+- **Starting the next kernel early.** Every decode kernel here may start before the previous one has finished and
+  wait at the point where it needs its result, but only if the previous kernel allows it. Three small kernels of the
+  image (two before the attention and MoE inputs, one before the attention's output projection) and the combine now
+  allow it, so the next kernel's preparation, such as loading the first part of its weights, overlaps them. The
+  outputs are unchanged bit for bit.
+- **8-bit attention input projection (fast profile).** The attention's input projection, the largest weight matrix
+  of each layer (140 MB in 16 bits), is converted to 8 bits (FP8) when the model loads and computed with cuBLAS. Each
+  token reads half the bytes, the 3.3 GB saved go to the KV cache, and the next-token distributions move by about
+  0.0002 in KL divergence (within the measurement's noise, see [Output quality](#output-quality)).
 
 ## Output quality
 
@@ -208,6 +223,8 @@ mean log-likelihood.
   Model Decoding with Speculative Sampling](https://arxiv.org/abs/2302.01318); [DSpark: Confidence-Scheduled
   Speculative Decoding with Semi-Autoregressive Generation](https://arxiv.org/abs/2607.05147); draft length per batch
   size as in TurboSpec (Liu et al., [arXiv:2406.14066](https://arxiv.org/abs/2406.14066)).
+- **8-bit attention projection**: the E4M3 format of Micikevicius et al., [FP8 Formats for Deep
+  Learning](https://arxiv.org/abs/2209.05433), computed with cuBLAS through FlashInfer.
 - **Local Inference Lab**'s llm-inference-bench (lil-bench) for the benchmark protocol.
 
 ## Layout
@@ -244,7 +261,9 @@ checks and benchmarks. The fast profile's weights and placement are on Hugging F
 | `INK2_FA4` | all | prompt attention kernel: `all` (fast kernel everywhere), `window` (sliding-window layers only), `none` (vLLM's choice) |
 | `INK2_COUNT` | (off) | path: write routing counts of generated tokens there every 30 s (to build a placement) |
 | `INK2_GRACE`, `INK2_GRACE_INT4`, `INK2_GRACE_MIN_T`, `INK2_GRACE_THREADS`, `INK2_GRACE_CORE0`, `INK2_GRACE_TIMEOUT_MS` | (off) | experimental: the least used experts computed on the Grace cores (see `ink2/graceband.py`) |
-| `INK2_ROUTE3` | 1 | the one routing kernel for calls of up to 16 tokens (0: a route per place, as before) |
+| `INK2_ROUTE3` | 1 | the one routing kernel for calls of up to 32 tokens (0: a route per place, as before) |
+| `INK2_PDL` | 1 | small kernels let the next kernel start early (0: off; the outputs are the same either way) |
+| `INK2_QKVR_FP8` | fast: 1, standard: 0 | the attention's input projection in 8 bits (FP8), converted at load |
 | `INK2_DEBUG` | 0 | 1: checks after every MoE stage outside CUDA graphs (names the stage of a GPU fault) |
 | `INK2_PROF_STEPS` | (off) | `start:stop`: cudaProfilerStart / Stop around those decode steps (development) |
 
@@ -260,6 +279,8 @@ checks and benchmarks. The fast profile's weights and placement are on Hugging F
 | `ink2/band.py` | the RTX's part: its experts, the pinned hand-off slot, the send and stage kernels |
 | `ink2/route3.py` | one routing kernel for a decode call: the GPU parts' layouts and the RTX's hand-off from one top 8 |
 | `ink2/combine2.py` | one combine kernel over all parts (and the counts) |
+| `ink2/pdl.py` | lets three of the image's small kernels start their successor early |
+| `ink2/qkvr8.py` | the 8-bit attention input projection (fast profile) |
 | `ink2/follow.py` | the expert set that follows the text: rates, the swap rule, the ledger |
 | `ink2/attn.py` | the prompt-attention kernel choice |
 | `ink2/graceband.py`, `cpuband/` | experimental: the least used experts on the Grace cores |

@@ -3,16 +3,23 @@ Each token's TOPK slots are summed in fp32 in slot (selection) order, taking a s
 expert, and rounded once, so the output is independent of the placement. With a counter (Acc, int64 [E] by position)
 the kernel also counts the rows routed to each expert: the expert of a layout row is the expert of its tile
 (tiles[row // TILE]); part A holds positions [0, NA), part B [NA, E). One program per token counts (column block 0)."""
+import os
+
 import torch
 
 from vllm.triton_utils import tl, triton
+
+# INK2_PDL (default 1, ink2/pdl.py): the next kernel may launch as soon as this one starts (it still waits for its completion)
+_PDL = os.environ.get("INK2_PDL", "1") == "1"
 
 
 @triton.jit
 def _combine2_kernel(DownA, SrcA, TilesA, DownB, SrcB, TilesB, Out, Acc, Extra, Extra2,
                      H: tl.constexpr, TOPK: tl.constexpr, BLOCK: tl.constexpr,
                      TILE: tl.constexpr, NA: tl.constexpr, COUNT: tl.constexpr, EXTRA: tl.constexpr,
-                     EXTRA2: tl.constexpr):
+                     EXTRA2: tl.constexpr, TRIGGER: tl.constexpr):
+    if TRIGGER:
+        tl.extra.cuda.gdc_launch_dependents()
     tl.extra.cuda.gdc_wait()
     token = tl.program_id(0).to(tl.int64)
     block = tl.program_id(1)
@@ -51,5 +58,6 @@ def combine2(down_a, src_a, tiles_a, down_b, src_b, tiles_b, topk, out_dtype, ti
     assert acc is None or (acc.dtype == torch.int64 and acc.is_contiguous())
     _combine2_kernel[(tokens, hidden // block)](down_a, src_a, tiles_a, down_b, src_b, tiles_b, out, acc, extra,
                                                 extra2, hidden, topk, block, tile, n_a, acc is not None,
-                                                extra is not None, extra2 is not None, num_warps=2, launch_pdl=True)
+                                                extra is not None, extra2 is not None, _PDL, num_warps=2,
+                                                launch_pdl=True)
     return out

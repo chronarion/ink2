@@ -84,8 +84,8 @@ _BAND_MIN_T = int(os.environ.get("INK2_BAND_MIN_T", "1"))
 # it): every distinct count compiles again for every graph size. The route state and the plan use the count rounded
 # up to a block of 64; the expert bounds stay exact, so the extra experts never get rows.
 _PAD = int(os.environ.get("INK2_PAD", "64"))
-# INK2_ROUTE3 (default 1; 0: the three routes): band calls of up to 16 tokens route once (ink2/route3.py: the hot and tail layouts and the band slot
-# from one router GEMV and top-k) instead of three route launches and the band's send
+# INK2_ROUTE3 (default 1; 0: the three routes): band calls of up to 32 tokens route once (ink2/route3.py: the hot and
+# tail layouts and the band slot from one router GEMV and top-k) instead of three route launches and the band's send
 _ROUTE3 = os.environ.get("INK2_ROUTE3", "1") == "1"
 
 
@@ -516,8 +516,10 @@ def install():
         finally:
             _model.Inkling2MoE = orig_moe
     _model.Inkling2DecoderLayer.__init__ = __init__
-    from ink2 import attn, debug, follow, graceband
+    from ink2 import attn, debug, follow, graceband, pdl, qkvr8
     attn.install()
+    pdl.install()
+    qkvr8.install()
     follow.install_runner_hook()
     graceband.install_runner_check()
     debug.install_profiler_steps()

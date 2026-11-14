@@ -23,6 +23,8 @@ if [ "$PROFILE" = fast ]; then
   FAST_DIR=$(cd "$FAST_DIR" && pwd)
   DOCKER_EXTRA="${DOCKER_EXTRA:-} -v $FAST_DIR:$FAST_DIR:ro"
   export INK2_BAND=${INK2_BAND:-$FAST_DIR/band} INK2_EXPERT_OVERRIDE=${INK2_EXPERT_OVERRIDE:-$FAST_DIR/gptq40}
+  # the attention's input projection in FP8 (ink2/qkvr8.py: KLD +0.0002, frees 3.3 GB for the KV cache); 0 keeps bf16
+  export INK2_QKVR_FP8=${INK2_QKVR_FP8:-1}
   # DSpark (the draft model in the checkpoint) is on: 3 drafts at 1 request, 1 at 2-16, none above (quick lil cells, 11-14:
   # 197 / 723 / 995 vs 181 / 619 / 945 with 2 / 1 (2-4) / 0); its placement leaves GPU memory for the drafter.
   # SPEC= (empty) turns it off; while it is on, vLLM refuses min_p and logit_bias.
