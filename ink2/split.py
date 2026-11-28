@@ -442,10 +442,18 @@ class SplitMoE(nn.Module):
         if _ROUTE3 and not _gb.ENABLE:
             from ink2 import route3 as _r3
             if T <= _r3.MAX_TOKENS:
-                (ra, qa, pa), (rc, qc, pc) = _r3.route3(x, self.gate, ex.hot, ex.tail, b, is_padding)
+                from ink2 import band as _band
+                early = _band.EARLY and b.band.gsu is not None
+                if early:       # the rows to the slot now: the RTX stages and rotates them while route3 runs
+                    side.wait_stream(main)
+                    with torch.cuda.stream(side):
+                        _band.copy_rows(x, b.x_g[:T])
+                        b.ev_x.record(side)
+                    b.run_x(T)
+                (ra, qa, pa), (rc, qc, pc) = _r3.route3(x, self.gate, ex.hot, ex.tail, b, is_padding, write_x=not early)
                 b.ev_go.record(main)                                # the band slot is written
                 _dbg.sync(f"route3, layer {ex.layer_id} T={T}")
-                b.run(T)
+                b.run(T, early=early)
                 if _TAIL_MAIN:                                      # the tail after the hot part, one stream
                     hot = ex.hot.compute(ra, qa, pa)
                     tail = ex.tail.compute(rc, qc, pc)
@@ -523,8 +531,9 @@ def install():
         finally:
             _model.Inkling2MoE = orig_moe
     _model.Inkling2DecoderLayer.__init__ = __init__
-    from ink2 import attn, convmix, convstate, debug, follow, graceband, pdl, qkvr8
+    from ink2 import attn, convmix, convstate, debug, draft8, follow, graceband, pdl, qkvr8
     convmix.install()
+    draft8.install()
     convstate.install()                  # before pdl.install() (ink2/convstate.py)
     attn.install()
     pdl.install()

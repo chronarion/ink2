@@ -72,14 +72,16 @@ class Band:
         self.empty = torch.empty(0, dtype=torch.int32, device=dev)
         self.empty_h = torch.empty(0, dtype=torch.float16, device=dev)
 
-    def forward(self, x, ids, gam, out=None, rows=None, round_bf16=False):
-        """rows: optional int32 [1] device word with the live row count (<= x.shape[0]): one CUDA graph for every count"""
+    def forward(self, x, ids, gam, out=None, rows=None, round_bf16=False, stages=31, rot_all=False):
+        """rows: optional int32 [1] device word with the live row count (<= x.shape[0]): one CUDA graph for every count;
+        stages: the kernels to launch (bits: 1 rot, 2 a, 4 act, 8 b, 16 fin); rot_all: rot rotates every row (it then reads
+        no ids: the early band rotates before the routing exists)"""
         if out is None:
             out = torch.empty(x.shape[0], H, dtype=torch.float32, device=self.dev)
         g, u, d = self.tabs[0:3], self.tabs[3:6], self.tabs[6:9]
         self.m.forward(x, ids, gam, self.nb, self.kbits, self.kmax, *g, *u, *d,
                        self.gsu if self.gsu is not None else self.empty_h, self.dsv if self.dsv is not None else self.empty_h,
-                       *self.scr, out, self.empty if rows is None else rows, round_bf16)
+                       *self.scr, out, self.empty if rows is None else rows, round_bf16, int(stages), bool(rot_all))
         return out
 
     __call__ = forward

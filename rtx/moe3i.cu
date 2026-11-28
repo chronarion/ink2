@@ -361,7 +361,7 @@ __device__ __forceinline__ int unit_at(const Plan& pl, int c)
 // rot: xr = fp16(H128(x * suh)) and the chunks' sums. Shared gate / up vector: warp job = (row with a band pick,
 // 128-chunk), once for both projections. Per-expert vectors: warp job = (pick, projection, 128-chunk).
 __global__ void __launch_bounds__(NT) moe3i_rot_kernel(const __nv_bfloat16* __restrict__ x, const int* __restrict__ ids,
-    const int* rows_dev, int rmax, int nb, Tabs tb, Scr sc)
+    const int* rows_dev, int rmax, int nb, Tabs tb, Scr sc, int rot_all)
 {
     __shared__ Plan pl;
     pdl_wait();                                            // x / ids written, the previous call's fin done
@@ -389,7 +389,7 @@ __global__ void __launch_bounds__(NT) moe3i_rot_kernel(const __nv_bfloat16* __re
             bool any = false;
             #pragma unroll
             for (int k = 0; k < TOPK; ++k) any |= (unsigned) ids[r * TOPK + k] < (unsigned) nb;
-            if (!any) continue;
+            if (!any && !rot_all) continue;            // rot_all: every row (before the ids exist: early band)
             rotate(x + (size_t) r * H, tb.gsu, c * 128 + lane * 4, sc.xr + (size_t) r * H, sc.xsp + (size_t) r * HC + c);
         }
         return;
@@ -779,7 +779,7 @@ void moe3i_forward(at::Tensor x, at::Tensor ids, at::Tensor gam, int64_t nb, at:
                    at::Tensor gtr, at::Tensor gsu, at::Tensor gsv, at::Tensor utr, at::Tensor usu, at::Tensor usv,
                    at::Tensor dtr, at::Tensor dsu, at::Tensor dsv, at::Tensor sh_su, at::Tensor sh_sv,
                    at::Tensor xr, at::Tensor xsp, at::Tensor gu, at::Tensor ar, at::Tensor asp, at::Tensor ds, at::Tensor out,
-                   at::Tensor rows, bool round_bf16)
+                   at::Tensor rows, bool round_bf16, int64_t stages_arg, bool rot_all)
 {
     const at::cuda::OptionalCUDAGuard guard(x.device());
     cudaStream_t st = at::cuda::getCurrentCUDAStream().stream();
@@ -812,9 +812,11 @@ void moe3i_forward(at::Tensor x, at::Tensor ids, at::Tensor gam, int64_t nb, at:
 #ifndef MOE3I_X_STAGES          // experiment: launch only some kernels (bits: 1 rot, 2 A, 4 act, 8 B, 16 fin), for timing
 #define MOE3I_X_STAGES 31
 #endif
-    constexpr int stages = MOE3I_X_STAGES;
+    const int stages = (int) stages_arg & MOE3I_X_STAGES;   // runtime subset (early band: rot alone, then the rest)
+    TORCH_CHECK(!rot_all || tb.gsu, "moe3i: rot_all needs the layer-shared gate / up vector");
     if (stages & 1)
-        launch_pdl(moe3i_rot_kernel, dim3(g_rot), st, 0, false, (const __nv_bfloat16*) x.data_ptr(), id, rd, R, nb_, tb, sc);
+        launch_pdl(moe3i_rot_kernel, dim3(g_rot), st, 0, false, (const __nv_bfloat16*) x.data_ptr(), id, rd, R, nb_, tb, sc,
+                   (int) rot_all);
     auto streams = [&](bool a) {
         if (kmax <= 3) launch_streams<3>(dim3(sms * 2), st, a, id, rd, R, nb_, tb, sc);
         else if (kmax == 4) launch_streams<4>(dim3(sms * 2), st, a, id, rd, R, nb_, tb, sc);

@@ -30,6 +30,11 @@ ENABLE = bool(DIR)
 MAXR = int(os.environ.get("INK2_BAND_MAX", "64"))
 CHECK = os.environ.get("INK2_BAND_CHECK", "0") == "1"
 _LOG = lambda m: sys.stderr.write(f"INK2_BAND {m}\n")
+# INK2_BAND_EARLY=1 (experiment): the RTX stages and rotates a call's rows while the GB300 still routes them. The rows go
+# to the slot as soon as they exist (a side-stream copy before route3, which then writes only ids and weights), the RTX
+# stages them and runs rot over every row (rot_all: the rotation reads no ids with the layer-shared gate/up vector);
+# after route3 only the ids and weights are staged before a / act / b / fin. Needs the band's shared gate/up vector.
+EARLY = os.environ.get("INK2_BAND_EARLY", "0") == "1"
 HID = 4608
 _STATE = {}
 
@@ -48,16 +53,18 @@ def _rtx():
 
 
 @triton.jit
-def _stage_kernel(XS, XD, IS, ID, GS, GD, T, NX: tl.constexpr, NI: tl.constexpr, BLOCK: tl.constexpr):
+def _stage_kernel(XS, XD, IS, ID, GS, GD, T, NX: tl.constexpr, NI: tl.constexpr, BLOCK: tl.constexpr,
+                  DO_X: tl.constexpr = True, DO_IDS: tl.constexpr = True):
     """RTX: the slot (pinned host memory, read through the RTX's mapping) into RTX memory, by SMs: x rows (bf16 words as
     int16), ids, gammas. M6 measured the copy-engine path +17-24 us per layer slower while the GB300 streams host memory,
     the SM path +1-7 us, and its round trip 11-13 us shorter."""
     pid = tl.program_id(0)
-    nx = T * NX
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    m = offs < nx
-    tl.store(XD + offs, tl.load(XS + offs, m), m)
-    if pid == 0:
+    if DO_X:
+        nx = T * NX
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        m = offs < nx
+        tl.store(XD + offs, tl.load(XS + offs, m), m)
+    if DO_IDS and pid == 0:
         k = tl.arange(0, 512)
         mi = k < T * NI
         tl.store(ID + k, tl.load(IS + k, mi), mi)
@@ -81,6 +88,21 @@ def _send_kernel(X, Src, Gam, Tiles, XH, IdsH, GamH, TILE: tl.constexpr, TOPK: t
         cols = c + tl.arange(0, BLOCK)               # row read 1 KB past x and faulted when x ended a mapped segment)
         m = cols < H
         tl.store(XH + t * H + cols, tl.load(X + t * H + cols, m), m)
+
+
+@triton.jit
+def _copy_rows_kernel(X, XH, n, BLOCK: tl.constexpr):
+    """GB300: a call's bf16 rows (as int16 words) into the pinned slot, by SMs (early band)"""
+    tl.extra.cuda.gdc_wait()
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n
+    tl.store(XH + offs, tl.load(X + offs, m), m)
+
+
+def copy_rows(x, xh):
+    n = x.numel()
+    _copy_rows_kernel[(triton.cdiv(n, 4096),)](x.view(torch.int16), xh.view(torch.int16), n, 4096, num_warps=8,
+                                               launch_pdl=True)
 
 
 class LayerBand:
@@ -114,7 +136,7 @@ class LayerBand:
             self.ids_hr = get_accelerator_view_from_cpu_tensor(self.ids_h)
             self.gam_hr = get_accelerator_view_from_cpu_tensor(self.gam_h)
             self.y_hr = get_accelerator_view_from_cpu_tensor(self.y_h)
-        self.ev_go, self.ev_done = torch.cuda.Event(), torch.cuda.Event()
+        self.ev_go, self.ev_done, self.ev_x = torch.cuda.Event(), torch.cuda.Event(), torch.cuda.Event()
         from vllm.models.inkling2.ops.moe import NUM_COUNTERS
         with torch.cuda.device(gb300):    # the band's own route() state (bounds [H, H + W))
             self.bounds = torch.tensor([H, H + W], dtype=torch.int32, device=gb300)
@@ -127,17 +149,29 @@ class LayerBand:
         _send_kernel[(T,)](x, src, gam, tiles, self.x_g, self.ids_g, self.gam_g, tile, self.topk, HID, 512,
                            num_warps=4)
 
-    def run(self, T):
+    def run_x(self, T):
+        """early band, on the RTX stream after ev_x (the rows are in the slot): stage the rows and rotate every one"""
+        S = _STATE
+        with torch.cuda.device(S["dev"]), torch.cuda.stream(S["stream"]):
+            S["stream"].wait_event(self.ev_x)
+            nx = T * HID
+            _stage_kernel[(triton.cdiv(nx, 4096),)](self.x_hr.view(torch.int16), self.x_r.view(torch.int16),
+                                                   self.ids_hr, self.ids_r, self.gam_hr, self.gam_r, T,
+                                                   HID, self.topk, 4096, DO_X=True, DO_IDS=False, num_warps=8)
+            self.band(self.x_r[:T], self.ids_r[:T], self.gam_r[:T], out=self.y_hr[:T], stages=1, rot_all=True)
+
+    def run(self, T, early=False):
         """on the RTX stream after ev_go: stage the slot into RTX memory (one SM kernel), run the band, which writes its
-        fp32 partial straight into the slot through the RTX's mapping; ev_done after that"""
+        fp32 partial straight into the slot through the RTX's mapping; ev_done after that. early: run_x staged and
+        rotated the rows already; only the ids and weights are staged here"""
         S = _STATE
         with torch.cuda.device(S["dev"]), torch.cuda.stream(S["stream"]):
             S["stream"].wait_event(self.ev_go)
             nx = T * HID
-            _stage_kernel[(triton.cdiv(nx, 4096),)](self.x_hr.view(torch.int16), self.x_r.view(torch.int16),
-                                                   self.ids_hr, self.ids_r, self.gam_hr, self.gam_r, T,
-                                                   HID, self.topk, 4096, num_warps=8)
-            self.band(self.x_r[:T], self.ids_r[:T], self.gam_r[:T], out=self.y_hr[:T])
+            _stage_kernel[(1 if early else triton.cdiv(nx, 4096),)](
+                self.x_hr.view(torch.int16), self.x_r.view(torch.int16), self.ids_hr, self.ids_r, self.gam_hr,
+                self.gam_r, T, HID, self.topk, 4096, DO_X=not early, DO_IDS=True, num_warps=8)
+            self.band(self.x_r[:T], self.ids_r[:T], self.gam_r[:T], out=self.y_hr[:T], stages=30 if early else 31)
             self.ev_done.record(S["stream"])
 
 

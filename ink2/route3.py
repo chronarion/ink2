@@ -27,6 +27,13 @@ from vllm.models.inkling2.ops.trtllm_bmm import expert_plan
 from vllm.triton_utils import tl, tldevice, triton
 
 MAX_TOKENS = 2 * FUSED_ROUTING_MAX_TOKENS     # 32: router row tiles of 32 (BM), token masks of 32 bits
+import os as _os
+# INK2_TOPK_TAU (experiment, lossy; default 0 = off): a token's picks whose sigmoid probability is below TAU times its
+# largest are dropped (at least INK2_TOPK_MIN picks, default 4, are kept, the strongest by probability) and the kept
+# picks' weights are renormalized over the kept set (the image's rule: route_scale * sigmoid / sum of the kept
+# sigmoids). Every part (hot, tail, band) drops the same picks: all three roles compute the same weights.
+TOPK_TAU = float(_os.environ.get("INK2_TOPK_TAU", "0") or 0)
+TOPK_MIN = int(_os.environ.get("INK2_TOPK_MIN", "4") or 4)
 # vLLM's fused route covers 16 rows: its router programs compute one 16-row tile (BM 16). Up to 32 tokens here, with
 # BM 32 (row tiles up to 64 keep tl.dot's mma.sync sequence, so the logits are the same) and a token tile of at least T.
 _EXIT = tl.constexpr(0)        # in the tail part's counters: token programs past the routers' wait
@@ -84,7 +91,9 @@ def _route3_kernel(X, GateWeight, Bias, Partials, Padding,
                    XB, IdsB, GamB, band_lo, band_hi, T, route_scale,
                    H: tl.constexpr, E: tl.constexpr, E_POW2: tl.constexpr, GROUPS: tl.constexpr, TOPK: tl.constexpr,
                    LP2: tl.constexpr, TILE: tl.constexpr, NV: tl.constexpr, HEAD: tl.constexpr, TAIL: tl.constexpr,
-                   BM: tl.constexpr, BN: tl.constexpr, XBLOCK: tl.constexpr):
+                   BM: tl.constexpr, BN: tl.constexpr, XBLOCK: tl.constexpr,
+                   DROP: tl.constexpr = False, TAU: tl.constexpr = 0.0, KMIN: tl.constexpr = 4,
+                   WRITE_X: tl.constexpr = True):
     pid = tl.program_id(0)
     N_TILES: tl.constexpr = (E + BN - 1) // BN
     ROUTERS: tl.constexpr = N_TILES * GROUPS
@@ -129,7 +138,7 @@ def _route3_kernel(X, GateWeight, Bias, Partials, Padding,
             wam = tl.load(WAmax + lanes, lanes < NL, other=0.0)
             den = tl.load(tl.where(tail, WDenC, WDenA))
         tl.extra.cuda.gdc_wait()
-        if band:
+        if band and WRITE_X:                    # (the early band copied the rows to the slot already)
             row = token.to(tl.int64) * H
             for c0 in tl.range(0, H, XBLOCK):
                 cols = c0 + tl.arange(0, XBLOCK)
@@ -141,13 +150,24 @@ def _route3_kernel(X, GateWeight, Bias, Partials, Padding,
         logits, keys, top = _top_keys(Partials, bias, tokens, T, E, E_POW2, GROUPS, TOPK)
         ids = E - (top & 0xFFFF).to(tl.int32)
         local = tl.reshape(_local_experts(ids, lo, hi, padding), (TOPK,))
+        log_probs = _log_sigmoid(_key_values(logits, keys, top))
+        weights = tl.reshape(_routing_weights(log_probs, route_scale, TOPK), (TOPK,))
+        if DROP:
+            lp = tl.reshape(log_probs, (TOPK,))
+            rel = tldevice.exp(lp - tl.max(lp, 0))                       # probability / the token's largest
+            # rank by probability (ties: lower slot first), so at least KMIN picks are kept whatever TAU drops
+            better = (lp[None, :] > lp[:, None]) | ((lp[None, :] == lp[:, None]) &
+                                                     (tl.arange(0, TOPK)[None, :] < tl.arange(0, TOPK)[:, None]))
+            rank = tl.sum(better.to(tl.int32), 1)
+            keep = (rel >= TAU) | (rank < KMIN)
+            kept = tl.where(keep, weights, 0.0)
+            weights = kept * (route_scale / tl.sum(kept, 0))
+            local = tl.where(keep, local, -1)
         if T > 1:
             if role < 2:
                 tl.atomic_or(Masks + local, 1 << token, local >= 0, sem="relaxed")
                 tl.debug_barrier()
                 tl.atomic_add(CountersP + _TOKENS_DONE, 1, sem="release")
-        weights = tl.reshape(_routing_weights(_log_sigmoid(_key_values(logits, keys, top)), route_scale, TOPK),
-                             (TOPK,))
         if band:
             slots = token * TOPK + tl.arange(0, TOPK)
             tl.store(IdsB + slots, local)
@@ -189,7 +209,7 @@ def _outputs(tokens, topk, plan, nvfp4, hidden, device):
     return routing, quantized
 
 
-def route3(x, gate, hot, tail, band, is_padding):
+def route3(x, gate, hot, tail, band, is_padding, write_x=True):
     """x [T, H] bf16, T <= MAX_TOKENS; hot / tail: split.py parts; band: band.py LayerBand (positions [band.H, band.H +
     band.W)). Writes the band slot and returns each GPU part's (routing, quantized, plan) for its compute()."""
     tokens, hidden = x.shape
@@ -217,5 +237,6 @@ def route3(x, gate, hot, tail, band, is_padding):
         H=hidden, E=experts, E_POW2=triton.next_power_of_2(experts), GROUPS=groups, TOPK=topk,
         LP2=triton.next_power_of_2(max(nl_a, nl_c)), TILE=plan_a.tile, NV=hot.nvfp4, HEAD=head, TAIL=hidden - head,
         BM=16 if tokens <= 16 else 32, BN=block_n, XBLOCK=512,
+        DROP=TOPK_TAU > 0, TAU=TOPK_TAU, KMIN=TOPK_MIN, WRITE_X=write_x,
         num_warps=4, num_stages=4, enable_fp_fusion=False, launch_cooperative_grid=True, launch_pdl=True)
     return (ra, qa, plan_a), (rc, qc, plan_c)
