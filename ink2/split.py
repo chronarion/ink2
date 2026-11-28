@@ -73,6 +73,9 @@ def _count_start(device):
 
 # INK2_PARALLEL=1: the Grace part runs on a side stream while the GPU-memory part runs (C2C and HBM reads overlap)
 _PARALLEL = os.environ.get("INK2_PARALLEL", "1") == "1"
+# INK2_TAIL_MAIN=1 (experiment): with route3, the Grace tail's GEMMs run on the main stream after the hot part (no side
+# stream and no cross-stream waits; at decode the tail usually has no picks)
+_TAIL_MAIN = os.environ.get("INK2_TAIL_MAIN", "0") == "1"
 # only up to this many tokens (decode, verify): prefill chunks are bound by the sweep of every expert anyway, and a
 # side stream keeps its own allocator pool (the profile peak at 8,192 tokens grew 3.6 GiB)
 _PAR_MAX = int(os.environ.get("INK2_PAR_MAX", "512"))
@@ -443,11 +446,15 @@ class SplitMoE(nn.Module):
                 b.ev_go.record(main)                                # the band slot is written
                 _dbg.sync(f"route3, layer {ex.layer_id} T={T}")
                 b.run(T)
-                side.wait_stream(main)
-                with torch.cuda.stream(side):
+                if _TAIL_MAIN:                                      # the tail after the hot part, one stream
+                    hot = ex.hot.compute(ra, qa, pa)
                     tail = ex.tail.compute(rc, qc, pc)
-                hot = ex.hot.compute(ra, qa, pa)
-                main.wait_stream(side)
+                else:
+                    side.wait_stream(main)
+                    with torch.cuda.stream(side):
+                        tail = ex.tail.compute(rc, qc, pc)
+                    hot = ex.hot.compute(ra, qa, pa)
+                    main.wait_stream(side)
                 main.wait_event(b.ev_done)
                 _dbg.sync(f"route3 parts + band, layer {ex.layer_id} T={T}")
                 acc = self._count_acc if (self._count_acc is not None and T <= _COUNT_MAX) else None
@@ -516,7 +523,9 @@ def install():
         finally:
             _model.Inkling2MoE = orig_moe
     _model.Inkling2DecoderLayer.__init__ = __init__
-    from ink2 import attn, debug, follow, graceband, pdl, qkvr8
+    from ink2 import attn, convmix, convstate, debug, follow, graceband, pdl, qkvr8
+    convmix.install()
+    convstate.install()                  # before pdl.install() (ink2/convstate.py)
     attn.install()
     pdl.install()
     qkvr8.install()
