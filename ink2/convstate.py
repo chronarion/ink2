@@ -17,20 +17,30 @@ So this hook keeps the block table position-indexed, as the image has it, and gi
     of the next step, wherever speculative rejections make it start;
   - the blocks the manager's own reachable_block_mask would hash for the prefix cache (same function, same arguments
     as cache_blocks, so the set of hashed blocks is the image's);
-every other new entry is the null block. Prefix-cache lookups, hits, frees, slot mapping, block tables and the worker
+every other new entry is a placeholder. Prefix-cache lookups, hits, frees, slot mapping, block tables and the worker
 are the image's code; decode-sized steps allocate exactly what they did before (every block of a short step is in its
 tail). Per request the conv groups then hold at most a few pages per step in flight
 (ConvStateSpec.max_admission_blocks_per_request, used both for the pool size at boot and for admission).
 
-One kernel change goes with it: `_conv` (ops/sconv.py, inlined into _sconv_kernel and the attention prologue) stores
-the current inputs with mask `slot >= N` instead of `slot >= 0`, i.e. not into the null block (block 0, slots [0, N)).
-Tokens on a null entry still compute (their `valid` is unchanged); they only keep no state. Without this the null
-block, which every sliding-window layer reads (masked) where its window starts, would collect conv inputs of all
-requests. The convolution outputs do not depend on the store, so they are bit-identical.
+Every conv kernel of the image stores the current inputs of each row with a slot >= 0 (the Triton `_conv` of
+ops/sconv.py, and the compiled `inkling2_conv_mix` that INK2_CONVMIX=1 uses for the attention- and MLP-output
+streams: same predicate, and `slot < 0` also switches the row's taps off, so slots cannot be remapped to -1). A
+token on a placeholder entry therefore still writes its state somewhere, and that must not be the null block: every
+sliding-window attention layer loads block 0 (masked) in the KV tile where its window starts, the image keeps it
+all-zero, and a masked NaN there propagates (BlockTables.gather_block_tables).
+
+INK2_CONVSTATE_SINK=1 (default): the placeholder is one page of the pool that nothing reads (the "sink": taken once
+    per pool, flagged like the null block so that it is never freed, hashed or zeroed, but with its own block id).
+    The kernels are the image's, unchanged; rows on a placeholder store into the sink. The null block stays as the
+    image has it. Costs one block of the pool.
+INK2_CONVSTATE_SINK=0: the placeholder is the null block and `_conv` is rebuilt with the store mask `slot >= N`
+    (no store into block 0, slots [0, N)). Only for the Triton kernels: with INK2_CONVMIX=1 the conv state is
+    allocated as the image does. INK2_CONVSTATE_STORE=null keeps the image's `_conv` here (stores land in the null
+    block; debugging only).
+In both modes the convolution outputs do not depend on the store, so they are bit-identical.
 
 INK2_CONVSTATE_TAIL (default 16): tokens below a step's end that keep pages. Needed: kernel - 1 = 3, plus the drafts
 a step in flight can still lose (7 with DSpark), i.e. 10; the spec never goes below that, the rest is margin.
-INK2_CONVSTATE_STORE=null: keep the image's kernel (stores land in the null block; debugging only).
 INK2_CONVSTATE_CHECK=raise (default) | log | 0: the scheduler-side check that the positions the next forward of a request
 can take taps from sit on real pages (two list lookups per request and step, in one of the conv groups: they all
 make the same decisions). `raise` stops the engine on a violation (first deployments, tests); `log` reports it once
@@ -52,15 +62,64 @@ from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 
 ENABLE = os.environ.get("INK2_CONVSTATE", "0") == "1"
 _TAIL = int(os.environ.get("INK2_CONVSTATE_TAIL", "16"))
+_SINK = os.environ.get("INK2_CONVSTATE_SINK", "1") == "1"
 _STORE = os.environ.get("INK2_CONVSTATE_STORE", "skip")
 _CHECK = os.environ.get("INK2_CONVSTATE_CHECK", "raise")
 _CHECK = "" if _CHECK in ("0", "") else _CHECK
 _LOG = lambda m: sys.stderr.write(f"INK2_CONVSTATE {m}\n")
+_LOGGED = set()
+
+
+def _log_once(message: str) -> None:
+    """the spec is asked for once per decoder layer"""
+    if message not in _LOGGED:
+        _LOGGED.add(message)
+        _LOG(message)
+
 
 # the request KVCacheManager.allocate_slots is working on (the managers only get its id); one scheduler thread
 _CURRENT = [None]
 # block pool -> the conv group that runs the tap check (all conv groups of a model make the same decisions)
 _CHECKERS = weakref.WeakKeyDictionary()
+# block pool -> its sink page (INK2_CONVSTATE_SINK=1)
+_SINKS = weakref.WeakKeyDictionary()
+
+
+def _sink_for(pool):
+    """the pool's sink page: where rows on a placeholder entry store their conv state. Nothing reads it (taps go
+    through real pages only, see _check_taps; it is never hashed, so no prefix-cache hit returns it; no attention
+    group ever holds it). `is_null` makes the pool and the managers treat it as they treat the null block (not
+    freed, not hashed, not zeroed, ref count not kept); unlike the null block it has its own id, so the stores do
+    not land in block 0."""
+    sink = _SINKS.get(pool)
+    if sink is None:
+        sink = pool.get_new_blocks(1)[0]
+        sink.is_null = True
+        _SINKS[pool] = sink
+        _wrap_reset(type(pool))
+    return sink
+
+
+def _wrap_reset(pool_cls) -> None:
+    """BlockPool.reset_prefix_cache only runs when nothing but the null block is in use: hand the sink back for the
+    call and take the same block again afterwards"""
+    orig = pool_cls.reset_prefix_cache
+    if getattr(orig, "_ink2_convstate", False):
+        return
+
+    def reset_prefix_cache(self):
+        sink = _SINKS.get(self)
+        if sink is None:
+            return orig(self)
+        sink.is_null = False
+        self.free_blocks([sink])
+        try:
+            return orig(self)
+        finally:
+            self.touch([sink])
+            sink.is_null = True
+    reset_prefix_cache._ink2_convstate = True
+    pool_cls.reset_prefix_cache = reset_prefix_cache
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -119,8 +178,9 @@ class ConvStateSpec(SlidingWindowSpec):
 
 
 class ConvStateManager(SlidingWindowManager):
-    """SlidingWindowManager whose new block-table entries are null unless a later step or a prefix-cache hit can
-    read the block. Lookup, hashing, hit handling and (apart from the scan below) freeing are the base class's."""
+    """SlidingWindowManager whose new block-table entries are placeholders (the sink page, or the null block with
+    INK2_CONVSTATE_SINK=0) unless a later step or a prefix-cache hit can read the block. Lookup, hashing, hit
+    handling and (apart from the scan below) freeing are the base class's."""
 
     def __init__(self, kv_cache_spec: ConvStateSpec, **kwargs) -> None:
         super().__init__(kv_cache_spec, **kwargs)
@@ -137,6 +197,9 @@ class ConvStateManager(SlidingWindowManager):
         self._reported: set[str] = set()
         self._checks = bool(_CHECK) and (
             _CHECKERS.setdefault(self.block_pool, self.kv_cache_group_id) == self.kv_cache_group_id)
+        if self._sparse and _SINK:
+            # every placeholder this manager writes (new entries, skipped prefixes, retired pages); `is_null` holds
+            self._null_block = _sink_for(self.block_pool)
         if self._sparse and self.scheduler_block_size % self.block_size:
             # reachable_block_mask would call every block reachable: the dense reservation is the right one then
             raise ValueError(f"ink2.convstate: scheduler block {self.scheduler_block_size} is not a multiple of the "
@@ -351,12 +414,18 @@ def _conv_spec(base: SlidingWindowSpec, vllm_config) -> SlidingWindowSpec:
     cache_config = vllm_config.cache_config
     spec_config = vllm_config.speculative_config
     if vllm_config.parallel_config.tensor_parallel_size != 1:
-        # with more ranks the image's fused all-reduce / reduce-scatter convs write the state (not patched here)
-        _LOG("more than one tensor-parallel rank: conv state allocated as the image does")
+        # with more ranks the image's fused all-reduce / reduce-scatter convs write the state (not looked at here)
+        _log_once("more than one tensor-parallel rank: conv state allocated as the image does")
         return base
-    if _STORE != "null" and not _kernels_use_patched_conv():
-        _LOG("the conv kernels do not carry the null-block store mask: conv state allocated as the image does")
-        return base
+    if not _SINK:
+        if os.environ.get("INK2_CONVMIX", "0") == "1":
+            _log_once("INK2_CONVMIX=1 stores conv state with the image's compiled kernel (slot >= 0), which would "
+                      "write into the null block: needs INK2_CONVSTATE_SINK=1; conv state allocated as the image does")
+            return base
+        if _STORE != "null" and not _kernels_use_patched_conv():
+            _log_once("the conv kernels do not carry the null-block store mask: conv state allocated as the image "
+                      "does")
+            return base
     return replace_as(
         base, ConvStateSpec,
         tail_tokens=_TAIL,
@@ -382,7 +451,7 @@ def install():
     from vllm.models.inkling2.ops import sconv
     from vllm.v1.core import kv_cache_manager as kvm
 
-    if _STORE != "null":
+    if not _SINK and _STORE != "null":
         _patch_conv_store(sconv)
 
     orig_spec = owner.InklingConvState.get_kv_cache_spec
@@ -400,5 +469,6 @@ def install():
         finally:
             _CURRENT[0] = None
     kvm.KVCacheManager.allocate_slots = allocate_slots
+    where = "a sink page" if _SINK else "the null block" if _STORE == "null" else "skipped (patched _conv)"
     _LOG(f"conv state keeps pages for the last {_TAIL} tokens of a step and for prefix-cache boundaries "
-         f"(state store: {'null block' if _STORE == 'null' else 'skipped on null entries'})")
+         f"(state store of the other rows: {where})")
