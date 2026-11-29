@@ -2,10 +2,10 @@
 
 route5(x, gate, hot, tail, band, is_padding, write_x=True, count=None) takes route3's arguments and returns route3's
 values; every tensor it writes holds route3's bytes (both GPU parts' layouts and quantized rows, the band slot of the
-3-bit band or of the exact band, the band's row counts). What differs is how the work is laid out: four kinds of
-blocks in one grid (router products, selection, row quantization, placement), each with a short code path of its own,
-the router's weights staged before the previous kernel has finished, no cooperative launch, and none of the image's
-route state (a part's masks and counters stay untouched). The kernel is built once per start by nvcc for the serving
+3-bit band or of the exact band, the band's row counts). What differs is how the work is laid out: two kinds of
+blocks in one grid (router products; one block per row that quantizes, selects, lays out and stores it), the router's
+weights staged before the previous kernel has finished, no cooperative launch, and none of the image's route state
+(a part's masks and counters stay untouched). The kernel is built once per start by nvcc for the serving
 GPU (one binary for every layer, call size and band kind; NVFP4 and MXFP8 rows are its two instances).
 
 setup(device) builds and loads the kernel and allocates its scratch; split.py calls it when the layers are built,
@@ -13,6 +13,7 @@ because nothing may be loaded or allocated for the first time while vLLM capture
 
   INK2_ROUTE5_BUILD (/root/.cache/vllm/route5): where the compiled kernel is cached
   INK2_ROUTE5_COOP=1: cooperative launch (every block resident before any runs; a diagnosis aid)
+  INK2_ROUTE5_SMEM_MIN (122880): shared memory per block at least, so that an SM takes one block of the kernel
 """
 import ctypes
 import hashlib
@@ -30,6 +31,9 @@ SOURCE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))
 NVCC = os.environ.get("INK2_NVCC", "/usr/local/cuda/bin/nvcc")
 FLAGS = ["--cubin", "-arch=sm_103a", "-O3", "--fmad=false", "-std=c++17"]
 _COOP = os.environ.get("INK2_ROUTE5_COOP", "0") == "1"
+# shared memory a block asks for at least: above half of an SM's, so no SM runs two of the kernel's blocks at once
+# (two router blocks on one SM run their products at half speed; the grid is never larger than the GPU's SM count)
+_SMEM_MIN = int(os.environ.get("INK2_ROUTE5_SMEM_MIN", str(120 << 10)))
 _LOG = lambda m: sys.stderr.write(f"INK2_ROUTE5 {m}\n")
 _STATE = {}
 F_WRITE_X, F_BAND_Q, F_COUNT = 1, 2, 4
@@ -59,16 +63,17 @@ def _ok(res):
     return None
 
 
-def build(build_dir=None, extra=()):
+def build(build_dir=None, extra=(), source=None):
     """the kernel's cubin (cached by the hash of the source and the flags)"""
     build_dir = build_dir or os.environ.get("INK2_ROUTE5_BUILD", "/root/.cache/vllm/route5")
-    src = open(SOURCE).read()
+    source = source or SOURCE
+    src = open(source).read()
     key = hashlib.sha256((src + " ".join(FLAGS) + " ".join(extra)).encode()).hexdigest()[:16]
     cubin = os.path.join(build_dir, f"route5_{key}.cubin")
     if not os.path.exists(cubin):
         os.makedirs(build_dir, exist_ok=True)
         tmp = f"{cubin}.{os.getpid()}.tmp"
-        r = subprocess.run([NVCC, *FLAGS, *extra, "-o", tmp, SOURCE], capture_output=True, text=True, cwd=build_dir)
+        r = subprocess.run([NVCC, *FLAGS, *extra, "-o", tmp, source], capture_output=True, text=True, cwd=build_dir)
         if r.returncode != 0:
             last = ((r.stderr or r.stdout).strip().splitlines() or [""])[-1][:300]
             raise RuntimeError(f"INK2_ROUTE5=1: building mega/route5.cu failed ({last}); start without INK2_ROUTE5, "
@@ -80,27 +85,28 @@ def build(build_dir=None, extra=()):
 class Kernel:
     """the loaded kernel on one device: its two instances, the launch sizes and the scratch buffer"""
 
-    def __init__(self, device, build_dir=None, extra=()):
+    def __init__(self, device, build_dir=None, extra=(), source=None):
         from cuda.bindings import driver as cu
         self.cu, self.device = cu, torch.device(device)
         with torch.cuda.device(self.device):
             torch.zeros(1, device=self.device)                    # (the device's context is current on this thread)
-            with open(build(build_dir, extra), "rb") as f:
+            with open(build(build_dir, extra, source), "rb") as f:
                 self.module = _ok(cu.cuModuleLoadData(f.read()))
             n = _ok(cu.cuModuleGetFunctionCount(self.module))
             funcs = {_ok(cu.cuFuncGetName(f)).decode(): f for f in _ok(cu.cuModuleEnumerateFunctions(n, self.module))}
             pick = lambda key: next(f for name, f in funcs.items() if key in name)  # noqa: E731
             self.f = {True: pick("route5_kernelILi0E"), False: pick("route5_kernelILi1E")}     # NVFP4, MXFP8 rows
-            info = torch.zeros(8, dtype=torch.int32, device=self.device)
+            info = torch.zeros(16, dtype=torch.int32, device=self.device)
             ptr = ctypes.c_void_p(info.data_ptr())
             params = (ctypes.c_void_p * 1)(ctypes.addressof(ptr))
             _ok(cu.cuLaunchKernel(pick("route5_info"), 1, 1, 1, 1, 1, 1, 0, self._stream(), ctypes.addressof(params), 0))
             torch.cuda.synchronize(self.device)
-            (args, part, scratch, self.routers, self.threads, self.smem0, self.smem_row, self.x_fma) = info.tolist()
+            (args, part, scratch, self.routers, self.threads, self.smem0, self.smem_row, self.x_fma, self.per_row,
+             self.per_call) = info.tolist()[:10]
             assert args == ctypes.sizeof(_Args) and part == ctypes.sizeof(_Part), (args, part)
             for f in self.f.values():      # more dynamic shared memory than a kernel gets by default
                 _ok(cu.cuFuncSetAttribute(f, cu.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                                          self.smem0 + MAX_TOKENS * self.smem_row))
+                                          max(_SMEM_MIN, self.smem0 + MAX_TOKENS * self.smem_row)))
             # the blocks' meeting words (they only count up) and the call's hand-over data
             self.scratch = torch.zeros(scratch + 1024, dtype=torch.uint8, device=self.device)
             assert self.scratch.data_ptr() % 128 == 0
@@ -123,14 +129,15 @@ class Kernel:
             a.value.cooperative = 1
             attrs.append(a)
         cfg = cu.CUlaunchConfig()
-        cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = self.routers + 2 * T + 1, 1, 1
+        cfg.gridDimX, cfg.gridDimY, cfg.gridDimZ = self.routers + self.per_row * T + self.per_call, 1, 1
         cfg.blockDimX, cfg.blockDimY, cfg.blockDimZ = self.threads, 1, 1
-        cfg.sharedMemBytes = self.smem0 + -(-T // 8) * 8 * self.smem_row
-        cfg.hStream = self._stream()
+        cfg.sharedMemBytes = max(_SMEM_MIN, self.smem0 + -(-T // 8) * 8 * self.smem_row)
         cfg.attrs = attrs
         cfg.numAttrs = len(attrs)
         params = (ctypes.c_void_p * 1)(ctypes.addressof(args))
-        _ok(cu.cuLaunchKernelEx(cfg, self.f[bool(nvfp4)], ctypes.addressof(params), 0))
+        with torch.cuda.device(self.device):      # (the caller may have another GPU current: the band's)
+            cfg.hStream = self._stream()
+            _ok(cu.cuLaunchKernelEx(cfg, self.f[bool(nvfp4)], ctypes.addressof(params), 0))
 
 
 def setup(device=None, build_dir=None):

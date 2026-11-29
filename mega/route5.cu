@@ -14,18 +14,18 @@
 //            error of a candidate is |fma(q * s, outer, -x)|, one rounding, as the image's binary computes it for
 //            every column of a token row; MXFP8: a round-up power-of-two scale per 32 inputs
 //
-// One grid, four kinds of blocks, each with a short path of its own (a kernel's code is cold when its launch starts:
-// the roles run side by side instead of one after the other):
+// One grid, two kinds of blocks, so that the two long pieces of work run side by side (a kernel's code is cold when
+// its launch starts; a short path per block matters more than the number of blocks):
 //   routers   60 blocks: 32 experts x one group of 1,024 inputs. Their weights are in shared memory before the
-//             previous kernel has finished; then the call's rows, 64 chained tensor-core steps, partial sums out
-//   select    one block per row: the 384 logits, keys, the 8 largest (two rounds of warp reductions), the second
-//             GPU's ids first, then the routing weights
-//   quantize  one block per row: 16 inputs per thread, the slot's copy first; the row waits in registers for its
-//             destination rows
-//   place     one block: every pick of the call against a token mask per expert -> tile, rank and row of each pick
-//             in both parts, the tile tables and row lists
-// Blocks meet through three words in a scratch buffer that only ever count up (routers done, rows selected, calls
-// placed): a block reads the word before the previous kernel ends and waits for it to move. Nothing is reset, and no
+//             previous kernel has finished; then the call's rows, 64 chained tensor-core steps (fragments loaded
+//             ahead of their products, from rows laid out free of bank conflicts), partial sums out
+//   rows      one block per row of the call. While the routers run: the row quantized, 16 inputs per thread, the
+//             slot's copy stored. When every router has reported: the 384 logits, keys, the 8 largest (two rounds
+//             of warp reductions), the second GPU's ids, the routing weights. When every row has reported its
+//             picks: each block lays out its own row (every pick of the call against a row mask per expert gives
+//             the tile, rank and row of its picks) and stores its quantized row into them
+// Blocks meet through two words in a scratch buffer that only ever count up (routers done, rows with their picks
+// out): a block reads the word before the previous kernel ends and waits for it to move. Nothing is reset, and no
 // state of the image's own routing kernels (their counters and masks) is touched. A wait that does not end traps.
 //
 // Build: nvcc --cubin for sm_103a, no fast math, no contraction (the quantizers' and weights' operations are written
@@ -37,9 +37,12 @@ namespace {
 
 constexpr int H = 4608, E = 384, TOPK = 8, MAXT = 32;
 constexpr int KG = 1024, GROUPS = 5;                 // router inputs per accumulator; groups (the last: 512 inputs)
-constexpr int ET = 32, NT = E / ET;                  // experts per router block; router blocks per group
+#ifndef R5_ET
+#define R5_ET 32
+#endif
+constexpr int ET = R5_ET, NT = E / ET;               // experts per router block (16 or 32); blocks per group
 constexpr int NR = NT * GROUPS;                      // router blocks
-constexpr int THREADS = 384;                         // one thread per expert (select, place); 288 quantize a row
+constexpr int THREADS = 384, NW = THREADS / 32;       // one thread per expert (select, place); 288 quantize a row
 constexpr int QT = H / 16;                           // quantizing threads: 16 inputs each
 constexpr int ROWB = 2 * KG;                         // bytes of one shared-memory row (1,024 bf16)
 constexpr float FP32_MAX = 3.4028234663852886e38f;
@@ -56,12 +59,10 @@ enum { NVFP4 = 0, MXFP8 = 1 };
 enum { F_WRITE_X = 1, F_BAND_Q = 2, F_COUNT = 4 };
 
 // the scratch buffer (one per device, shared by every layer: calls never overlap)
-constexpr int OFF_RDONE = 0, OFF_SDONE = 128, OFF_PGEN = 256, OFF_ERR = 384;   // counting words, a cache line apart
+constexpr int OFF_RDONE = 0, OFF_SDONE = 128, OFF_ERR = 384;                    // counting words, a cache line apart
 constexpr int OFF_PART = 1024;                                                  // fp32 [MAXT][E][8]: partial sums
 constexpr int OFF_SID = OFF_PART + MAXT * E * 8 * 4;                            // int32 [MAXT * 8]: picks by position
-constexpr int OFF_DST = OFF_SID + MAXT * TOPK * 4;                              // int32 [MAXT * 8]: part and row
-constexpr int OFF_WAM = OFF_DST + MAXT * TOPK * 4;                              // fp32 [MAXT * 8]: weight amax of the pick
-constexpr int OFF_STAMP = OFF_WAM + MAXT * TOPK * 4;                             // int64 [64]: clock stamps (R5_STAMPS)
+constexpr int OFF_STAMP = OFF_SID + MAXT * TOPK * 4;                            // int64 [64]: clock stamps (R5_STAMPS)
 constexpr int SCRATCH_BYTES = OFF_STAMP + 64 * 8;
 
 struct Part                      // one GPU part's outputs and state, as route3 takes them
@@ -334,19 +335,25 @@ __device__ __forceinline__ size_t sca_off(int row, int col, int cols)
 }
 
 // ---- routers ---------------------------------------------------------------------------------------------------------------
+// Shared memory holds rows of 1,024 bf16 (the block's experts, then the call's rows). The eight rows of a tensor-core
+// fragment lie 2,048 bytes apart, which is the same memory bank for all of them: the 16-byte pieces of row r are
+// therefore stored at piece index (c ^ (r & 7)), so the eight rows of any fragment fall into eight different pieces
+// of a 128-byte line.
+__device__ __forceinline__ uint32_t piece(uint32_t row_base, int row, int c) { return row_base + ((c ^ (row & 7)) << 4); }
+
 __device__ __forceinline__ void router(const Args& a, char* sm)
 {
     const int b = blockIdx.x, grp = b / NT, et = b % NT, t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int kg = grp == GROUPS - 1 ? H - (GROUPS - 1) * KG : KG;          // inputs of this group
     const int cpr = kg / 8;                                                    // 16-byte pieces per row
-    char* ws = sm;                                                             // weights [32][kg] bf16
+    const uint32_t ws = su32(sm);                                              // weights [ET][kg] bf16
+    const uint32_t xs = ws + ET * ROWB;                                        // rows [T][kg] bf16
     STAMP(b == 0, 0);
-    char* xs = sm + ET * ROWB;                                                 // rows [T][kg] bf16
     const char* wg = (const char*) (a.w + (size_t) et * ET * H + grp * KG);
     for (int c = t; c < ET * cpr; c += THREADS)
     {
-        const int row = c / cpr, off = (c % cpr) * 16;
-        cp16(su32(ws + row * ROWB + off), wg + (size_t) row * (2 * H) + off);
+        const int row = c / cpr, pc = c % cpr;
+        cp16(piece(ws + row * ROWB, row, pc), wg + (size_t) row * (2 * H) + pc * 16);
     }
     cp_wait_all();
     STAMP(b == 0, 1);
@@ -356,27 +363,35 @@ __device__ __forceinline__ void router(const Args& a, char* sm)
     const char* xg = (const char*) (a.x + grp * KG);
     for (int c = t; c < T * cpr; c += THREADS)
     {
-        const int row = c / cpr, off = (c % cpr) * 16;
-        cp16(su32(xs + row * ROWB + off), xg + (size_t) row * (2 * H) + off);
+        const int row = c / cpr, pc = c % cpr;
+        cp16(piece(xs + row * ROWB, row, pc), xg + (size_t) row * (2 * H) + pc * 16);
     }
     cp_wait_all();
     __syncthreads();
     STAMP(b == 0, 3);
-    // warp = (token tile of 8, half of the 32 experts): 16 experts x 8 rows per instruction
-    const int es = warp & 1, tt = warp >> 1;
+    // warp = (token tile of 8, 16 of the block's experts): 16 experts x 8 rows per instruction
+    const int es = warp % (ET / 16), tt = warp / (ET / 16);
     if (tt * 8 < T)
     {
-        const int mi = lane >> 3, mr = lane & 7;                               // matrix and row this lane addresses
-        uint32_t pa = su32(ws + (es * 16 + (mi & 1) * 8 + mr) * ROWB + (mi >> 1) * 16);
-        uint32_t pb = su32(xs + (tt * 8 + mr) * ROWB + (mi & 1) * 16);
+        // the fragment row and half (8 inputs = one piece) this lane addresses: weights (4 matrices), rows (2)
+        const int mi = lane >> 3, mr = lane & 7;
+        const int ra = es * 16 + (mi & 1) * 8 + mr, ha = mi >> 1, rx = tt * 8 + mr, hx = mi & 1;
+        const uint32_t wa = ws + ra * ROWB, xa = xs + rx * ROWB;
         float d[4] = {0.f, 0.f, 0.f, 0.f};
+        // eight steps at a time: their fragments, then the eight products, each on the one before (a step's loads
+        // would otherwise sit in the chain between two products)
         #pragma unroll 1
-        for (int s = 0; s < kg / 16; ++s, pa += 32, pb += 32)
+        for (int c = 0; c < cpr; c += 16)
         {
-            uint32_t a0, a1, a2, a3, b0, b1;
-            ldm4(pa, a0, a1, a2, a3);
-            ldm2(pb, b0, b1);
-            mma_bf16(d, a0, a1, a2, a3, b0, b1);
+            uint32_t fa[8][4], fb[8][2];
+            #pragma unroll
+            for (int i = 0; i < 8; ++i)
+            {
+                ldm4(piece(wa, ra, c + 2 * i + ha), fa[i][0], fa[i][1], fa[i][2], fa[i][3]);
+                ldm2(piece(xa, rx, c + 2 * i + hx), fb[i][0], fb[i][1]);
+            }
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) mma_bf16(d, fa[i][0], fa[i][1], fa[i][2], fa[i][3], fb[i][0], fb[i][1]);
         }
         STAMP(b == 0, 4);
         float* part = (float*) (a.scratch + OFF_PART);
@@ -398,126 +413,41 @@ __device__ __forceinline__ void router(const Args& a, char* sm)
     if (t == 0) atomicAdd((unsigned int*) (a.scratch + OFF_RDONE), 1u);
 }
 
-// ---- select ----------------------------------------------------------------------------------------------------------------
-__device__ __forceinline__ void select(const Args& a, char* sm)
+// ---- one row: quantize, select, place, store ------------------------------------------------------------------------------
+template <int F>
+__device__ __forceinline__ void token(const Args& a, char* sm)
 {
-    const int tok = blockIdx.x - NR, t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int tok = blockIdx.x - NR, t = threadIdx.x, lane = t & 31, warp = t >> 5, T = a.T;
+    const bool first = tok == 0;
+    // shared memory of the block
     float* lg = (float*) sm;                                 // [E] logits
-    uint32_t* chi = (uint32_t*) (sm + E * 4);                // [NT * 8] each warp's 8 largest keys: high words
-    uint32_t* clo = chi + NT * TOPK;                         //                                      low words
-    float* w8 = (float*) (clo + NT * TOPK);                  // [8]
+    uint32_t* chi = (uint32_t*) (lg + E);                    // [NW * 8] each warp's 8 largest keys: high words
+    uint32_t* clo = chi + NW * TOPK;                         //                                      low words
+    float* w8 = (float*) (clo + NW * TOPK);                  // [8] the picks' unnormalized weights
+    uint32_t* mask = (uint32_t*) (w8 + 8);                   // [E] rows of each expert, a bit per row of the call
+    int32_t* pre_t = (int32_t*) (mask + E);                  // [E + 1] experts with rows before each position
+    int32_t* pre_r = pre_t + E + 1;                          // [E + 1] routed rows before each position
+    uint32_t* ball = (uint32_t*) (pre_r + E + 1);            // [NW] per warp: experts with rows; rows
+    int32_t* wsum = (int32_t*) (ball + NW);
+    int32_t* dsts = wsum + NW;                               // [8] part and layout row of this row's picks
+    float* red = (float*) (dsts + 8);                        // [QT / 32] warp maxima of |x|
+    // what does not come from the previous kernel, before it has finished
     const float bias = a.bias[t];
     const bool pad = a.padding != nullptr && a.padding[tok] != 0;
-    const uint32_t r0 = ldcg(a.scratch + OFF_RDONE), g0 = ldcg(a.scratch + OFF_PGEN);
-    STAMP(tok == 0, 8);
-    pdl_wait();
-    STAMP(tok == 0, 9);
-    if (t == 0) wait_word(a.scratch, OFF_RDONE, r0, NR);
-    __syncthreads();
-    STAMP(tok == 0, 10);
-    const float* part = (const float*) (a.scratch + OFF_PART) + ((size_t) tok * E + t) * 8;
-    const uint4 pv = ldcg4(part);
-    const float logit = __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(__uint_as_float(pv.x), __uint_as_float(pv.y)),
-                                                      __uint_as_float(pv.z)), __uint_as_float(pv.w)), ldcgf(part + 4));
-    lg[t] = logit;
-    // key: (order-preserving bits of sigmoid + bias, E - expert): the larger key wins, ties go to the lower expert
-    const float sel = __fadd_rn(__fdiv_rn(1.f, __fadd_rn(1.f, exp_img(-logit))), bias);
-    uint32_t hi = __float_as_uint(sel);
-    hi ^= (hi & 0x80000000u) ? 0xffffffffu : 0x80000000u;
-    uint32_t lo = (uint32_t) (E - t);
-    // each warp's 8 largest
-    #pragma unroll 1
-    for (int r = 0; r < TOPK; ++r)
-    {
-        const uint32_t m = __reduce_max_sync(FULL, hi);
-        const uint32_t l = __reduce_max_sync(FULL, hi == m ? lo : 0u);
-        if (lane == 0)
-        {
-            chi[warp * TOPK + r] = m;
-            clo[warp * TOPK + r] = l;
-        }
-        if (hi == m && lo == l) hi = 0u, lo = 0u;
-    }
-    __syncthreads();
-    STAMP(tok == 0, 11);
-    if (warp == 0)
-    {
-        // the 8 largest of the 96: three candidates per lane; lane r ends up with pick r
-        uint64_t k0 = ((uint64_t) chi[lane] << 32) | clo[lane];
-        uint64_t k1 = ((uint64_t) chi[lane + 32] << 32) | clo[lane + 32];
-        uint64_t k2 = ((uint64_t) chi[lane + 64] << 32) | clo[lane + 64];
-        int pos = -1;
-        #pragma unroll 1
-        for (int r = 0; r < TOPK; ++r)
-        {
-            uint64_t best = k0 > k1 ? k0 : k1;
-            best = best > k2 ? best : k2;
-            const uint32_t m = __reduce_max_sync(FULL, (uint32_t) (best >> 32));
-            const uint32_t l = __reduce_max_sync(FULL, (uint32_t) (best >> 32) == m ? (uint32_t) best : 0u);
-            const uint64_t win = ((uint64_t) m << 32) | l;
-            if (k0 == win) k0 = 0;
-            if (k1 == win) k1 = 0;
-            if (k2 == win) k2 = 0;
-            if (lane == r) pos = E - (int) l;
-        }
-        // every lane of the warp runs the weights (lanes 8 and up on a spare logit, storing nothing)
-        const bool pick = lane < TOPK;
-        const bool inb = pick && !pad && pos >= a.band_lo && pos < a.band_hi;
-        if (pick)
-        {
-            // the picks by position for the placement, and the second GPU's ids, first
-            *(int32_t*) (a.scratch + OFF_SID + (tok * TOPK + lane) * 4) = pad ? -1 : pos;
-            a.idsb[tok * TOPK + lane] = inb ? pos - a.band_lo : -1;
-            if (inb && (a.flags & F_COUNT)) atomicAdd((unsigned long long*) (a.accb + pos), 1ull);
-            __threadfence();
-        }
-        __syncwarp();
-        STAMP(tok == 0, 12);
-        if (lane == 0) atomicAdd((unsigned int*) (a.scratch + OFF_SDONE), 1u);
-        // routing weights: the 8 picks' sigmoids, renormalized through their logs
-        const float l = lg[pick ? pos : 0];
-        const float lp = __fsub_rn(fminf(l, 0.f), log1p_img(exp_img(-fabsf(l))));
-        float mx = lp;
-        mx = fmaxf(mx, __shfl_xor_sync(FULL, mx, 4));
-        mx = fmaxf(mx, __shfl_xor_sync(FULL, mx, 2));
-        mx = fmaxf(mx, __shfl_xor_sync(FULL, mx, 1));
-        if (pick) w8[lane] = exp_img(__fsub_rn(lp, mx));
-        __syncwarp();
-        const float total = __fadd_rn(__fadd_rn(__fadd_rn(w8[0], w8[2]), __fadd_rn(w8[1], w8[3])),
-                                      __fadd_rn(__fadd_rn(w8[4], w8[6]), __fadd_rn(w8[5], w8[7])));
-        const float wgt = __fmul_rn(exp_img(__fsub_rn(lp, __fadd_rn(mx, log_img(total)))), a.route_scale);
-        if (pick) a.gamb[tok * TOPK + lane] = inb ? wgt : 0.f;
-        STAMP(tok == 0, 13);
-        // the parts' weights go to the rows the placement gives
-        if (lane == 0) wait_word(a.scratch, OFF_PGEN, g0, 1);
-        __syncwarp();
-        STAMP(tok == 0, 14);
-        if (pick)
-        {
-            const int32_t d = (int32_t) ldcg(a.scratch + OFF_DST + (tok * TOPK + lane) * 4);
-            if (d >= 0) ((d >> 30) ? a.c : a.a).gammas[d & 0x3fffffff] = wgt;
-        }
-        STAMP(tok == 0, 15);
-    }
-}
-
-// ---- quantize --------------------------------------------------------------------------------------------------------------
-template <int F>
-__device__ __forceinline__ void quantize(const Args& a, char* sm)
-{
-    const int tok = blockIdx.x - NR - a.T, t = threadIdx.x, lane = t & 31, warp = t >> 5;
-    const bool act = t < QT;
-    float* red = (float*) sm;                                // [QT / 32] warp maxima
-    const uint32_t g0 = ldcg(a.scratch + OFF_PGEN);
+    const uint32_t r0 = ldcg(a.scratch + OFF_RDONE), s0 = ldcg(a.scratch + OFF_SDONE);
     float rcp[2] = {0.f, 0.f};
     if constexpr (F == NVFP4)
     {
         rcp[0] = rcp_img(__fmul_rn(1536.f, *a.a.wden));
         rcp[1] = rcp_img(__fmul_rn(1536.f, *a.c.wden));
     }
-    STAMP(tok == 0, 20);
+    mask[t] = 0u;
+    STAMP(first, 8);
     pdl_wait();
-    STAMP(tok == 0, 21);
+    STAMP(first, 9);
+
+    // ---- the row quantized (while the routers run): 16 inputs per thread, the slot's copy first
+    const bool act = t < QT;
     float v[16];
     for (int j = 0; j < 16; ++j) v[j] = 0.f;
     if (act)
@@ -563,8 +493,8 @@ __device__ __forceinline__ void quantize(const Args& a, char* sm)
     constexpr int VB = F == NVFP4 ? 8 : 16;                  // value bytes per thread
     const bool scale_thread = F == NVFP4 ? act : (act && !(t & 1));
     const int scol = F == NVFP4 ? t : t >> 1;
-    // one row out: the values, its block scale, and (NVFP4, thread 0) the row's scale word
-    auto store = [&](uint8_t* qv, uint8_t* qs, float* qr, int row, float word)
+    // one row out: the values and its block scale
+    auto store = [&](uint8_t* qv, uint8_t* qs, int row)
     {
         if (act)
         {
@@ -572,66 +502,112 @@ __device__ __forceinline__ void quantize(const Args& a, char* sm)
             else *(uint4*) (qv + (size_t) row * QB + VB * t) = make_uint4(q[0], q[1], q[2], q[3]);
         }
         if (scale_thread) qs[sca_off(row, scol, SC)] = (uint8_t) sb;
-        if constexpr (F == NVFP4) if (t == 0) qr[row] = word;
     };
-    STAMP(tok == 0, 22);
-    if (a.flags & F_BAND_Q) store(a.qvalb, a.qscab, a.qrowb, tok, amax);     // the slot's copy first
-    STAMP(tok == 0, 23);
-    if (t == 0) wait_word(a.scratch, OFF_PGEN, g0, 1);
-    __syncthreads();
-    STAMP(tok == 0, 24);
-    const int32_t* dp = (const int32_t*) (a.scratch + OFF_DST + tok * TOPK * 4);
-    const float* wp = (const float*) (a.scratch + OFF_WAM + tok * TOPK * 4);
-    #pragma unroll 1
-    for (int k = 0; k < TOPK; ++k)
+    STAMP(first, 10);
+    if (a.flags & F_BAND_Q)
     {
-        const int32_t d = (int32_t) ldcg(dp + k);
-        if (d < 0) continue;
-        const int pi = d >> 30;
-        const Part& p = pi ? a.c : a.a;
-        float word = 0.f;
-        if constexpr (F == NVFP4) if (t == 0) word = __fmul_rn(__fmul_rn(amax, ldcgf(wp + k)), rcp[pi]);
-        store(p.qval, p.qsca, p.qrow, d & 0x3fffffff, word);
+        store(a.qvalb, a.qscab, tok);
+        if constexpr (F == NVFP4) if (t == 0) a.qrowb[tok] = amax;
     }
-    STAMP(tok == 0, 25);
-}
 
-// ---- place -----------------------------------------------------------------------------------------------------------------
-template <int F>
-__device__ __forceinline__ void place(const Args& a, char* sm)
-{
-    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, T = a.T;
-    uint32_t* mask = (uint32_t*) sm;                         // [E] tokens of each expert, a bit per token
-    int32_t* pre_t = (int32_t*) (mask + E);                  // [E + 1] experts with rows before each position
-    int32_t* pre_r = pre_t + E + 1;                          // [E + 1] routed rows before each position
-    uint32_t* ball = (uint32_t*) (pre_r + E + 1);            // [NT] per warp: experts with rows; rows
-    int32_t* wsum = (int32_t*) (ball + NT);
-    const uint32_t s0 = ldcg(a.scratch + OFF_SDONE), g0 = ldcg(a.scratch + OFF_PGEN);
-    mask[t] = 0u;
-    STAMP(true, 30);
-    pdl_wait();
-    STAMP(true, 31);
-    if (t == 0) wait_word(a.scratch, OFF_SDONE, s0, (uint32_t) T);
+    // ---- the picks, once every router has reported
+    if (t == 0) wait_word(a.scratch, OFF_RDONE, r0, NR);
     __syncthreads();
-    STAMP(true, 32);
-    // thread j: pick j = (row j / 8, slot j % 8); its part: 0 hot, 1 tail, -1 neither (the second GPU's, or padding)
-    const int tk = t >> 3;
-    int pos = -1, pi = -1;
-    float wam = 0.f;
-    if (t < T * TOPK)
+    STAMP(first, 11);
+    const float* part = (const float*) (a.scratch + OFF_PART) + ((size_t) tok * E + t) * 8;
+    const uint4 pv = ldcg4(part);
+    const float logit = __fadd_rn(__fadd_rn(__fadd_rn(__fadd_rn(__uint_as_float(pv.x), __uint_as_float(pv.y)),
+                                                      __uint_as_float(pv.z)), __uint_as_float(pv.w)), ldcgf(part + 4));
+    lg[t] = logit;
+    // key: (order-preserving bits of sigmoid + bias, E - expert): the larger key wins, ties go to the lower expert
+    const float sel = __fadd_rn(__fdiv_rn(1.f, __fadd_rn(1.f, exp_img(-logit))), bias);
+    uint32_t hi = __float_as_uint(sel);
+    hi ^= (hi & 0x80000000u) ? 0xffffffffu : 0x80000000u;
+    uint32_t lo = (uint32_t) (E - t);
+    // each warp's 8 largest
+    #pragma unroll 1
+    for (int r = 0; r < TOPK; ++r)
     {
-        pos = (int32_t) ldcg(a.scratch + OFF_SID + t * 4);
-        if (pos >= a.a.lo && pos < a.a.hi) pi = 0;
-        else if (pos >= a.c.lo && pos < a.c.hi) pi = 1;
-        if (pi >= 0)
+        const uint32_t m = __reduce_max_sync(FULL, hi);
+        const uint32_t l = __reduce_max_sync(FULL, hi == m ? lo : 0u);
+        if (lane == 0)
         {
-            const Part& p = pi ? a.c : a.a;
-            if constexpr (F == NVFP4) wam = p.wamax[pos - p.lo];
-            atomicOr(mask + pos, 1u << tk);
+            chi[warp * TOPK + r] = m;
+            clo[warp * TOPK + r] = l;
         }
+        if (hi == m && lo == l) hi = 0u, lo = 0u;
     }
     __syncthreads();
-    STAMP(true, 33);
+    STAMP(first, 12);
+    // warp 0: the 8 largest of the 96 (three candidates per lane); lane r ends up with pick r. Then the routing
+    // weights, on every lane of the warp (lanes 8 and up on a spare logit, storing nothing)
+    const bool pick = t < TOPK;
+    int pos = -1, pi = -1;                                   // lane k < 8: pick k's position and part (0 hot, 1 tail)
+    float wgt = 0.f, wam = 0.f;
+    if (warp == 0)
+    {
+        uint64_t k0 = ((uint64_t) chi[lane] << 32) | clo[lane];
+        uint64_t k1 = ((uint64_t) chi[lane + 32] << 32) | clo[lane + 32];
+        uint64_t k2 = ((uint64_t) chi[lane + 64] << 32) | clo[lane + 64];
+        #pragma unroll 1
+        for (int r = 0; r < TOPK; ++r)
+        {
+            uint64_t best = k0 > k1 ? k0 : k1;
+            best = best > k2 ? best : k2;
+            const uint32_t m = __reduce_max_sync(FULL, (uint32_t) (best >> 32));
+            const uint32_t l = __reduce_max_sync(FULL, (uint32_t) (best >> 32) == m ? (uint32_t) best : 0u);
+            const uint64_t win = ((uint64_t) m << 32) | l;
+            if (k0 == win) k0 = 0;
+            if (k1 == win) k1 = 0;
+            if (k2 == win) k2 = 0;
+            if (lane == r) pos = E - (int) l;
+        }
+        const bool inb = pick && !pad && pos >= a.band_lo && pos < a.band_hi;
+        if (pick && !pad) pi = (pos >= a.a.lo && pos < a.a.hi) ? 0 : (pos >= a.c.lo && pos < a.c.hi) ? 1 : -1;
+        if constexpr (F == NVFP4) if (pi >= 0) wam = (pi ? a.c : a.a).wamax[pos - (pi ? a.c : a.a).lo];
+        if (pick)
+        {
+            // the second GPU's ids first (the store is on its way; nothing here waits for it), then the picks by
+            // position for the other rows' blocks: an exchange is stored when it returns, so the count that
+            // follows tells them that all eight are there
+            a.idsb[tok * TOPK + lane] = inb ? pos - a.band_lo : -1;
+            atomicExch((int*) (a.scratch + OFF_SID + (tok * TOPK + lane) * 4), pad ? -1 : pos);
+        }
+        __syncwarp();
+#ifndef R5_TEST_STALL                  // (a test build's first row never reports: the other rows' wait must trap)
+        if (lane == 0) atomicAdd((unsigned int*) (a.scratch + OFF_SDONE), 1u);
+#else
+        if (lane == 0 && !first) atomicAdd((unsigned int*) (a.scratch + OFF_SDONE), 1u);
+#endif
+        STAMP(first, 13);
+        if (inb && (a.flags & F_COUNT)) atomicAdd((unsigned long long*) (a.accb + pos), 1ull);
+        // routing weights: the 8 picks' sigmoids, renormalized through their logs
+        const float l = lg[pick ? pos : 0];
+        const float lp = __fsub_rn(fminf(l, 0.f), log1p_img(exp_img(-fabsf(l))));
+        float mx = lp;
+        mx = fmaxf(mx, __shfl_xor_sync(FULL, mx, 4));
+        mx = fmaxf(mx, __shfl_xor_sync(FULL, mx, 2));
+        mx = fmaxf(mx, __shfl_xor_sync(FULL, mx, 1));
+        if (pick) w8[lane] = exp_img(__fsub_rn(lp, mx));
+        __syncwarp();
+        const float total = __fadd_rn(__fadd_rn(__fadd_rn(w8[0], w8[2]), __fadd_rn(w8[1], w8[3])),
+                                      __fadd_rn(__fadd_rn(w8[4], w8[6]), __fadd_rn(w8[5], w8[7])));
+        wgt = __fmul_rn(exp_img(__fsub_rn(lp, __fadd_rn(mx, log_img(total)))), a.route_scale);
+        if (pick) a.gamb[tok * TOPK + lane] = inb ? wgt : 0.f;
+        STAMP(first, 14);
+        // every row's picks are needed for the layout
+        if (lane == 0 && T > 1) wait_word(a.scratch, OFF_SDONE, s0, (uint32_t) T);
+    }
+    __syncthreads();
+    STAMP(first, 15);
+
+    // ---- the layout: every pick of the call against a row mask per expert -> tile, rank and row of this row's picks
+    {
+        // thread j: pick j of the call = (row j / 8, slot j % 8); its part: 0 hot, 1 tail, -1 neither
+        const int p = t < T * TOPK ? (int32_t) ldcg(a.scratch + OFF_SID + t * 4) : -1;
+        if ((p >= a.a.lo && p < a.a.hi) || (p >= a.c.lo && p < a.c.hi)) atomicOr(mask + p, 1u << (t >> 3));
+    }
+    __syncthreads();
     const uint32_t m = mask[t];
     const int cnt = __popc(m);
     const uint32_t bal = __ballot_sync(FULL, m != 0u);
@@ -662,16 +638,16 @@ __device__ __forceinline__ void place(const Args& a, char* sm)
         pre_r[E] = rb + tot;
     }
     __syncthreads();
-    STAMP(true, 34);
-    if (t < T * TOPK)
+    STAMP(first, 16);
+    if (pick)
     {
+        // lane k: pick k of this row
         int d = -1;
         if (pi >= 0)
         {
             const Part& p = pi ? a.c : a.a;
-            const int tile = pre_t[pos] - pre_t[p.lo];
             const uint32_t mm = mask[pos];
-            const int rank = __popc(mm & ((1u << tk) - 1u));
+            const int tile = pre_t[pos] - pre_t[p.lo], rank = __popc(mm & ((1u << tok) - 1u));
             d = tile * a.tile + rank;
             p.rows[pre_r[pos] - pre_r[p.lo] + rank] = d;
             if (rank == 0)
@@ -679,40 +655,45 @@ __device__ __forceinline__ void place(const Args& a, char* sm)
                 p.tiles[tile] = pos - p.lo;
                 p.tiles[p.mc + tile] = tile * a.tile + __popc(mm);
             }
+            p.gammas[d] = wgt;
+            if constexpr (F == NVFP4) p.qrow[d] = __fmul_rn(__fmul_rn(amax, wam), rcp[pi]);
         }
-        a.a.src2dst[t] = pi == 0 ? d : -1;
-        a.c.src2dst[t] = pi == 1 ? d : -1;
-        *(int32_t*) (a.scratch + OFF_DST + t * 4) = pi < 0 ? -1 : (d | (pi << 30));
-        *(float*) (a.scratch + OFF_WAM + t * 4) = wam;
+        a.a.src2dst[tok * TOPK + t] = pi == 0 ? d : -1;
+        a.c.src2dst[tok * TOPK + t] = pi == 1 ? d : -1;
+        dsts[t] = pi < 0 ? -1 : (d | (pi << 30));
     }
-    if (t < 2)
+    if (first && t >= 8 && t < 10)                           // the tables' totals, once per call
     {
-        const Part& p = t ? a.c : a.a;
+        const Part& p = t == 9 ? a.c : a.a;
         const int nt = pre_t[p.hi] - pre_t[p.lo];
         p.tiles[2 * p.mc] = nt;
         p.tiles[2 * p.mc + 1] = nt * a.tile;
         p.tiles[2 * p.mc + 2] = pre_r[p.hi] - pre_r[p.lo];
     }
-    __threadfence();
     __syncthreads();
-    STAMP(true, 35);
-#ifndef R5_TEST_STALL                  // (a test build never reports the placement: the waits for it must trap)
-    if (t == 0) atomicAdd((unsigned int*) (a.scratch + OFF_PGEN), 1u);
-#endif
+    STAMP(first, 17);
+    // ---- the quantized row into each of its layout rows
+    #pragma unroll 1
+    for (int k = 0; k < TOPK; ++k)
+    {
+        const int32_t d = dsts[k];
+        if (d < 0) continue;
+        const Part& p = (d >> 30) ? a.c : a.a;
+        store(p.qval, p.qsca, d & 0x3fffffff);
+    }
+    STAMP(first, 18);
 }
 
 }  // namespace
 
-// grid NR + 2 T + 1, THREADS threads, dynamic shared memory route5_smem(T)
+// grid NR + T, THREADS threads; dynamic shared memory: the router's (ET + T rounded up to eights) rows of ROWB bytes
 template <int F>
 __global__ void __launch_bounds__(THREADS) route5_kernel(const Args a)
 {
     extern __shared__ __align__(16) char sm[];
     const int b = blockIdx.x;
     if (b < NR) router(a, sm);
-    else if (b < NR + a.T) select(a, sm);
-    else if (b < NR + 2 * a.T) quantize<F>(a, sm);
-    else place<F>(a, sm);
+    else token<F>(a, sm);
 }
 
 template __global__ void route5_kernel<NVFP4>(const Args);
@@ -731,5 +712,7 @@ __global__ void route5_info(uint32_t* out)
         out[5] = ET * ROWB;          // shared memory: the router's weights, plus ROWB per row of the call (in eights)
         out[6] = ROWB;
         out[7] = R5_X_FMA;
+        out[8] = 1;                  // blocks per row besides the routers
+        out[9] = 0;                  // and blocks per call
     }
 }
