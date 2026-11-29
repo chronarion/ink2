@@ -191,9 +191,14 @@ def install_memory_report():
         return
 
     def capture_model(self, *args, **kwargs):
-        out = orig_capture(self, *args, **kwargs)
         try:
             dev = torch.cuda.current_device()
+            torch.cuda.empty_cache()
+            free0, held0 = torch.cuda.mem_get_info(dev)[0], torch.cuda.memory_reserved(dev)
+        except Exception:  # noqa: BLE001
+            free0 = held0 = None
+        out = orig_capture(self, *args, **kwargs)
+        try:
             segs = [s for s in torch.cuda.memory_snapshot()
                     if s["device"] == dev and tuple(s.get("segment_pool_id", (0, 0))) != (0, 0)]
             sizes = {}
@@ -201,10 +206,16 @@ def install_memory_report():
                 k = round(s["total_size"] / mib)
                 sizes[k] = sizes.get(k, 0) + 1
             big = ", ".join(f"{k} x {n}" for k, n in sorted(sizes.items(), reverse=True)[:24])
+            took = ""
+            if free0 is not None:
+                used = free0 - torch.cuda.mem_get_info(dev)[0]
+                held = torch.cuda.memory_reserved(dev) - held0
+                took = (f"the capture took {used / mib:.1f} MiB: {held / mib:.1f} in the allocator, "
+                        f"{(used - held) / mib:.1f} outside it (kernel code, graphs); ")
             sys.stderr.write(
-                f"INK2_MEMORY graphs captured: their pools hold {sum(s['total_size'] for s in segs) / mib:.1f} MiB in "
-                f"{len(segs)} segments on {len({s['stream'] for s in segs})} streams ({sum(s['active_size'] for s in segs) / mib:.1f} "
-                f"in live tensors); segments by size: {big}\n")
+                f"INK2_MEMORY graphs captured: {took}the graphs' pools hold {sum(s['total_size'] for s in segs) / mib:.1f} "
+                f"MiB in {len(segs)} segments on {len({s['stream'] for s in segs})} streams "
+                f"({sum(s['active_size'] for s in segs) / mib:.1f} in live tensors); segments by size: {big}\n")
         except Exception as e:  # noqa: BLE001
             _LOG(f"graph pool report failed: {e!r}")
         return out

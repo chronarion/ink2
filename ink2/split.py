@@ -171,15 +171,16 @@ class _Part(nn.Module):
         self.register_buffer("ones", torch.ones(self.n_pad, dtype=torch.float32, device=dev), persistent=False)
 
     @classmethod
-    def view(cls, parent, off, n=None, tensors=None):
+    def view(cls, parent, off, n=None, tensors=None, n_pad=None):
         """experts [parent.start + off, parent.start + off + n) of a parent part (n: to its end), sharing its buffers;
         with `tensors`, the four weight tensors are read from those instead (ink2/stage.py: the same experts' bytes,
-        copied into GPU memory)"""
+        copied into GPU memory); n_pad: the expert count its route state is laid out for (default: n in blocks)"""
         v = cls.__new__(cls)
         nn.Module.__init__(v)
         v.n, v.start = (parent.n - off if n is None else n), parent.start + off
         end = off + v.n
-        v.n_pad = _pad(v.n)
+        v.n_pad = _pad(v.n) if n_pad is None else n_pad
+        assert v.n_pad >= v.n
         v.nvfp4, v.shapes, v.topk = parent.nvfp4, parent.shapes, parent.topk
         v.gate_cap, v.up_cap, v.host = parent.gate_cap, parent.up_cap, parent.host and tensors is None
         v._host = {} if tensors is not None else {k: t[off:end] for k, t in parent._host.items()}
@@ -278,10 +279,11 @@ class SplitExperts(nn.Module):
         _dbg.register(layer_id, "hot", self.hot)
         _dbg.register(layer_id, "cold", self.cold)
         # prefill staging (ink2/stage.py): prompt chunks read positions [H, H + K) from a buffer in GPU memory
-        self.stage = _stage.attach(layer_id, self.hot, self.cold, _Part.view) if H else None
+        self.stage = _stage.attach(layer_id, self.hot, self.cold, _Part.view, _pad(max(
+            max(int(h), E - int(h)) for h in (list(pl["hot"].values()) or [H])))) if H else None
         if self.stage is not None:
-            _dbg.register(layer_id, "staged", self.stage.part)
-            _dbg.register(layer_id, "rest", self.stage.rest)
+            for name, part in zip(("staged", "rest", "hot (staged calls)"), self.stage.parts):
+                _dbg.register(layer_id, name, part)
         # the RTX band (ink2/band.py): positions [H, H + W) also run as TR3 on the RTX for decode-sized calls; the
         # Grace part keeps their native copies for prefill; decode reads only the tail [H + W, E) from Grace memory
         from ink2 import band as _band
@@ -423,8 +425,8 @@ class SplitMoE(nn.Module):
             if self.experts.tail is not None:
                 self.experts.tail.warm()
             if self.experts.stage is not None:
-                self.experts.stage.part.warm()
-                self.experts.stage.rest.warm()
+                for part in self.experts.stage.parts:
+                    part.warm()
             if hasattr(self.experts.band, "load"):    # the exact band: its experts from the loaded checkpoint, now
                 self.experts.band.load(self.experts.cold)    # (the first forward is vLLM's warm-up: no graph yet)
             self._warmed = True
@@ -481,7 +483,7 @@ class SplitMoE(nn.Module):
         buf, g, mem = st.workspace(T, x.shape[1])
         partials = k_group_partials(x, gate.weight)     # the router GEMV, once for the three parts
         src = []
-        for part in (st.part, st.rest, ex.hot):
+        for part in st.parts:                           # staged, rest, hot
             plan = st.plan(T, part)
             (src2dst, gammas, rows, tiles), quantized = _stage.route_into(mem, partials, x, gate, part, plan, is_padding)
             _stage.bmm_into(buf, quantized, part.w13_weight, part.w13_weight_scale, part.ones, tiles, plan, 0)
@@ -490,7 +492,7 @@ class SplitMoE(nn.Module):
                                          (rows, tiles[2 * m + 2:], tiles[:m]), plan.tile, *part.scales("w2"))
             _stage.bmm_into(buf, activated, part.w2_weight, part.w2_weight_scale, part.ones, tiles, plan, 1)
             src.append(src2dst)
-            if part is ex.hot:
+            if part is st.hot:
                 break
             _stage.gather(buf, src2dst, g, topk)
             if part is st.rest:

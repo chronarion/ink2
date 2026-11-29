@@ -7,7 +7,7 @@ engines move the first K Grace-resident experts of the next layer into one stagi
 INK2_STAGE_GB: 55 NVFP4 or 30 MXFP8 experts per GB), and the layer then computes those K from the buffer and only the
 others in place. One buffer serves all layers.
 
-The arithmetic does not change. A call of INK2_STAGE_MIN tokens or more (default 2,048; smaller calls and every decode
+The arithmetic does not change. A call of INK2_STAGE_MIN tokens or more (default 1,024; smaller calls and every decode
 step run as before) splits the layer's experts three ways, each part through the image's own route and GEMM kernels:
   staged  positions [H, H + K): the same bytes, read from the staging buffer
   rest    positions [H + K, 384): read in place from Grace memory
@@ -45,7 +45,7 @@ places (ink2/follow.py) are copied before the next forward starts, on the forwar
 waits for that stream first, so a staged expert is never stale.
 
   INK2_STAGE_GB (0)       size of the staging buffer in GB (1e9 bytes); 0 keeps the two-part path for every call
-  INK2_STAGE_MIN (2048)   calls of at least this many tokens take the staged path
+  INK2_STAGE_MIN (1024)   calls of at least this many tokens take the staged path (never calls of up to INK2_PAR_MAX)
 """
 import os
 import sys
@@ -56,17 +56,17 @@ from vllm.triton_utils import tl, triton
 
 GB = float(os.environ.get("INK2_STAGE_GB", "0") or 0)
 # (calls of up to INK2_PAR_MAX tokens run the two parts side by side, ink2/split.py: never staged)
-MIN_T = max(int(os.environ.get("INK2_PAR_MAX", "512")) + 1, int(os.environ.get("INK2_STAGE_MIN", "2048")))
+MIN_T = max(int(os.environ.get("INK2_PAR_MAX", "512")) + 1, int(os.environ.get("INK2_STAGE_MIN", "1024")))
 ENABLE = GB > 0.0
 _PDL = os.environ.get("INK2_PDL", "1") == "1"
 _LOG = lambda m: sys.stderr.write(f"INK2_STAGE {m}\n")
 _WEIGHTS = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
 # buf: the staging buffer; layers: layer id -> LayerStage; serial: counts model forwards (python side; a replayed CUDA
 # graph does not run python, so nothing a replay must repeat may depend on it)
-# pad: experts every part's GEMM plan is laid out for; max_t: the largest call (tokens); ws: the GEMM output buffer;
+# max_t: the largest call (tokens); ws: the kept GEMM output buffer and the memory of a part's quantized rows;
 # g: the buffer of the first two parts' rows; g0: where g starts in the staging buffer (its size if g is elsewhere)
-_S = {"buf": None, "stream": None, "layers": {}, "serial": 0, "wired": False, "late": 0, "pad": 0, "max_t": 0,
-      "ws": None, "g": None, "g0": 0}
+_S = {"buf": None, "stream": None, "layers": {}, "serial": 0, "wired": False, "late": 0, "max_t": 0, "ws": None,
+      "g": None, "g0": 0}
 
 
 def _stream():
@@ -98,8 +98,8 @@ class LayerStage:
     """one layer's staged experts: where they are copied from and to, and the two parts that replace the Grace part
     in a staged call"""
 
-    def __init__(self, layer, hot, cold, make_part):
-        self.layer, self.hot = layer, hot
+    def __init__(self, layer, hot, cold, make_part, pad):
+        self.layer = layer
         buf = _buffer(cold)
         per = sum(cold._host[n][0].numel() * cold._host[n].element_size() for n in _WEIGHTS)
         self.k = k = min(buf.numel() // per, cold.n - 1)
@@ -117,21 +117,25 @@ class LayerStage:
             if cut < size:
                 self.last.append((dst[cut:], src.reshape(-1)[cut:]))
             off += size
-        self.part = make_part(cold, 0, k, tensors)                  # positions [H, H + K), from the buffer
-        self.rest = make_part(cold, k)                              # positions [H + K, 384), in place
+        # The three parts of a staged call. Each has its own route state, laid out for `pad` experts: the same count for
+        # every part of every layer, so that one compiled route kernel and one buffer size serve them all (the image's
+        # route kernels are compiled per count and call size).
+        self.part = make_part(cold, 0, k, tensors, n_pad=pad)       # positions [H, H + K), from the buffer
+        self.rest = make_part(cold, k, n_pad=pad)                   # positions [H + K, 384), in place
+        self.hot = make_part(hot, 0, n_pad=pad)                     # positions [0, H), GPU memory
+        self.parts = (self.part, self.rest, self.hot)
+        self.pad = pad
         self.ev = torch.cuda.Event()
         self.mark = -1              # the forward (serial) whose copy was arranged for this layer
         self.forked = -1            # the forward whose first half runs on the copies' stream, not yet awaited
         self.self_issue = True      # no staged layer before this one starts its copy: its attention step does
 
     def plan(self, tokens, part):
-        """the part's GEMM plan for a staged call, laid out for as many experts as the largest part of any layer has:
-        every part of every layer then needs buffers of one size (only the buffer sizes and the number of launched
-        tiles follow the plan's expert count; the rows and their order are the same)"""
-        if not _S["pad"]:
-            _S["pad"] = max(max(p.n_pad for p in (st.hot, st.part, st.rest)) for st in _S["layers"].values())
+        """the part's GEMM plan for a staged call, laid out for `pad` experts like its route state: every part of every
+        layer then needs buffers of one size (only the buffer sizes and the number of launched tiles follow the
+        plan's expert count; the rows and their order are the same)"""
         from vllm.models.inkling2.ops.trtllm_bmm import expert_plan
-        return expert_plan(tokens, part.topk, _S["pad"], part.nvfp4, part.shapes)
+        return expert_plan(tokens, part.topk, self.pad, part.nvfp4, part.shapes)
 
     def workspace(self, tokens, hidden):
         """(GEMM output buffer of one part, G, memory of a part's quantized rows) for a call of `tokens` tokens: views
@@ -212,8 +216,9 @@ class LayerStage:
         self.forked = -1
 
 
-def attach(layer, hot, cold, make_part):
-    """the layer's LayerStage, or None (staging off, or nothing to stage)"""
+def attach(layer, hot, cold, make_part, pad):
+    """the layer's LayerStage, or None (staging off, or nothing to stage); pad: an expert count, the same for all
+    layers, that no part of any layer exceeds"""
     if not ENABLE or cold.n < 2:
         return None
     if not _S["max_t"]:         # the largest call the server makes (INK2_STAGE_MAX: outside a server)
@@ -223,7 +228,7 @@ def attach(layer, hot, cold, make_part):
         except Exception:  # noqa: BLE001
             _S["max_t"] = 8192
         _S["max_t"] = int(os.environ.get("INK2_STAGE_MAX", _S["max_t"]))
-    st = LayerStage(layer, hot, cold, make_part)
+    st = LayerStage(layer, hot, cold, make_part, max(pad, hot.n_pad, cold.n_pad))
     if st.k < 1:
         return None
     _S["layers"][layer] = st
