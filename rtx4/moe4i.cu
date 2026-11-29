@@ -1036,7 +1036,10 @@ void moe4i_forward(at::Tensor x, at::Tensor ids, at::Tensor gam, int64_t nb, int
     TORCH_CHECK(lut.numel() == 0 || (lut.numel() == 2 * 65536 && lut.scalar_type() == at::kFloat && lut.is_contiguous()
                                      && lut.device() == ids.device()), "moe4i: lut fp32 [2][65536]");
     TORCH_CHECK(scr.size() == 8 && scr[3].scalar_type() == at::kLong && scr[7].scalar_type() == at::kLong, "moe4i: scratch");
-    for (const auto& t : {gam, w13, w2, out}) TORCH_CHECK(t.device() == ids.device(), "moe4i: device");
+    for (const auto& t : {gam, w13, w2}) TORCH_CHECK(t.device() == ids.device(), "moe4i: device");
+    // out may be a GPU view of pinned host memory (the band's slot), written through its unified address; such a view
+    // can carry another GPU's index (vLLM's get_accelerator_view_from_cpu_tensor), so only its kind is checked
+    TORCH_CHECK(out.is_cuda(), "moe4i: out must be on a GPU or a GPU view of pinned host memory");
     const int* rd = nullptr;
     if (rows.numel())
     {
