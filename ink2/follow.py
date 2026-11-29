@@ -23,7 +23,8 @@ expert's rows are charged what a row costs at a band position. The evicted exper
 go to the RTX first (band4.prepare: one copy on the forward's stream, the rest on the RTX's) and the swap is applied at
 a later tick, once they are complete there (band4.commit, then the usual exchange), so the band never computes with a
 half-written expert and the three places of an expert (gate row, weights, RTX bytes) change between the same two
-forwards. One band swap per layer can be in preparation; band swaps count in the swaps per tick.
+forwards. One band swap per layer can be in preparation; band swaps count in the swaps per tick. Only on layers where
+the RTX forms the same sums as the GB300 (NVFP4): elsewhere an expert's result would depend on its tier.
   INK2_FOLLOW (default 1), INK2_FOLLOW_PRIOR (routing counts json; default: the placement's corpus counts),
   INK2_FOLLOW_PERIOD 8, _SWAPS 4, _TAU_F 128, _TAU_M 1024, _Z 2.0, _KAPPA 128, _TH 512, _TM 4096, _MARGIN 2, _PMAX 128,
   _GRACE 128, _GRACE_OUT 256, _COST_NV 5.8, _COST_MX 4.1 (reads per swap), _SELFTEST=1 (log the swap cost at arm time),
@@ -97,8 +98,9 @@ class Follow:
 
     @staticmethod
     def band_promotion(band):
-        """this layer's band can trade experts with GPU memory (the exact band with a spare slot, INK2_FOLLOW_BAND)"""
-        return BAND > 0.0 and band is not None and hasattr(band, "prepare")
+        """this layer's band can trade experts with GPU memory: the exact band on a layer where the RTX computes the
+        same bits as the GB300 (band4.py: movable, a spare slot), with INK2_FOLLOW_BAND"""
+        return BAND > 0.0 and bool(getattr(band, "movable", False))
 
     def register(self, layer, moe):
         self.moes[layer] = moe

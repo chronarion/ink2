@@ -33,6 +33,9 @@ prepare() copies the expert from GPU memory through a pinned host buffer into th
 nothing the band computes with changes meanwhile; once that copy is complete, commit() points the band's tables at
 the spare slot, between two forwards, and the old slot becomes the spare. The same experts' bytes in other places, so
 the outputs do not depend on the placement. One swap per layer can be in preparation, INK2_FOLLOW_SWAPS (4) in all.
+NVFP4 layers only (`movable`): there the RTX forms the same sums as the GB300, so an expert's rows are the same
+bits wherever it is computed. An MXFP8 layer's sums are rounded in another order on the RTX (rule `all` of the
+placement): its band experts stay where the placement put them.
 """
 import contextlib
 import os
@@ -50,8 +53,8 @@ MAXR = max(1, min(int(os.environ.get("INK2_BAND_MAX", "32")), MAX_TOKENS))
 ROWS = -(-MAXR // 8) * 8                  # slot rows: whole 8-row tiles of the block scales' R8c4 layout
 BUILD = os.environ.get("INK2_BAND4_BUILD", "fast")
 RESERVE = float(os.environ.get("INK2_BAND4_RESERVE_GB", "2")) * 1e9
-# one spare slot per layer when band experts can be promoted (ink2/follow.py), and staging buffers for POOL demoted
-# experts on their way to the RTX at a time
+# one spare slot per NVFP4 layer when band experts can be promoted (ink2/follow.py), and staging buffers for POOL
+# demoted experts on their way to the RTX at a time
 SPARE = int(os.environ.get("INK2_FOLLOW", "1") == "1" and float(os.environ.get("INK2_FOLLOW_BAND", "0") or 0) > 0)
 POOL = max(1, int(os.environ.get("INK2_FOLLOW_SWAPS", "4"))) if SPARE else 1
 HID = 4608
@@ -121,6 +124,16 @@ def _event():
     return torch.cuda.Event()
 
 
+def _movable(fmt):
+    """a layer of this format can trade experts with GPU memory"""
+    return any(b.movable and b.fmt == fmt for b in _STATE["layers"])
+
+
+def _pool(fmt):
+    """staging buffers of a format: POOL where its layers can trade experts, else the load's one"""
+    return POOL if _movable(fmt) else 1
+
+
 def _staging(fmt):
     """per format, once: the gather index that packs an expert (rtx4/moe4i.py engine_index) and the staging buffers an
     expert passes through in the engine's layout, both on the RTX: one for the load; with promotion POOL of them, each
@@ -130,9 +143,9 @@ def _staging(fmt):
         mo, dev = S["moe4i"], S["dev"]
         nb = mo.EXPERT_BYTES[fmt]
         sets = []
-        for _ in range(POOL):
+        for _ in range(_pool(fmt)):
             st = SimpleNamespace(raw=torch.empty(nb, dtype=torch.uint8, device=dev), host=None, amax=None, used=False)
-            if SPARE:
+            if _movable(fmt):
                 # (allocated and touched now: a first copy into fresh pinned pages would stall a decode step)
                 st.host = torch.zeros(nb, dtype=torch.uint8, device="cpu").pin_memory()
                 st.amax = torch.zeros(2, dtype=torch.float32, device="cpu").pin_memory()
@@ -191,11 +204,12 @@ class LayerBand4:
         if W > S["m"].NBMAX:
             _fail(f"layer {layer}: {W} experts in the band, the kernel takes {S['m'].NBMAX} per layer (placement)")
         self.fmt = mo.NVFP4 if nvfp4 else mo.MXFP8
+        self.movable = bool(SPARE) and nvfp4      # its experts can trade places with experts in GPU memory
         self.band = None                          # built by load(), once the engine's parts hold the checkpoint
         self.nq = HID // 2 if nvfp4 else HID      # slot bytes per row: values, block scales
         self.ns = HID // 16 if nvfp4 else HID // 32
         S["layers"].append(self)
-        S["need"] += (W + SPARE) * mo.EXPERT_BYTES[self.fmt]
+        S["need"] += (W + self.movable) * mo.EXPERT_BYTES[self.fmt]
         with torch.cuda.device(S["dev"]):
             self.ids_r = torch.empty(ROWS, topk, dtype=torch.int32, device=S["dev"])
             self.gam_r = torch.empty(ROWS, topk, dtype=torch.float32, device=S["dev"])
@@ -244,7 +258,7 @@ class LayerBand4:
         if "checked" not in S:
             # the whole placement against the RTX's free memory, before the first copy: the experts (and a spare slot
             # per layer with promotion), and per format the gather index (int32) and the staging buffers
-            S["need"] += sum((4 + POOL) * mo.EXPERT_BYTES[f] for f in {b.fmt for b in S["layers"]})
+            S["need"] += sum((4 + _pool(f)) * mo.EXPERT_BYTES[f] for f in {b.fmt for b in S["layers"]})
             free = torch.cuda.mem_get_info(dev)[0]
             if free < S["need"] + RESERVE:
                 _fail(f"the placement needs {S['need'] / 1e9:.1f} GB on {S['gpu']}, which has {free / 1e9:.1f} GB free "
@@ -265,7 +279,7 @@ class LayerBand4:
             size = sum(b.W * mo.EXPERT_BYTES[b.fmt] for b in S["layers"])
             _LOG(f"{nv} NVFP4 + {mx} MXFP8 experts of {len(S['layers'])} layers on {S['gpu']}: {size / 1e9:.1f} GB "
                  f"in {S['seconds']:.0f} s, {free / 1e9:.1f} GB left free"
-                 + (" (one spare slot per layer)" if SPARE else "")
+                 + (f" (a spare slot in {sum(b.movable for b in S['layers'])} layers)" if SPARE else "")
                  + f"; the serving GPU's free memory changed by {S['main'] / 2 ** 20:.1f} MiB during the loads")
 
     def _fill(self, cold_part):
@@ -274,7 +288,7 @@ class LayerBand4:
         nb, n13 = mo.EXPERT_BYTES[self.fmt], mo.UNITS13 * mo.UB[self.fmt]
         index, raw = _staging(self.fmt).index, _staging(self.fmt).sets[0].raw
         host = [cold_part._host[n] for n in mo.ENGINE_TENSORS]          # the Grace part's registered host tensors
-        self.buf = buf = torch.empty(self.W + SPARE, nb, dtype=torch.uint8, device=dev)
+        self.buf = buf = torch.empty(self.W + self.movable, nb, dtype=torch.uint8, device=dev)
         for j in range(self.W):
             mo.stage_engine(raw, [h[j] for h in host])                   # host -> RTX (in stream order)
             torch.index_select(raw, 0, index, out=buf[j])                # packed
@@ -288,14 +302,14 @@ class LayerBand4:
         # promotion: which slot of buf holds each local id, the free slot, the demoted expert's weight amax and the
         # staging set while it is on its way
         self.slot, self.spare, self.flight = list(range(self.W)), self.W, None
-        if SPARE:
+        if self.movable:
             self.a_new = torch.zeros(2, dtype=torch.float32, device=dev)
             self.ev_main, self.ev_tab = _event(), _event()
 
     # ---- promotion: an expert from GPU memory takes a band position (ink2/follow.py calls these between forwards) ----
     def can_prepare(self):
         """this layer's spare slot is not being filled and a staging set is free"""
-        return bool(SPARE) and self.flight is None and _free_set(self.fmt) is not None
+        return self.movable and self.flight is None and _free_set(self.fmt) is not None
 
     def prepare(self, hot_part, s, main):
         """the expert in slot s of the GPU-memory part, as the engine stores it -> a pinned host buffer (a copy on the
