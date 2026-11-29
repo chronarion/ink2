@@ -89,7 +89,9 @@ export INK2_DRAFT_FP8=${INK2_DRAFT_FP8:-1}
 STATE=${STATE:-$E/state}
 log() { echo "[ink2 $(date +%T)] $*"; }
 
-down() { docker rm -f $NAME >/dev/null 2>&1 || true; log down; }
+down() { docker rm -f $NAME >/dev/null 2>&1 || true
+  for i in $(seq 1 60); do docker inspect $NAME >/dev/null 2>&1 || break; sleep 1; done   # removal can lag behind rm -f
+  log down; }
 
 up() {
   down
