@@ -45,6 +45,9 @@ fi
 # little (quick cells, 11-28: +38% at 1 request over the band alone); its placement has a smaller GPU set, which leaves the
 # drafter's memory to the KV cache (KV not below the standard profile's). SPEC= turns drafting off.
 # INK2_BAND4_BUILD=fast (default) | fasti | exact: the RTX kernel's build (ink2/band4.py).
+# INK2_FOLLOW_BAND=0.25 (off by default): the expert set that follows the text may also trade an expert in GPU memory
+# for one on the RTX; the number is what a row computed on the RTX costs next to a row read from Grace memory
+# (ink2/follow.py). INK2_BAND_MIN_T=2: one-row calls skip the RTX and take the two-tier path.
 if [ "${BAND4:-0}" = 1 ]; then
   if [ "$PROFILE" != standard ]; then echo "BAND4=1 is for the standard profile (the fast profile has its own RTX band)"; exit 2; fi
   SPEC=${SPEC-'{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic","num_speculative_tokens_per_batch_size":[[1,1,3],[2,16,1],[17,32,0]]}'}
