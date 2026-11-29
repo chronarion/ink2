@@ -13,6 +13,8 @@ One routed NVFP4 expert e, token row x (bf16), routing weight gamma (fp32):
     per 16-block b:  s6 = e4m3(min(bmax * (enc * fl(1/6)), 448)),  s4 = e4m3(min(bmax * (enc * 0.25), 448))
                      i6 = min(1 / (s6 * dec), FLT_MAX), i4 likewise;  q6 = e2m1(x * i6), q4 = e2m1(x * i4)
                      err = pairwise-summed |(q * s) * outer - x|;  the 4-based candidate wins iff err4 < err6
+                     (the product and the subtraction are FUSED, one rounding, where the GB300's binary fuses them:
+                     every column of a token row, the first 2,048 columns of an activation row; see nvfp4_quantize)
     acc1[j] = sum_k (qx[k] sx[k/16]) (qw13[j,k] sw13[j,k/16])                    fp32 accumulation (hardware order)
     rs1     = (x_amax * w13_amax[e]) * rcp(1536 * den13)                         [fp32 RN; rcp correctly rounded]
     gu[j]   = bf16(acc1[j] * rs1)                 j = 2i gate_i, 2i + 1 up_i
@@ -42,6 +44,9 @@ C_6 = F32(1.0 / 6.0)
 GATE_CAP, UP_CAP = 4.0, 25.0
 FX = 20                                     # fixed-point unit of a dot product: 2^-20 (exact, see above)
 E2M1_MAG = np.array([0, .5, 1, 1.5, 2, 3, 4, 6], dtype=np.float32)
+# columns below which the quantizers' error term is fused on the GB300 (nvfp4_quantize): token rows (4,608 wide: every
+# row quantizer of the image and the engine), activation rows (2,304 wide, calls of up to 2,048 tokens)
+X_FMA_COLS, ACT_FMA_COLS = 4608, 2048
 
 
 # ---- number formats ---------------------------------------------------------------------------------------------------
@@ -124,11 +129,23 @@ def codes2(q):
 
 
 # ---- activation quantizers (the image's Triton code, same fp32 operations in the same order) ---------------------------
-def nvfp4_quantize(x):
+def nvfp4_quantize(x, fma_cols=0):
     """x fp32 [M, K] (bf16 values) -> packed e2m1 uint8 [M, K/2], e4m3 scale bytes uint8 [M, K/16] (row-major),
-    amax fp32 [M].   ops/moe.py _quantize_x + ops/nvfp4.py _quantize_block"""
+    amax fp32 [M].   ops/moe.py _quantize_x + ops/nvfp4.py _quantize_block
+
+    fma_cols: the error term |(q * s) * outer - x| of the columns below it is computed with ONE rounding (a fused
+    multiply-subtract), of the others with two (the product rounded first), which is what the image's source says for
+    every column (fma_cols = 0). The image compiles its kernels without FMA contraction (mul.rn / sub.rn in the PTX,
+    ptxas --fmad=false), but the server's ptxas (the CUDA 13.0 toolkit's: FlashInfer points Triton at it) fuses the
+    PACKED pairs (mul.rn.f32x2 + sub.rn.f32x2 -> FFMA2). Whether a kernel's error terms are packed follows from how many
+    elements a thread holds: all of them in every token-row quantizer (the fused route, the scatter kernels, the
+    stand-alone quantizer at K = 4608, the engine's route3), and in the fused activation kernel the 2,048-column head
+    part but not the 256-column tail (decode-sized calls). The two forms agree except in near-tied blocks (about
+    6 in 10,000 activation blocks), where the choice then differs. Use X_FMA_COLS / ACT_FMA_COLS for the GB300's
+    quantization of token rows / activation rows."""
     x = np.ascontiguousarray(x, dtype=np.float32)
     M, K = x.shape
+    fused = (np.arange(K // 16) * 16 < fma_cols)[None, :, None]
     with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
         amax = np.abs(x).max(1)
         enc = np.minimum(F32(1536.0) / amax, FP32_MAX).astype(np.float32)
@@ -144,6 +161,10 @@ def nvfp4_quantize(x):
             nib, val = e2m1_rn((xb * inv[..., None]).astype(np.float32))
             rec = ((val * s[..., None]).astype(np.float32) * outer[:, None, None]).astype(np.float32)
             err = np.abs((rec - xb).astype(np.float32))
+            if fma_cols > 0:
+                # one rounding: q * s is exact, its product with outer and the difference are exact in fp64
+                p = (val.astype(np.float64) * s[..., None].astype(np.float64)) * outer[:, None, None].astype(np.float64)
+                err = np.where(fused, np.abs((p - xb.astype(np.float64)).astype(np.float32)), err)
             for _ in range(4):                                   # pairwise tree: (0+1), (2+3), ... (ops/nvfp4.py)
                 err = (err[..., 0::2] + err[..., 1::2]).astype(np.float32)
             cand.append((sb, nib, err[..., 0]))
@@ -415,12 +436,12 @@ class Nvfp4Expert:
         """x fp32 [R, H] (bf16 values), gamma fp32 [R] -> d fp32 [R, H]: the expert's bf16 down output per row
         (what the GEMM hands to the combine). variant: the accumulation model of both GEMMs.
         xquant: (xq, xs, xamax) to reuse a quantization of x. keep: also return the intermediate stages."""
-        xq, xs, xa = xquant if xquant is not None else nvfp4_quantize(x)
+        xq, xs, xa = xquant if xquant is not None else nvfp4_quantize(x, X_FMA_COLS)
         acc1 = self.W13.gemm(xq, xs, (variant,), segments)[variant]                    # [N13, R]
         rs1 = row_scale(xa, self.a13, self.rcp13)
         gu = bf16_rn((fx_to_f32(acc1).T * rs1[:, None]).astype(np.float32))            # [R, N13]
         a = situ(gu, gamma, tables)
-        aq, as_, aa = nvfp4_quantize(a)
+        aq, as_, aa = nvfp4_quantize(a, ACT_FMA_COLS)
         acc2 = self.W2.gemm(aq, as_, (variant,), segments)[variant]
         rs2 = row_scale(aa, self.a2, self.rcp2)
         d = bf16_rn((fx_to_f32(acc2).T * rs2[:, None]).astype(np.float32))
@@ -510,11 +531,13 @@ class RefBand:
             self.rcp13 = self.rcp2 = F32(0.0)
 
 
-def kernel_call(band, x, ids, gam, exact=True, nw=48, minu=1, fpp=16, tables=None, round_bf16=True, R=None, xquant=None):
+def kernel_call(band, x, ids, gam, exact=True, nw=48, minu=1, fpp=16, tables=None, round_bf16=True, R=None, xquant=None,
+                x_fma=None, act_fma=None):
     """moe4i's chain in numpy. band: RefBand; x fp32 [Rmax, H] (bf16 values); ids int [Rmax, 8] local band ids (-1: not in
     the band); gam fp32 [Rmax, 8]; exact: the default build (False: -DMOE4I_FAST under the emulator's MMA model, needs
     the stream warps nw = grid * 8 and minu to reproduce the split; MXFP8 always uses that model); R: live rows (rows
-    word). Returns per stage: xq (values, scales[, amax]), gu int64 [512, 4608] (fixed point), gub [512, 4608] the bf16
+    word); x_fma / act_fma: the kernel's MOE4I_X_FMA_COLS / MOE4I_ACT_FMA_COLS (default: X_FMA_COLS / ACT_FMA_COLS, the
+    GB300's forms; 0: the unfused error term everywhere). Returns per stage: xq (values, scales[, amax]), gu int64 [512, 4608] (fixed point), gub [512, 4608] the bf16
     gate/up outputs, a [512, 2304] the bf16 activations, aq / as_ / rs2, ds int64, d [512, 4608] the bf16 down outputs,
     out fp32 [Rmax, 4608], picks (sorted), plan."""
     fmt = band.fmt
@@ -523,8 +546,9 @@ def kernel_call(band, x, ids, gam, exact=True, nw=48, minu=1, fpp=16, tables=Non
     ids = np.where(np.arange(ids.shape[0])[:, None] < R, ids, -1)
     plan = kernel_plan(ids, band.nb, fpp)
     nv = len(plan)
-    quant = nvfp4_quantize if fmt == 0 else mxfp8_quantize
-    xq = xquant if xquant is not None else quant(x)
+    x_fma = X_FMA_COLS if x_fma is None else x_fma
+    act_fma = ACT_FMA_COLS if act_fma is None else act_fma
+    xq = xquant if xquant is not None else (nvfp4_quantize(x, x_fma) if fmt == 0 else mxfp8_quantize(x))
 
     def gemm(M, q, s, v, kbn):
         if fmt == 0:
@@ -554,7 +578,7 @@ def kernel_call(band, x, ids, gam, exact=True, nw=48, minu=1, fpp=16, tables=Non
         gub[pk] = bf16_rn(g)
         a_all[pk] = situ(gub[pk], np.asarray(gam, np.float32).reshape(-1)[pk], tables)
         if fmt == 0:
-            q, s, aa = nvfp4_quantize(a_all[pk])
+            q, s, aa = nvfp4_quantize(a_all[pk], act_fma)
             rs2[pk] = ((aa * band.a2[ee]).astype(np.float32) * band.rcp2).astype(np.float32)
         else:
             q, s = mxfp8_quantize(a_all[pk])

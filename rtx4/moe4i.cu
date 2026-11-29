@@ -14,6 +14,13 @@
 //   a row  -> NVFP4 (row amax of a) | MXFP8, as vLLM's swiglu_quantize
 //   down    = bf16( S2 * ((a_amax * w2_amax) * rcp_rn(1536 * den2)) )                                    (MXFP8: bf16(S2))
 //   out[r]  = sum over the row's band slots, in slot order, of down (fp32)             -> combine2's `extra`
+// The quantizers' 4-vs-6 choice compares sums of |(q * s) * outer - x|. The image writes a multiply and a subtract and
+// compiles without FMA contraction, but the server's assembler (the CUDA 13.0 ptxas FlashInfer points Triton at) fuses
+// them wherever the compiler packed two floats into one instruction: in every row quantizer (all 4,608 input columns)
+// and, for decode-sized calls, in the first 2,048 of an activation row's 2,304 columns; the last 256 stay unfused. In
+// near-tied blocks (about 6 in 10,000 activation blocks) the two forms can choose differently, so this file follows
+// the GB300's binary: MOE4I_X_FMA_COLS (4608) and MOE4I_ACT_FMA_COLS (2048) are the columns below which the error
+// term is fused; 0 gives the unfused IEEE form of the image's source everywhere.
 // Every PRODUCT is the official one. The sums:
 //   * NVFP4, default build ("exact"): the block-scaled FP4 MMA (mma.sync kind::mxf4nvf4, 4 scales per 64 k) is run once
 //     per 16-k scale block with the other three scales of the activation zeroed and a zero accumulator, so one MMA result
@@ -67,6 +74,13 @@ constexpr int QT = 288;                                // prep block: 288 thread
 constexpr int AT = 160;                                // act block: 144 threads x 16 values = one 2304 row
 constexpr float FP32_MAX = 3.4028234663852886e38f;
 constexpr float GATE_CAP = 4.0f, UP_CAP = 25.0f;       // config mlp_gate_softcap / mlp_up_softcap
+#ifndef MOE4I_X_FMA_COLS
+#define MOE4I_X_FMA_COLS 4608
+#endif
+#ifndef MOE4I_ACT_FMA_COLS
+#define MOE4I_ACT_FMA_COLS 2048
+#endif
+constexpr int X_FMA_COLS = MOE4I_X_FMA_COLS, ACT_FMA_COLS = MOE4I_ACT_FMA_COLS;   // fused error terms below (see the header)
 static_assert(NT == NBMAX, "one plan thread per band expert");
 static_assert(N13 == H, "both matrices have 4608 output rows");
 #ifdef MOE4I_FAST
@@ -220,12 +234,15 @@ __device__ __forceinline__ float e2m1_val(uint32_t nib)
     const float m = (float) ((0xC8643210u >> (4 * (nib & 7))) & 15u) * 0.5f;
     return (nib & 8) ? -m : m;
 }
-__device__ __forceinline__ float rec_err(uint32_t nib, float scale, float outer, float x)
+// reconstruction error of one value: q * s is exact; fused: one rounding of (q * s) * outer - x, as the GB300's packed
+// FFMA2 computes it; else the product is rounded before the subtraction
+__device__ __forceinline__ float rec_err(uint32_t nib, float scale, float outer, float x, bool fused)
 {
-    return fabsf(__fsub_rn(__fmul_rn(__fmul_rn(e2m1_val(nib), scale), outer), x));
+    const float r = __fmul_rn(e2m1_val(nib), scale);
+    return fabsf(fused ? __fmaf_rn(r, outer, -x) : __fsub_rn(__fmul_rn(r, outer), x));
 }
 // one 16-block of NVFP4 with the fouroversix_mae rule: 8 packed bytes (w0, w1) and the e4m3 scale byte
-__device__ __forceinline__ void nv4_block(const float (&x)[16], float enc, float dec, float outer,
+__device__ __forceinline__ void nv4_block(const float (&x)[16], float enc, float dec, float outer, bool fused,
                                           uint32_t& w0, uint32_t& w1, uint32_t& sbyte)
 {
     float bm = 0.f;
@@ -242,8 +259,8 @@ __device__ __forceinline__ void nv4_block(const float (&x)[16], float enc, float
     {
         p6[k] = e2m1x2(__fmul_rn(x[2 * k], i6), __fmul_rn(x[2 * k + 1], i6));
         p4[k] = e2m1x2(__fmul_rn(x[2 * k], i4), __fmul_rn(x[2 * k + 1], i4));
-        e6[k] = __fadd_rn(rec_err(p6[k] & 15u, s6, outer, x[2 * k]), rec_err(p6[k] >> 4, s6, outer, x[2 * k + 1]));
-        e4[k] = __fadd_rn(rec_err(p4[k] & 15u, s4, outer, x[2 * k]), rec_err(p4[k] >> 4, s4, outer, x[2 * k + 1]));
+        e6[k] = __fadd_rn(rec_err(p6[k] & 15u, s6, outer, x[2 * k], fused), rec_err(p6[k] >> 4, s6, outer, x[2 * k + 1], fused));
+        e4[k] = __fadd_rn(rec_err(p4[k] & 15u, s4, outer, x[2 * k], fused), rec_err(p4[k] >> 4, s4, outer, x[2 * k + 1], fused));
     }
     // pairwise sums of adjacent pairs (vLLM's _block_error / _candidate tree)
     const float E6 = __fadd_rn(__fadd_rn(__fadd_rn(e6[0], e6[1]), __fadd_rn(e6[2], e6[3])),
@@ -652,7 +669,7 @@ __global__ void __launch_bounds__(QT) moe4i_prep_kernel(const uint16_t* __restri
             float enc, dec, outer;
             nv4_row_scales(amax, enc, dec, outer);
             uint32_t w0, w1, sb;
-            nv4_block(v, enc, dec, outer, w0, w1, sb);
+            nv4_block(v, enc, dec, outer, 16 * t < X_FMA_COLS, w0, w1, sb);
             *(uint2*) (sc.xq + (size_t) r * (H / 2) + 8 * t) = make_uint2(w0, w1);
             sc.xs[(size_t) r * (H / 16) + t] = (uint8_t) sb;
             if (t == 0) sc.xa[r] = amax;
@@ -730,7 +747,7 @@ __global__ void __launch_bounds__(AT) moe4i_act_kernel(const int* __restrict__ i
                 float enc, dec, outer;
                 nv4_row_scales(amax, enc, dec, outer);
                 uint32_t w0, w1, sb;
-                nv4_block(a, enc, dec, outer, w0, w1, sb);
+                nv4_block(a, enc, dec, outer, 16 * t < ACT_FMA_COLS, w0, w1, sb);
                 *(uint2*) (sc.aq + (size_t) i * (I / 2) + 8 * t) = make_uint2(w0, w1);
                 sc.as[(size_t) i * (I / 16) + t] = (uint8_t) sb;
             }
@@ -879,7 +896,8 @@ int moe4i_host_exact() { return EXACT ? 1 : 0; }
 int moe4i_host_const(int which)
 {
     switch (which) { case 0: return H; case 1: return I; case 2: return MAXR; case 3: return NBMAX; case 4: return FPP;
-                     case 5: return Fm<NVFP4>::UB; case 6: return Fm<MXFP8>::UB; default: return -1; }
+                     case 5: return Fm<NVFP4>::UB; case 6: return Fm<MXFP8>::UB; case 7: return X_FMA_COLS;
+                     case 8: return ACT_FMA_COLS; default: return -1; }
 }
 // scratch pointers: xq [MAXR][H] u8, xs [MAXR][H/16] u8, xa [MAXR] f32, gu [MAXP][N13] u64, aq [MAXP][I] u8,
 // as [MAXP][I/16] u8, rs2 [MAXP] f32, ds [MAXP][H] u64 (gu and ds zero on entry); w13 / w2: nb pointers to packed experts
@@ -1057,5 +1075,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.attr("UB_NVFP4") = Fm<NVFP4>::UB; m.attr("UB_MXFP8") = Fm<MXFP8>::UB;
     m.attr("UNITS13") = G * KB13; m.attr("UNITS2") = G * KB2; m.attr("EXACT") = EXACT;
     m.attr("S4") = Cfg<NVFP4>::S; m.attr("C4") = Cfg<NVFP4>::C; m.attr("S8") = Cfg<MXFP8>::S; m.attr("C8") = Cfg<MXFP8>::C;
+    m.attr("X_FMA_COLS") = X_FMA_COLS; m.attr("ACT_FMA_COLS") = ACT_FMA_COLS;
 }
 #endif
