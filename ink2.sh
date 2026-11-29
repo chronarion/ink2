@@ -45,9 +45,10 @@ fi
 # little (quick cells, 11-28: +38% at 1 request over the band alone); its placement has a smaller GPU set, which leaves the
 # drafter's memory to the KV cache (KV not below the standard profile's). SPEC= turns drafting off.
 # INK2_BAND4_BUILD=fast (default) | fasti | exact: the RTX kernel's build (ink2/band4.py).
-# INK2_FOLLOW_BAND=0.25 (off by default): the expert set that follows the text may also trade an expert in GPU memory
-# for one on the RTX; the number is what a row computed on the RTX costs next to a row read from Grace memory
-# (ink2/follow.py). INK2_BAND_MIN_T=2: one-row calls skip the RTX and take the two-tier path.
+# INK2_FOLLOW_BAND=0.25 (default with BAND4=1): the expert set that follows the text may also trade an expert in GPU
+# memory for one on the RTX (NVFP4 layers; the outputs do not change); the number is what a row computed on the RTX
+# costs next to a row read from Grace memory (ink2/follow.py); 0 keeps the band's experts where they are (quick cells,
+# 11-28: +2.6 / +4.3 / +4.7% at 1 / 8 / 16 requests with it). INK2_BAND_MIN_T=2: one-row calls skip the RTX.
 if [ "${BAND4:-0}" = 1 ]; then
   if [ "$PROFILE" != standard ]; then echo "BAND4=1 is for the standard profile (the fast profile has its own RTX band)"; exit 2; fi
   SPEC=${SPEC-'{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic","num_speculative_tokens_per_batch_size":[[1,1,3],[2,16,1],[17,32,0]]}'}
@@ -58,7 +59,7 @@ if [ "${BAND4:-0}" = 1 ]; then
       echo "BAND4=1 needs a second GPU: $RTX is not on this machine (nvidia-smi -L). Start without BAND4, or set RTX to the RTX PRO 6000's UUID"; exit 2 ;;
     esac
   fi
-  export INK2_BAND=official INK2_BAND_MAX=${INK2_BAND_MAX:-32}
+  export INK2_BAND=official INK2_BAND_MAX=${INK2_BAND_MAX:-32} INK2_FOLLOW_BAND=${INK2_FOLLOW_BAND:-0.25}
   export INK2_PLACEMENT=${INK2_PLACEMENT:-/ink2engine/placement/band4-${BAND4_RULE:-nv}-86${SPEC:+-dspark}.json}
   RTX_SRC=${RTX_SRC:-$E/rtx4}
 fi
@@ -86,9 +87,10 @@ export INK2_CONVSTATE=${INK2_CONVSTATE:-1}
 # but it adds in another order than the separate kernels and its result for a row depends on the batch (the standard
 # profile's request-order check: 92/96 and 169/192 with it, 96/96 and 189/192 without): fast profile only
 if [ "$PROFILE" = fast ]; then export INK2_CONVMIX=${INK2_CONVMIX:-1}; else export INK2_CONVMIX=${INK2_CONVMIX:-0}; fi
-# the DSpark drafter's dense layers in FP8 when drafting is on (ink2/draft8.py): 1.54 GiB more KV cache (+37K tokens in
-# the fast profile), the same speed; speculative sampling keeps the model's own distribution, so outputs do not change
-export INK2_DRAFT_FP8=${INK2_DRAFT_FP8:-1}
+# INK2_DRAFT_FP8=1: the DSpark drafter's dense layers in FP8 (ink2/draft8.py): 1.54 GiB more KV cache (+37K tokens in
+# the fast profile) at the same step rate, but slightly fewer drafts accepted (about -2% tokens per second at 1 and 8
+# requests, quick cells 11-28); speculative sampling keeps the model's own distribution. Off by default.
+export INK2_DRAFT_FP8=${INK2_DRAFT_FP8:-0}
 STATE=${STATE:-$E/state}
 log() { echo "[ink2 $(date +%T)] $*"; }
 
