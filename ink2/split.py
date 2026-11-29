@@ -87,6 +87,9 @@ _PAD = int(os.environ.get("INK2_PAD", "64"))
 # INK2_ROUTE3 (default 1; 0: the three routes): band calls of up to 32 tokens route once (ink2/route3.py: the hot and
 # tail layouts and the band slot from one router GEMV and top-k) instead of three route launches and the band's send
 _ROUTE3 = os.environ.get("INK2_ROUTE3", "1") == "1"
+# INK2_ROUTE5=1 (default 0): the same call through one compact CUDA kernel instead (ink2/route5.py, mega/route5.cu):
+# route3's outputs byte for byte, on a shorter path
+_ROUTE5 = os.environ.get("INK2_ROUTE5", "0") == "1"
 
 
 def _pad(n):
@@ -296,6 +299,10 @@ class SplitExperts(nn.Module):
             _gb.register(layer_id, self)
             _dbg.register(layer_id, "tail", self.tail)
             _dbg.register(layer_id, "band", self.band)
+            if _ROUTE5 and _ROUTE3 and not _gb.ENABLE:
+                # built, loaded and its scratch allocated now: nothing of that may happen during a graph capture
+                from ink2 import route5 as _r5
+                _r5.setup(dev)
         wdt = torch.uint8 if ckpt_nvfp4 else torch.float8_e4m3fn          # placeholders: the checkpoint's names
         sdt = torch.float8_e4m3fn if ckpt_nvfp4 else torch.uint8
         for name in ("w13", "w2"):
@@ -471,7 +478,12 @@ class SplitMoE(nn.Module):
                         b.ev_x.record(side)
                     b.run_x(T)
                 cb = self._count_band if T <= _COUNT_MAX else None
-                (ra, qa, pa), (rc, qc, pc) = _r3.route3(x, self.gate, ex.hot, ex.tail, b, is_padding, write_x=not early,
+                if _ROUTE5:
+                    from ink2 import route5 as _r5
+                    route_once = _r5.route5
+                else:
+                    route_once = _r3.route3
+                (ra, qa, pa), (rc, qc, pc) = route_once(x, self.gate, ex.hot, ex.tail, b, is_padding, write_x=not early,
                                                         count=cb)
                 b.ev_go.record(main)                                # the band slot is written
                 _dbg.sync(f"route3, layer {ex.layer_id} T={T}")
