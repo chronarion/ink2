@@ -162,10 +162,12 @@ def install_memory_report():
             st = torch.cuda.memory_stats(dev)
             alloc, held = st.get("allocated_bytes.all.current", 0), st.get("reserved_bytes.all.current", 0)
             peak = st.get("allocated_bytes.all.peak", 0)
+            pools = ", ".join(f"{name} pool {st.get(f'reserved_bytes.{name}_pool.current', 0) / mib:.1f} in "
+                              f"{st.get(f'segment.{name}_pool.current', 0)} blocks" for name in ("small", "large"))
             sys.stderr.write(
                 f"INK2_MEMORY {when}: {dev} holds {used / mib:.1f} MiB more than before the engine: tensors "
-                f"{alloc / mib:.1f}, allocator {held / mib:.1f} in {st.get('segment.all.current', 0)} blocks, outside the "
-                f"allocator {(used - held) / mib:.1f}; peak of tensors {peak / mib:.1f}"
+                f"{alloc / mib:.1f}, allocator {held / mib:.1f} ({pools}), outside the allocator "
+                f"{(used - held) / mib:.1f}; peak of tensors {peak / mib:.1f}"
                 + (f"; KV cache {kv / mib:.1f} MiB" if kv is not None else "") + "\n")
         except Exception as e:  # noqa: BLE001
             _LOG(f"memory report failed: {e!r}")
