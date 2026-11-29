@@ -4,6 +4,8 @@
 #   ink2.sh up | down | status | logs
 #   PROFILE=fast ink2.sh up: also the RTX PRO 6000 (3-bit copies of the warm experts), GPTQ NVFP4 layers 40-47 and a
 #   larger hot set, from FAST_DIR (the "fast" folder of huggingface.co/chronarion/Inkling-2-Small-ink2)
+#   BAND4=1 ink2.sh up (standard profile, needs the RTX PRO 6000): the next most used experts of every layer also go to
+#   the RTX as their official bytes and are computed there with the GB300's numerics (ink2/band4.py, rtx4/)
 #   ENTRY / ENTRY_ARGS (development): another entrypoint wrapping vllm, e.g. ENTRY=/nsys/bin/nsys
 #   ENTRY_ARGS="profile ... -o /prof/run vllm" with DOCKER_EXTRA mounting /opt/nvidia/nsight-systems at /nsys
 set -euo pipefail
@@ -34,8 +36,29 @@ if [ "$PROFILE" = fast ]; then
 elif [ "$PROFILE" != standard ]; then
   echo "PROFILE is standard (default) or fast"; exit 2
 fi
-# INK2_BAND (dir of TR3 band weights, ink2/band.py): the RTX joins the container as cuda:1 (GB300 first); its kernels
-# build from RTX_SRC (the moe3i sources) with the CUDA headers the image lacks (inc/, symlinks into the image)
+# BAND4=1 (standard profile): the exact RTX band. The official weights stay as they are: the experts in GPU memory and
+# the KV cache do not change; the next most used experts of every layer (placement "warm" counts, tools/mkplace4.py)
+# are also loaded into the RTX PRO 6000's memory, as their official bytes, and decode steps compute them there instead
+# of reading them from Grace memory. BAND4_RULE=nv (default) places NVFP4 layers only, where the RTX forms the same
+# sums as the GB300; BAND4_RULE=all also places layers 40-47 (MXFP8 in the checkpoint: their sums are rounded in another
+# order on the RTX). With DSpark (SPEC set) the placement with the smaller GPU set is used, which leaves the drafter's
+# memory to the KV cache. INK2_BAND4_FAST=0: the exact build of the RTX kernel (tests).
+if [ "${BAND4:-0}" = 1 ]; then
+  if [ "$PROFILE" != standard ]; then echo "BAND4=1 is for the standard profile (the fast profile has its own RTX band)"; exit 2; fi
+  case "${BAND4_RULE:-nv}" in nv|all) ;; *) echo "BAND4_RULE is nv (default: NVFP4 layers only) or all"; exit 2 ;; esac
+  if [ "${1:-}" = up ] && command -v nvidia-smi >/dev/null 2>&1; then
+    SEEN=$(nvidia-smi -L 2>/dev/null || true)
+    case "$SEEN" in ""|*"$RTX"*) ;; *)
+      echo "BAND4=1 needs a second GPU: $RTX is not on this machine (nvidia-smi -L). Start without BAND4, or set RTX to the RTX PRO 6000's UUID"; exit 2 ;;
+    esac
+  fi
+  export INK2_BAND=official INK2_BAND_MAX=${INK2_BAND_MAX:-32}
+  export INK2_PLACEMENT=${INK2_PLACEMENT:-/ink2engine/placement/band4-${BAND4_RULE:-nv}-86${SPEC:+-dspark}.json}
+  RTX_SRC=${RTX_SRC:-$E/rtx4}
+fi
+# INK2_BAND (dir of TR3 band weights, ink2/band.py; "official": ink2/band4.py): the RTX joins the container as cuda:1
+# (GB300 first); its kernels build from RTX_SRC (the moe3i or moe4i sources) with the CUDA headers the image lacks (inc/,
+# symlinks into the image)
 RTX_SRC=${RTX_SRC:-$E/rtx}
 GPUS="--device nvidia.com/gpu=$GB"
 # INK2_GRACE (ink2/graceband.py, experimental, off): the tail on the Grace cores; its host code builds from cpuband/
