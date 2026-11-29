@@ -54,7 +54,9 @@ _LOG = lambda m: sys.stderr.write(f"INK2_STAGE {m}\n")
 _WEIGHTS = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
 # buf: the staging buffer; layers: layer id -> LayerStage; serial: counts model forwards (python side; a replayed CUDA
 # graph does not run python, so nothing a replay must repeat may depend on it)
-_S = {"buf": None, "stream": None, "layers": {}, "serial": 0, "wired": False, "late": 0}
+# pad: experts every part's GEMM plan is laid out for; max_t: the largest call (tokens); ws: the workspace
+_S = {"buf": None, "stream": None, "layers": {}, "serial": 0, "wired": False, "late": 0, "pad": 0, "max_t": 0,
+      "ws": None}
 
 
 def _stream():
@@ -74,8 +76,8 @@ class LayerStage:
     """one layer's staged experts: where they are copied from and to, and the two parts that replace the Grace part
     in a staged call"""
 
-    def __init__(self, layer, cold, make_part):
-        self.layer = layer
+    def __init__(self, layer, hot, cold, make_part):
+        self.layer, self.hot = layer, hot
         buf = _buffer(cold.expert_bounds.device)
         per = sum(cold._host[n][0].numel() * cold._host[n].element_size() for n in _WEIGHTS)
         self.k = k = min(buf.numel() // per, cold.n - 1)
@@ -93,6 +95,33 @@ class LayerStage:
         self.ev = torch.cuda.Event()
         self.mark = -1              # the forward (serial) whose copy was arranged for this layer
         self.self_issue = True      # no staged layer before this one starts its copy: its attention step does
+
+    def plan(self, tokens, part):
+        """the part's GEMM plan for a staged call, laid out for as many experts as the largest part of any layer has:
+        every part of every layer then needs buffers of one size (only the buffer sizes and the number of launched
+        tiles follow the plan's expert count; the rows and their order are the same)"""
+        if not _S["pad"]:
+            _S["pad"] = max(max(p.n_pad for p in (st.hot, st.part, st.rest)) for st in _S["layers"].values())
+        from vllm.models.inkling2.ops.trtllm_bmm import expert_plan
+        return expert_plan(tokens, part.topk, _S["pad"], part.nvfp4, part.shapes)
+
+    def workspace(self, tokens, hidden):
+        """(GEMM output buffer of one part, G) for a call of `tokens` tokens: views of two buffers that are allocated
+        once, for the largest call, and kept. A buffer allocated per call would be counted twice when vLLM sizes the
+        KV cache (in the profiled peak and again in the CUDA graphs' pool, where blocks of different sizes also add
+        up); these are counted once."""
+        part = self.hot
+        if _S["ws"] is None:
+            dev = part.expert_bounds.device
+            rows = self.plan(_S["max_t"], part).rows
+            _S["ws"] = (torch.empty((rows, part.shapes[0][0]), dtype=torch.bfloat16, device=dev),
+                        torch.empty((_S["max_t"] * part.topk, hidden), dtype=torch.bfloat16, device=dev))
+            _LOG(f"workspace {sum(t.numel() * 2 for t in _S['ws']) / 2 ** 20:.0f} MiB in GPU memory (GEMM outputs of one "
+                 f"part: {rows} rows; the first two parts' rows of {_S['max_t']} tokens)")
+        gemm, g = _S["ws"]
+        rows = self.plan(tokens, part).rows
+        assert rows <= gemm.shape[0] and gemm.shape[1] == hidden == g.shape[1]
+        return gemm[:rows], g[:tokens * part.topk]
 
     # ---- the two steps that run outside CUDA graphs (in an eager forward, and again at every replay of a captured one)
     def issue(self):
@@ -134,14 +163,21 @@ class LayerStage:
         cap.add_eager(nxt.issue) if cap is not None else nxt.issue()
 
 
-def attach(layer, cold, make_part):
+def attach(layer, hot, cold, make_part):
     """the layer's LayerStage, or None (staging off, or nothing to stage)"""
     if not ENABLE or cold.n < 2:
         return None
-    st = LayerStage(layer, cold, make_part)
+    st = LayerStage(layer, hot, cold, make_part)
     if st.k < 1:
         return None
     _S["layers"][layer] = st
+    if not _S["max_t"]:         # the largest call the server makes (INK2_STAGE_MAX: outside a server)
+        try:
+            from vllm.config import get_current_vllm_config
+            _S["max_t"] = int(get_current_vllm_config().scheduler_config.max_num_batched_tokens)
+        except Exception:  # noqa: BLE001
+            _S["max_t"] = 8192
+        _S["max_t"] = int(os.environ.get("INK2_STAGE_MAX", _S["max_t"]))
     return st
 
 
@@ -168,7 +204,7 @@ def staged(tokens):
     """(True, capture) when a call of `tokens` tokens takes the staged path: capture is the breakable CUDA-graph
     capture this forward runs in (the copies start at its eager breaks), or None in a forward outside CUDA graphs;
     (False, None) otherwise"""
-    if tokens < MIN_T:
+    if tokens < MIN_T or tokens > _S["max_t"]:
         return False, None
     from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
     cap = BreakableCUDAGraphCapture.current()
@@ -249,6 +285,19 @@ def _stage_combine_kernel(G, SrcA, SrcB, DownC, SrcC, Out, H: tl.constexpr, TOPK
         c = tl.load(DownC + rc * H + cols, in_c, other=0).to(tl.float32)
         acc += g + c
     tl.store(Out + token * H + cols, acc)
+
+
+def bmm_into(out, quantized, weight, weight_scale, ones, tiles, plan, projection):
+    """the image's ops.trtllm_bmm.bmm with the output buffer passed in (it allocates one per call): bf16 rows
+    [0, plan.rows) of `out`"""
+    from vllm.models.inkling2.ops import trtllm_bmm as tb
+    act, act_scale, row_scale = quantized
+    m = plan.max_ctas
+    assert out.shape == (plan.rows, weight.shape[1]) and out.dtype == torch.bfloat16
+    tb._module()[0].bmm_run(weight.dtype == torch.uint8, plan.tile, plan.kernels[projection], weight, weight_scale,
+                            act, act_scale, row_scale, ones, out, tiles[:m], tiles[m:2 * m], tiles[2 * m:2 * m + 1],
+                            tiles[2 * m + 1:], m)
+    return out
 
 
 def gather(down, src, g, topk):

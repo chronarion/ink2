@@ -277,7 +277,7 @@ class SplitExperts(nn.Module):
         _dbg.register(layer_id, "hot", self.hot)
         _dbg.register(layer_id, "cold", self.cold)
         # prefill staging (ink2/stage.py): prompt chunks read positions [H, H + K) from a buffer in GPU memory
-        self.stage = _stage.attach(layer_id, self.cold, _Part.view) if H else None
+        self.stage = _stage.attach(layer_id, self.hot, self.cold, _Part.view) if H else None
         if self.stage is not None:
             _dbg.register(layer_id, "staged", self.stage.part)
             _dbg.register(layer_id, "rest", self.stage.rest)
@@ -468,35 +468,38 @@ class SplitMoE(nn.Module):
 
     def _forward_staged(self, x, is_padding, topk, cap):
         """prompt chunk with staging (ink2/stage.py): the staged part (from the buffer in GPU memory), the rest of the
-        Grace part (in place), then the hot part; one part's GEMM outputs at a time, the first two parts' rows kept in
-        g; the same sum as combine2's"""
+        Grace part (in place), then the hot part. One part's GEMM outputs at a time, in a kept buffer: each part's
+        down projection takes the place of its gate/up output, as it does where the allocator hands the freed block
+        out again; the first two parts' rows are kept in g; the same sum as combine2's."""
         ex, st, T = self.experts, self.experts.stage, x.shape[0]
         from ink2 import debug as _dbg
         _dbg.sync(f"before layer {ex.layer_id} T={T} (staged)")
         st.ready(cap)
-        g = torch.empty((T * topk, x.shape[1]), dtype=torch.bfloat16, device=x.device)
+        gate = self.gate
+        buf, g = st.workspace(T, x.shape[1])
         src = []
         for part in (st.part, st.rest, ex.hot):
-            routing, quantized, plan = part.route_part(x, self.gate, is_padding)
+            plan = st.plan(T, part)
+            routing, quantized = route(x, gate.weight, gate.bias, part.counters, part.counts, gate.topk,
+                                       gate.route_scale, part.expert_bounds, plan, *part.scales("w13"), is_padding)
             src2dst, gammas, rows, tiles = routing
             del routing
-            gate_up = part._gemm(quantized, "w13", tiles, plan, 0)
-            del quantized                               # (each buffer is dropped as soon as its last reader is issued)
+            _stage.bmm_into(buf, quantized, part.w13_weight, part.w13_weight_scale, part.ones, tiles, plan, 0)
+            del quantized                               # (dropped as soon as its last reader is issued)
             m = plan.max_ctas
-            activated = swiglu_quantize(gate_up, gammas, part.gate_cap, part.up_cap,
+            activated = swiglu_quantize(buf, gammas, part.gate_cap, part.up_cap,
                                         (rows, tiles[2 * m + 2:], tiles[:m]), plan.tile, *part.scales("w2"))
-            del gate_up, gammas, rows
-            down = part._gemm(activated, "w2", tiles, plan, 1)
+            del gammas, rows
+            _stage.bmm_into(buf, activated, part.w2_weight, part.w2_weight_scale, part.ones, tiles, plan, 1)
             del activated, tiles
             src.append(src2dst)
             if part is ex.hot:
                 break
-            _stage.gather(down, src2dst, g, topk)
-            del down
+            _stage.gather(buf, src2dst, g, topk)
             if part is st.rest:
                 _dbg.sync(f"staged + rest parts, layer {ex.layer_id} T={T} (staged)")
                 st.start_next(cap)                      # the link is free: the next layer's experts start moving
-        out = _stage.combine(g, src[0], src[1], down, src[2], topk, x.dtype)
+        out = _stage.combine(g, src[0], src[1], buf, src[2], topk, x.dtype)
         _dbg.sync(f"hot part + combine, layer {ex.layer_id} T={T} (staged)")
         return out
 
