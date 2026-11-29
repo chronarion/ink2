@@ -104,8 +104,11 @@ class LayerStage:
         per = sum(cold._host[n][0].numel() * cold._host[n].element_size() for n in _WEIGHTS)
         self.k = k = min(buf.numel() // per, cold.n - 1)
         self.bytes = k * per
-        # the copies, as byte ranges: `first` lie below G's place in the buffer, `last` in it
-        self.first, self.last, tensors, off, g0 = [], [], {}, 0, _S["g0"]
+        # The copies, as byte ranges in two halves (see issue): `first` must lie below G's place in the buffer. It gets
+        # at most half of the bytes: it has to fit beside the previous layer's hot part and the next projection, the
+        # second half beside the attention, and the two take about equally long.
+        self.first, self.last, tensors, off = [], [], {}, 0
+        g0 = min(_S["g0"], self.bytes // 2 // 4096 * 4096)
         for n in _WEIGHTS:
             src = cold._host[n][:k]                                 # registered host memory: a copy-engine copy
             size = src.numel() * src.element_size()
@@ -165,10 +168,10 @@ class LayerStage:
     # ---- the copy
     def issue(self, first=True, last=True):
         """start the layer's copy, or one half of it, after everything issued so far on the forward's stream.
-        first: the bytes below G's place. They may start once the previous layer's staged part has read the buffer
-        and its rest part has let go of the link; the hot part, the combine and what follows them run beside the copy.
-        last: the bytes in G's place, and the end of the copy. They may start once the previous layer's combine has
-        read G."""
+        first: bytes below G's place. They may start once the previous layer's staged part has read the buffer and
+        its rest part has let go of the link; the hot part, the combine and what follows them run beside the copy.
+        last: the other bytes (G's place among them), and the end of the copy. They may start once the previous
+        layer's combine has read G."""
         main, side = torch.cuda.current_stream(), _stream()
         side.wait_stream(main)
         with torch.cuda.stream(side):
