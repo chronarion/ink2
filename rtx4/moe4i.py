@@ -80,7 +80,11 @@ def pack_nvfp4(q, s):
     """q uint8 [N, K/2] (e2m1 pairs, low nibble = even column), s e4m3 [N, K/16] -> uint8 [N/64 * K/64, 2304]: per unit
     (64 rows x 64 k, rows-major over k) 4 tiles of 16 rows in mma A-fragment order (lane l = 4 g + t: 16 bytes = rows g,
     g + 8 at bytes 4t.. and 16 + 4t.. of the 32-byte k block), then the 4 tiles' scales (16 rows x 4)"""
-    q, s = _u8(q), _u8(s)
+    return _perm_nvfp4(_u8(q), _u8(s))
+
+
+def _perm_nvfp4(q, s):
+    """pack_nvfp4's permutation on elements of any dtype (bytes, or byte offsets for engine_index)"""
     N, K = q.shape[0], q.shape[1] * 2
     assert N % 64 == 0 and K % 64 == 0 and s.shape == (N, K // 16)
     G, KB = N // 64, K // 64
@@ -92,7 +96,11 @@ def pack_nvfp4(q, s):
 def pack_mxfp8(q, s):
     """q e4m3 [N, K], s ue8m0 uint8 [N, K/32] -> uint8 [N/64 * K/64, 4224]: per unit 2 k-halves x 4 tiles (16 rows x 32 k)
     in mma A-fragment order (lane 4 g + t: rows g, g + 8 at bytes 4t.. and 16 + 4t..), then 2 x 4 x 16 scale bytes"""
-    q, s = _u8(q), _u8(s)
+    return _perm_mxfp8(_u8(q), _u8(s))
+
+
+def _perm_mxfp8(q, s):
+    """pack_mxfp8's permutation on elements of any dtype"""
     N, K = q.shape
     assert N % 64 == 0 and K % 64 == 0 and s.shape == (N, K // 32)
     G, KB = N // 64, K // 64
@@ -184,6 +192,43 @@ def experts_from_engine(part, idx, dev=None):
                 d["a" + name[1:]] = float(getattr(part, f"{name}_weight_amax")[j])
         out.append(d)
     return out
+
+
+# An expert as the engine stores it (ink2/split.py _Part: rows shuffled, block scales R128c4-swizzled): four tensors, in
+# this order in a staging buffer of EXPERT_BYTES[fmt]; (name, columns of bytes per output row)
+ENGINE_TENSORS = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
+ENGINE_COLS = {NVFP4: (H // 2, H // 16, I // 2, I // 16), MXFP8: (H, H // 32, I, I // 32)}
+assert all(sum(c) * H == EXPERT_BYTES[f] for f, c in ENGINE_COLS.items())      # (both projections have 4608 output rows)
+
+
+def engine_spans(fmt):
+    """[(first byte, bytes)] of the four engine tensors in the staging buffer"""
+    out, off = [], 0
+    for c in ENGINE_COLS[fmt]:
+        out.append((off, H * c))
+        off += H * c
+    return out
+
+
+def engine_index(fmt):
+    """int32 [EXPERT_BYTES[fmt]]: for each byte of a packed expert, the offset of that byte in the staging buffer
+    (engine layout). Packing is a fixed permutation of bytes, so one gather turns an expert as the engine stores it
+    into the expert as the RTX kernel reads it: torch.index_select(staging, 0, index, out=slot). Built with the very
+    functions pack_expert / experts_from_engine apply to the bytes (here applied to the offsets)."""
+    ids = [torch.arange(a, a + n, dtype=torch.int32).view(H, n // H) for a, n in engine_spans(fmt)]
+    perm = _perm_nvfp4 if fmt == NVFP4 else _perm_mxfp8
+    u13 = perm(unshuffle_rows(ids[0]), unshuffle_rows(unswizzle_block_scales(ids[1])))
+    u2 = perm(unshuffle_rows(ids[2]), unshuffle_rows(unswizzle_block_scales(ids[3])))
+    assert u13.shape[0] == UNITS13 and u2.shape[0] == UNITS2
+    return torch.cat([u13.reshape(-1), u2.reshape(-1)]).contiguous()
+
+
+def stage_engine(staging, tensors, non_blocking=True):
+    """the four engine tensors of one expert (any device, e.g. pinned host slices of a Grace part) into the staging
+    buffer (uint8 [EXPERT_BYTES]): four plain copies, no temporaries"""
+    fmt = NVFP4 if staging.numel() == EXPERT_BYTES[NVFP4] else MXFP8
+    for t, (a, n) in zip(tensors, engine_spans(fmt)):
+        staging[a:a + n].copy_(t.contiguous().view(torch.uint8).view(-1), non_blocking=non_blocking)
 
 
 def engine_dens(part):
