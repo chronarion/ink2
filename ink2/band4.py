@@ -77,8 +77,9 @@ def _rtx():
         try:
             m = moe4i.load(build=build, fast=BUILD)
         except Exception as e:  # noqa: BLE001
-            _fail(f"building rtx4/moe4i.cu for {gpu} failed ({type(e).__name__}: {str(e).strip().splitlines()[-1][:200]}); "
-                  f"the full compiler output is above, the build directory is {build}")
+            last = (str(e).strip().splitlines() or [""])[-1][:200]
+            _fail(f"building rtx4/moe4i.cu for {gpu} failed ({type(e).__name__}: {last}); the compiler's output is "
+                  f"above, the build directory is {build}")
         _STATE.update(dev=dev, gpu=gpu, moe4i=moe4i, m=m, scratch=m.scratch(dev), stream=torch.cuda.Stream(dev))
     _LOG(f"official experts on {gpu} ({name}), {BUILD} build, calls of up to {MAXR} rows")
     return _STATE
