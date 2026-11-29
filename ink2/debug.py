@@ -21,6 +21,17 @@ def register(layer, name, part):
         for buf in ("counts", "counters"):
             PARTS.append((layer, name, buf, getattr(part, buf)))
         _S["flat"] = None
+        if name == "tail" and getattr(part, "nvfp4", False):
+            # The tail's weight amax is a view that ends where the Grace part's tensor ends. route3 once loaded one
+            # entry per padded lane from it: where that tensor is the last thing before a 2 MiB boundary of GPU memory,
+            # such a load leaves the block (an illegal access when nothing is mapped behind it). Name those layers.
+            a = part.w13_weight_amax
+            end = a.data_ptr() + a.numel() * a.element_size()
+            past = (part.n_pad - part.n) * a.element_size()
+            if past and (end + past - 1) >> 21 != (end - 1) >> 21:
+                _LOG(f"layer {layer}: the tail's weight amax ends {-end % (1 << 21)} bytes before the 2 MiB boundary "
+                     f"0x{-(-end >> 21) << 21:x}; its {part.n_pad - part.n} padded lanes ({past} bytes) lie past the "
+                     f"tensor ({part.n} experts, {part.n_pad} lanes)")
 
 
 def _active():
