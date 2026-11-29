@@ -76,8 +76,10 @@ export INK2_FOLLOW_PRIOR=${INK2_FOLLOW_PRIOR:-/ink2engine/placement/counts-gen.j
 # the short-convolution state keeps pages only where something reads it again (ink2/convstate.py): +35% KV at the
 # same memory, and 8,192-token prompt chunks at the full 1M context; 0 keeps vLLM's page per token
 export INK2_CONVSTATE=${INK2_CONVSTATE:-1}
-# the image's fused short convolution + AttnRes mix at one GPU (ink2/convmix.py): two kernels per layer instead of four
-export INK2_CONVMIX=${INK2_CONVMIX:-1}
+# the image's fused short convolution + AttnRes mix at one GPU (ink2/convmix.py): two kernels per layer instead of four,
+# but it adds in another order than the separate kernels and its result for a row depends on the batch (the standard
+# profile's request-order check: 92/96 and 169/192 with it, 96/96 and 189/192 without): fast profile only
+if [ "$PROFILE" = fast ]; then export INK2_CONVMIX=${INK2_CONVMIX:-1}; else export INK2_CONVMIX=${INK2_CONVMIX:-0}; fi
 STATE=${STATE:-$E/state}
 log() { echo "[ink2 $(date +%T)] $*"; }
 
