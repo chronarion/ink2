@@ -39,9 +39,10 @@ fi
 # BAND4=1 (standard profile): the exact RTX band. The official weights stay as they are: the experts in GPU memory and
 # the KV cache do not change; the next most used experts of every layer (placement "warm" counts, tools/mkplace4.py)
 # are also loaded into the RTX PRO 6000's memory, as their official bytes, and decode steps compute them there instead
-# of reading them from Grace memory. BAND4_RULE=nv (default) places NVFP4 layers only, where the RTX forms the same
-# sums as the GB300; BAND4_RULE=all also places layers 40-47 (MXFP8 in the checkpoint: their sums are rounded in another
-# order on the RTX). DSpark is on by default here, as in the fast profile: with the band the drafts' extra rows cost
+# of reading them from Grace memory. BAND4_RULE=all (default) also places layers 40-47 (MXFP8 in the checkpoint: the RTX
+# rounds their sums in another order, so texts can part at near-ties; KL divergence 0.0177 vs 0.0176 without the band,
+# 11-29); BAND4_RULE=nv places the NVFP4 layers only, where the RTX forms the same sums as the GB300 (greedy texts as
+# without the band) and is about 6 / 17 / 27% slower at 1 / 8 / 16 requests. DSpark is on by default here, as in the fast profile: with the band the drafts' extra rows cost
 # little (quick cells, 11-28: +38% at 1 request over the band alone); its placement has a smaller GPU set, which leaves the
 # drafter's memory to the KV cache (KV not below the standard profile's). SPEC= turns drafting off.
 # INK2_BAND4_BUILD=fast (default) | fasti | exact: the RTX kernel's build (ink2/band4.py).
@@ -52,7 +53,7 @@ fi
 if [ "${BAND4:-0}" = 1 ]; then
   if [ "$PROFILE" != standard ]; then echo "BAND4=1 is for the standard profile (the fast profile has its own RTX band)"; exit 2; fi
   SPEC=${SPEC-'{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic","num_speculative_tokens_per_batch_size":[[1,1,3],[2,16,1],[17,32,0]]}'}
-  case "${BAND4_RULE:-nv}" in nv|all) ;; *) echo "BAND4_RULE is nv (default: NVFP4 layers only) or all"; exit 2 ;; esac
+  case "${BAND4_RULE:-all}" in nv|all) ;; *) echo "BAND4_RULE is all (default: every layer) or nv (NVFP4 layers only)"; exit 2 ;; esac
   if [ "${1:-}" = up ] && command -v nvidia-smi >/dev/null 2>&1; then
     SEEN=$(nvidia-smi -L 2>/dev/null || true)
     case "$SEEN" in ""|*"$RTX"*) ;; *)
@@ -60,7 +61,7 @@ if [ "${BAND4:-0}" = 1 ]; then
     esac
   fi
   export INK2_BAND=official INK2_BAND_MAX=${INK2_BAND_MAX:-32} INK2_FOLLOW_BAND=${INK2_FOLLOW_BAND:-0.25}
-  export INK2_PLACEMENT=${INK2_PLACEMENT:-/ink2engine/placement/band4-${BAND4_RULE:-nv}-86${SPEC:+-dspark}.json}
+  export INK2_PLACEMENT=${INK2_PLACEMENT:-/ink2engine/placement/band4-${BAND4_RULE:-all}-86${SPEC:+-dspark}.json}
   RTX_SRC=${RTX_SRC:-$E/rtx4}
 fi
 # INK2_BAND (dir of TR3 band weights, ink2/band.py; "official": ink2/band4.py): the RTX joins the container as cuda:1
