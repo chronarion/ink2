@@ -509,7 +509,8 @@ def hooks(split, sconv_model, qkvr8, conv_store_skips_null, debug_on=False):
         p.x.copy_(y)        # (a second small kernel: this path is the safety net, not the plan)
 
     def combine2(down_a, src_a, tiles_a, down_b, src_b, tiles_b, topk, out_dtype, tile, n_a, acc=None, extra=None,
-                 extra2=None):
+                 extra2=None, runtime_na=False):
+        # (runtime_na: combine2's own choice of how n_a reaches its kernel; the fused launch compiles it in)
         _materialize(run_combine2)
         tokens = src_a.numel() // topk
         armed, STATE["armed"] = STATE["armed"], 0
@@ -519,7 +520,7 @@ def hooks(split, sconv_model, qkvr8, conv_store_skips_null, debug_on=False):
                 or down_a.dtype != torch.bfloat16 or down_b.dtype != torch.bfloat16 or tile & (tile - 1)
                 or down_a.shape[1] % BLOCK_C):
             return orig_combine2(down_a, src_a, tiles_a, down_b, src_b, tiles_b, topk, out_dtype, tile, n_a, acc,
-                                 extra, extra2)
+                                 extra, extra2, runtime_na)
         x = torch.empty((tokens, down_a.shape[1]), dtype=out_dtype, device=down_a.device)
         STATE["pending"] = _Pending(x, (down_a, src_a, tiles_a, down_b, src_b, tiles_b, topk, out_dtype, tile, n_a,
                                         acc, extra))

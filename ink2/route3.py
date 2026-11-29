@@ -86,7 +86,7 @@ def _route3_kernel(X, GateWeight, Bias, Partials, Padding,
                    MC_A,
                    BoundsC, MasksC, Src2DstC, GammasC, RowsC, TilesC, QValC, QScaC, QRowC, WAmaxC, WDenC, CountersC, NL_C,
                    MC_C,
-                   XB, IdsB, GamB, QValB, QScaB, QRowB, band_lo, band_hi, T, route_scale,
+                   XB, IdsB, GamB, QValB, QScaB, QRowB, AccB, band_lo, band_hi, T, route_scale,
                    H: tl.constexpr, E: tl.constexpr, E_POW2: tl.constexpr, GROUPS: tl.constexpr, TOPK: tl.constexpr,
                    LP2: tl.constexpr, TILE: tl.constexpr, NV: tl.constexpr, HEAD: tl.constexpr, TAIL: tl.constexpr,
                    BM: tl.constexpr, BN: tl.constexpr, XBLOCK: tl.constexpr,
@@ -172,6 +172,8 @@ def _route3_kernel(X, GateWeight, Bias, Partials, Padding,
                 slots = token * TOPK + tl.arange(0, TOPK)
                 tl.store(IdsB + slots, local)
                 tl.store(GamB + slots, tl.where(local >= 0, weights, 0.0))
+                if AccB is not None:      # rows the band serves, by position (the promotion's evidence, follow.py)
+                    tl.atomic_add(AccB + band_lo + local, 1, mask=local >= 0, sem="relaxed")
                 # one destination row, the token's own row of the slot; its "output scale" is the row amax (the RTX
                 # multiplies it with each pick's weight amax)
                 dst = tl.where(tl.arange(0, TOPK) == 0, token, -1)
@@ -221,6 +223,14 @@ def _route3_kernel(X, GateWeight, Bias, Partials, Padding,
                 tl.store(CountersP + _TOKENS_DONE, 0)
 
 
+# The exact band's instance of the kernel: the same code, compiled once per graph size class instead of once per layer
+# shape. Triton specializes a kernel on integer arguments that are 1 or multiples of 16; the expert counts, tile counts
+# and band bounds differ from layer to layer in exactly that, which gave 35 compiled variants for one placement where
+# the token count and the tile sizes need about 10. Every variant is code loaded into GPU memory, beside the KV cache.
+_route3_exact = triton.jit(do_not_specialize=["NL_A", "MC_A", "NL_C", "MC_C", "band_lo", "band_hi"])(
+    getattr(_route3_kernel, "fn", _route3_kernel))
+
+
 def _outputs(tokens, topk, plan, nvfp4, hidden, device):
     """route()'s outputs for one part: (src2dst, gammas, routed, tiles), (quantized rows, block scales, row scales)"""
     n, rows = tokens * topk, plan.rows
@@ -237,10 +247,10 @@ def _outputs(tokens, topk, plan, nvfp4, hidden, device):
     return routing, quantized
 
 
-def route3(x, gate, hot, tail, band, is_padding, write_x=True):
+def route3(x, gate, hot, tail, band, is_padding, write_x=True, count=None):
     """x [T, H] bf16, T <= MAX_TOKENS; hot / tail: split.py parts; band: band.py LayerBand or band4.py LayerBand4
     (positions [band.H, band.H + band.W)). Writes the band slot and returns each GPU part's (routing, quantized, plan)
-    for its compute()."""
+    for its compute(). count: int64 [E] by position, or None: the exact band's rows are counted there."""
     tokens, hidden = x.shape
     assert tokens <= MAX_TOKENS and x.is_contiguous() and gate.weight.is_contiguous()
     assert is_padding is None or (is_padding.shape == (tokens,) and is_padding.dtype == torch.bool)
@@ -261,12 +271,13 @@ def route3(x, gate, hot, tail, band, is_padding, write_x=True):
     # the exact band's slot takes the quantized row (values, block scales, row amax) instead of the bf16 row
     b4 = getattr(band, "q_g", None) is not None
     assert not b4 or (band.nvfp4 == hot.nvfp4 and plan_a.tile < 128 and tokens <= band.max_tokens)
-    _route3_kernel[(routers + 3 * tokens,)](
+    assert count is None or (b4 and count.dtype == torch.int64 and count.is_contiguous())
+    (_route3_exact if b4 else _route3_kernel)[(routers + 3 * tokens,)](
         x, gate.weight, gate.bias, partials, is_padding,
         hot.expert_bounds, hot.counts, *ra, *qa, *hot.scales("w13"), hot.counters, nl_a, plan_a.max_ctas,
         tail.expert_bounds, tail.counts, *rc, *qc, *tail.scales("w13"), tail.counters, nl_c, plan_c.max_ctas,
         None if b4 else band.x_g, band.ids_g, band.gam_g,
-        band.q_g if b4 else None, band.s_g if b4 else None, band.a_g if b4 and hot.nvfp4 else None,
+        band.q_g if b4 else None, band.s_g if b4 else None, band.a_g if b4 and hot.nvfp4 else None, count,
         band.H, band.H + band.W, tokens, gate.route_scale,
         H=hidden, E=experts, E_POW2=triton.next_power_of_2(experts), GROUPS=groups, TOPK=topk,
         LP2=triton.next_power_of_2(max(nl_a, nl_c)), TILE=plan_a.tile, NV=hot.nvfp4, HEAD=head, TAIL=hidden - head,

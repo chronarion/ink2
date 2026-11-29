@@ -382,12 +382,17 @@ class SplitMoE(nn.Module):
             p.weight_loader = gate_loader        # (set_weight_attrs refuses to overwrite the default loader)
         self._warmed = False
         self.register_buffer("_count_acc", None, persistent=False)
+        self.register_buffer("_count_band", None, persistent=False)
         from ink2.follow import FOLLOW
         if _COUNT or FOLLOW is not None:
             dev = torch.device("cuda", torch.cuda.current_device())
             acc = (FOLLOW.counter(layer_id, config.num_hidden_layers, self.experts.E, dev) if FOLLOW is not None
                    else torch.zeros(self.experts.E, dtype=torch.int64, device=dev))
             self.register_buffer("_count_acc", acc, persistent=False)
+            if FOLLOW is not None and FOLLOW.band_promotion(self.experts.band):
+                # rows the exact band serves, by position, counted by route3 (the promotion can move band experts)
+                accb = FOLLOW.counter(layer_id, config.num_hidden_layers, self.experts.E, dev, band=True)
+                self.register_buffer("_count_band", accb, persistent=False)
             if _COUNT:
                 _COUNTERS[layer_id] = (perm, self._count_acc)
             if FOLLOW is not None:
@@ -465,7 +470,9 @@ class SplitMoE(nn.Module):
                         _band.copy_rows(x, b.x_g[:T])
                         b.ev_x.record(side)
                     b.run_x(T)
-                (ra, qa, pa), (rc, qc, pc) = _r3.route3(x, self.gate, ex.hot, ex.tail, b, is_padding, write_x=not early)
+                cb = self._count_band if T <= _COUNT_MAX else None
+                (ra, qa, pa), (rc, qc, pc) = _r3.route3(x, self.gate, ex.hot, ex.tail, b, is_padding, write_x=not early,
+                                                        count=cb)
                 b.ev_go.record(main)                                # the band slot is written
                 _dbg.sync(f"route3, layer {ex.layer_id} T={T}")
                 b.run(T, early=early)
@@ -478,7 +485,8 @@ class SplitMoE(nn.Module):
                 _dbg.sync(f"route3 parts + band, layer {ex.layer_id} T={T}")
                 acc = self._count_acc if (self._count_acc is not None and T <= _COUNT_MAX) else None
                 (dh, sh, th), (dt, st, tt) = hot, tail
-                out = combine2(dh, sh, th, dt, st, tt, topk, x.dtype, pa.tile, ex.H + ex.W, acc, extra=b.y_g[:T])
+                out = combine2(dh, sh, th, dt, st, tt, topk, x.dtype, pa.tile, ex.H + ex.W, acc, extra=b.y_g[:T],
+                               runtime_na=hasattr(b, "q_g"))        # (the exact band: one combine kernel for every layer)
                 _dbg.note(ex.layer_id, T, False, x, out)
                 return out
         side.wait_stream(main)
@@ -554,6 +562,7 @@ def install():
     follow.install_runner_hook()
     graceband.install_runner_check()
     debug.install_profiler_steps()
+    debug.install_memory_report()
     # INK2_HOOKS=mod1,mod2: extra measurement modules (each with install()), found in INK2_HOOK_PATH (logit dumps,
     # calibration captures)
     hooks = [h for h in os.environ.get("INK2_HOOKS", "").split(",") if h]

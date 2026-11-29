@@ -4,7 +4,9 @@ At each named stage of a MoE call, wait for every GPU (a failure names the stage
 state of every expert part of every layer: vLLM's route kernels take `counters` and `counts` zeroed and reset them, so
 between kernels they must all read zero; a nonzero entry is the footprint of a stray write (or of a route kernel that
 did not finish), and the first one is logged with the stage it appeared at. note() logs the first band calls of
-layer 0 and the first non-finite MoE input, Grace partial or output."""
+layer 0 and the first non-finite MoE input, Grace partial or output.
+
+Always on: install_memory_report(), two INK2_MEMORY lines per start (what the GPU holds when the KV cache is sized)."""
 import os
 import sys
 
@@ -138,3 +140,41 @@ def install_profiler_steps():
             n[0] += 1
         return orig(self, scheduler_output, *args, **kwargs)
     cls.execute_model = execute_model
+
+
+def install_memory_report():
+    """Two log lines per start: what the GPU holds when vLLM sizes the KV cache, before and after its profile run, in
+    MiB (the profiler's own report rounds to 0.01 GiB, five KV blocks). Two starts that should have the same KV
+    capacity can be compared part by part: tensors, the blocks the allocator keeps, memory outside the allocator
+    (context, kernel code, mappings), and the peak the profiler reserves on top."""
+    try:
+        from vllm.v1.worker import gpu_worker as gw
+        orig = gw.Worker.determine_available_memory
+    except Exception as e:  # noqa: BLE001
+        _LOG(f"no memory report: {e!r}")
+        return
+    mib = 2.0 ** 20
+
+    def line(worker, when, kv=None):
+        try:
+            dev = worker.device
+            used = worker.init_snapshot.free_memory - torch.cuda.mem_get_info(dev)[0]
+            st = torch.cuda.memory_stats(dev)
+            alloc, held = st.get("allocated_bytes.all.current", 0), st.get("reserved_bytes.all.current", 0)
+            peak = st.get("allocated_bytes.all.peak", 0)
+            pools = ", ".join(f"{name} pool {st.get(f'reserved_bytes.{name}_pool.current', 0) / mib:.1f} in "
+                              f"{st.get(f'segment.{name}_pool.current', 0)} blocks" for name in ("small", "large"))
+            sys.stderr.write(
+                f"INK2_MEMORY {when}: {dev} holds {used / mib:.1f} MiB more than before the engine: tensors "
+                f"{alloc / mib:.1f}, allocator {held / mib:.1f} ({pools}), outside the allocator "
+                f"{(used - held) / mib:.1f}; peak of tensors {peak / mib:.1f}"
+                + (f"; KV cache {kv / mib:.1f} MiB" if kv is not None else "") + "\n")
+        except Exception as e:  # noqa: BLE001
+            _LOG(f"memory report failed: {e!r}")
+
+    def determine_available_memory(self, *args, **kwargs):
+        line(self, "weights loaded")
+        kv = orig(self, *args, **kwargs)
+        line(self, "profile run done", kv)
+        return kv
+    gw.Worker.determine_available_memory = determine_available_memory
