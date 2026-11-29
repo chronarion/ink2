@@ -27,6 +27,9 @@ from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
 DIR = os.environ.get("INK2_BAND", "")
 ENABLE = bool(DIR)
+# INK2_BAND=official: the band holds the warm experts' official NVFP4 / MXFP8 bytes instead of 3-bit copies and is
+# served by ink2/band4.py (split.py picks the module; nothing of this file runs then)
+OFFICIAL = DIR == "official"
 MAXR = int(os.environ.get("INK2_BAND_MAX", "64"))
 CHECK = os.environ.get("INK2_BAND_CHECK", "0") == "1"
 _LOG = lambda m: sys.stderr.write(f"INK2_BAND {m}\n")
