@@ -396,6 +396,9 @@ class SplitMoE(nn.Module):
     def forward(self, x, reduce=True, push=None, lora=None):
         if lora is not None or push is not None or not reduce:
             raise NotImplementedError("INK2 split experts: one rank, reduced output only")
+        # vLLM's first forward is its memory profile run: attention skipped, so the MoE input is not a real hidden state.
+        # It takes the two-tier path whatever its size (the band paths' routing assumes real inputs).
+        first = not self._warmed
         if not self._warmed:
             self.experts.hot.warm()
             self.experts.cold.warm()
@@ -415,7 +418,7 @@ class SplitMoE(nn.Module):
         if not ex.cold.n or not ex.hot.n:
             down, src2dst, _ = (ex.hot if ex.hot.n else ex.cold)(x, self.gate, is_padding)
             out = combine(down, src2dst, topk, x.dtype)
-        elif ex.band is not None and _BAND_MIN_T <= x.shape[0] <= getattr(ex.band, "max_tokens", _BAND_MAX):
+        elif ex.band is not None and not first and _BAND_MIN_T <= x.shape[0] <= getattr(ex.band, "max_tokens", _BAND_MAX):
             out = self._forward_band(x, is_padding, topk)
         else:
             from ink2 import debug as _dbg
