@@ -278,11 +278,23 @@ class SplitExperts(nn.Module):
         from ink2 import band as _band
         W = int(pl.get("warm", {}).get(str(layer_id), 0)) if _band.ENABLE else 0
         self.W, self.band, self.tail = W, None, None
+        if _band.OFFICIAL and not pl.get("warm"):
+            raise RuntimeError(f"INK2_BAND=official: the placement {os.environ.get('INK2_PLACEMENT', '(none)')} has no "
+                               '"warm" counts (tools/mkplace4.py writes them); nothing would go to the RTX')
         if W:
             assert 0 < W < E - H, f"layer {layer_id}: warm band {W} does not fit beside {H} hot experts"
             self.tail = _Part.view(self.cold, W)
-            self.band = _band.LayerBand(layer_id, H, W, self.perm, config.num_experts_per_tok,
-                                        torch.device("cuda", torch.cuda.current_device()))
+            dev = torch.device("cuda", torch.cuda.current_device())
+            if _band.OFFICIAL:
+                # the exact band (ink2/band4.py): the same experts' official bytes on the RTX, loaded from the Grace
+                # part at the first forward; it takes route3 calls only
+                from ink2 import graceband as _gb0
+                if not _ROUTE3 or _gb0.ENABLE:
+                    raise RuntimeError("INK2_BAND=official needs INK2_ROUTE3=1 and no INK2_GRACE")
+                from ink2 import band4 as _band4
+                self.band = _band4.LayerBand4(layer_id, H, W, self.perm, config.num_experts_per_tok, dev, self.nvfp4)
+            else:
+                self.band = _band.LayerBand(layer_id, H, W, self.perm, config.num_experts_per_tok, dev)
             from ink2 import graceband as _gb
             _gb.register(layer_id, self)
             _dbg.register(layer_id, "tail", self.tail)
@@ -392,6 +404,8 @@ class SplitMoE(nn.Module):
             self.experts.cold.warm()
             if self.experts.tail is not None:
                 self.experts.tail.warm()
+            if hasattr(self.experts.band, "load"):    # the exact band: its experts from the loaded checkpoint, now
+                self.experts.band.load(self.experts.cold)    # (the first forward is vLLM's warm-up: no graph yet)
             self._warmed = True
         import vllm.envs as envs
         from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -404,7 +418,7 @@ class SplitMoE(nn.Module):
         if not ex.cold.n or not ex.hot.n:
             down, src2dst, _ = (ex.hot if ex.hot.n else ex.cold)(x, self.gate, is_padding)
             out = combine(down, src2dst, topk, x.dtype)
-        elif ex.band is not None and _BAND_MIN_T <= x.shape[0] <= _BAND_MAX:
+        elif ex.band is not None and _BAND_MIN_T <= x.shape[0] <= getattr(ex.band, "max_tokens", _BAND_MAX):
             out = self._forward_band(x, is_padding, topk)
         else:
             from ink2 import debug as _dbg
@@ -443,14 +457,15 @@ class SplitMoE(nn.Module):
             from ink2 import route3 as _r3
             if T <= _r3.MAX_TOKENS:
                 from ink2 import band as _band
-                early = _band.EARLY and b.band.gsu is not None
+                exact = hasattr(b, "q_g")           # the exact band: route3 stores the quantized row into its slot
+                early = _band.EARLY and getattr(b.band, "gsu", None) is not None
                 if early:       # the rows to the slot now: the RTX stages and rotates them while route3 runs
                     side.wait_stream(main)
                     with torch.cuda.stream(side):
                         _band.copy_rows(x, b.x_g[:T])
                         b.ev_x.record(side)
                     b.run_x(T)
-                if _ROUTE4:
+                if _ROUTE4 and not exact:
                     from ink2 import route4 as _r4
                     route = _r4.route4
                 else:

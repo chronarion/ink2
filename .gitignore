@@ -3,3 +3,5 @@ __pycache__/
 *.pyc
 rtx/build/
 cpuband/build/
+rtx4/build/
+rtx4/host/build/

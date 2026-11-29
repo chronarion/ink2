@@ -16,7 +16,12 @@ three inlined copies, and none of the roles waits for another. Each part keeps i
 routers report to the hot part's counters and the last token program past their wait resets that counter (the tail
 part's router slot counts them). Per-layer state that does not come from the previous kernel (bias, bounds, the
 weights' amax, padding) loads before griddepcontrol.wait. Above 16 tokens both parts use a token tile of 32 (one tile per
-expert must hold every token)."""
+expert must hold every token).
+
+BAND4 (the exact band of the standard profile, ink2/band4.py): the band role stores the row's QUANTIZED form into the
+slot, through the _store_x call the two GPU parts use (every role quantizes the row anyway), in place of the bf16 row:
+one slot row per token, block scales in the parts' R8c4 layout over the tokens, and for NVFP4 the row amax where a part
+stores a row's output scale. The parts may be MXFP8 (layers 40-47 of the official checkpoint)."""
 import torch
 
 from vllm.models.inkling2.ops.linear import _k_group_tile, _prefetch_k_group_tile
@@ -88,12 +93,12 @@ def _route3_kernel(X, GateWeight, Bias, Partials, Padding,
                    MC_A,
                    BoundsC, MasksC, Src2DstC, GammasC, RowsC, TilesC, QValC, QScaC, QRowC, WAmaxC, WDenC, CountersC, NL_C,
                    MC_C,
-                   XB, IdsB, GamB, band_lo, band_hi, T, route_scale,
+                   XB, IdsB, GamB, QValB, QScaB, QRowB, band_lo, band_hi, T, route_scale,
                    H: tl.constexpr, E: tl.constexpr, E_POW2: tl.constexpr, GROUPS: tl.constexpr, TOPK: tl.constexpr,
                    LP2: tl.constexpr, TILE: tl.constexpr, NV: tl.constexpr, HEAD: tl.constexpr, TAIL: tl.constexpr,
                    BM: tl.constexpr, BN: tl.constexpr, XBLOCK: tl.constexpr,
                    DROP: tl.constexpr = False, TAU: tl.constexpr = 0.0, KMIN: tl.constexpr = 4,
-                   WRITE_X: tl.constexpr = True):
+                   WRITE_X: tl.constexpr = True, BAND4: tl.constexpr = False):
     pid = tl.program_id(0)
     N_TILES: tl.constexpr = (E + BN - 1) // BN
     ROUTERS: tl.constexpr = N_TILES * GROUPS
@@ -120,7 +125,14 @@ def _route3_kernel(X, GateWeight, Bias, Partials, Padding,
         Tiles = tl.where(tail, TilesC, TilesA)
         QVal = tl.where(tail, QValC, QValA)
         QSca = tl.where(tail, QScaC, QScaA)
-        QRow = tl.where(tail, QRowC, QRowA)
+        QRow = None                              # (MXFP8 rows have no output scale)
+        if NV:
+            QRow = tl.where(tail, QRowC, QRowA)
+        if BAND4:                                # the band role stores its row like a part: into the slot
+            QVal = tl.where(band, QValB, QVal)
+            QSca = tl.where(band, QScaB, QSca)
+            if NV:
+                QRow = tl.where(band, QRowB, QRow)
         CountersP = tl.where(tail, CountersC, CountersA)
         NL = tl.where(tail, NL_C, NL_A)
         MC = tl.where(tail, MC_C, MC_A)
@@ -168,7 +180,37 @@ def _route3_kernel(X, GateWeight, Bias, Partials, Padding,
                 tl.atomic_or(Masks + local, 1 << token, local >= 0, sem="relaxed")
                 tl.debug_barrier()
                 tl.atomic_add(CountersP + _TOKENS_DONE, 1, sem="release")
-        if band:
+        if BAND4:
+            # the same steps with one _store_x for the three roles (one copy of its code, as the two parts share one)
+            if band:
+                slots = token * TOPK + tl.arange(0, TOPK)
+                tl.store(IdsB + slots, local)
+                tl.store(GamB + slots, tl.where(local >= 0, weights, 0.0))
+                # one destination row, the token's own row of the slot; its "output scale" is the row amax (the RTX
+                # multiplies it with each pick's weight amax)
+                dst = tl.where(tl.arange(0, TOPK) == 0, token, -1)
+                scales = tl.zeros((TOPK,), tl.float32) + qx[4]
+                last = T < 0
+            else:
+                if T > 1:
+                    _spin_until(CountersP + _TOKENS_DONE, T)
+                    masks = tl.load(Masks + lanes, lanes < NL, other=0, cache_modifier=".cg")
+                    mine = tl.load(Masks + local, local >= 0, other=0, cache_modifier=".cg")
+                else:
+                    masks = tl.max((lanes[:, None] == local[None, :]).to(tl.int32), 1)
+                    mine = (local >= 0).to(tl.int32)
+                dst = _place_token_rt(masks, mine, local, weights, Src2Dst, Gammas, Rows, Tiles, token, TOPK, TILE, MC)
+                last = T == 1
+                if T > 1:
+                    tl.debug_barrier()
+                    last = tl.atomic_add(CountersP + _TOKENS_DONE, 1, sem="relaxed") == 2 * T - 1
+                scales = _row_scales_pre(qx[4], wam, den, local, lanes, NV)
+            _store_x(QVal, QSca, QRow, qx, dst, scales, H, NV, HEAD, TAIL, TILE, True)
+            if last:
+                if T > 1:
+                    tl.store(Masks + lanes, 0, lanes < NL)
+                tl.store(CountersP + _TOKENS_DONE, 0)
+        elif band:
             slots = token * TOPK + tl.arange(0, TOPK)
             tl.store(IdsB + slots, local)
             tl.store(GamB + slots, tl.where(local >= 0, weights, 0.0))
@@ -210,8 +252,9 @@ def _outputs(tokens, topk, plan, nvfp4, hidden, device):
 
 
 def route3(x, gate, hot, tail, band, is_padding, write_x=True):
-    """x [T, H] bf16, T <= MAX_TOKENS; hot / tail: split.py parts; band: band.py LayerBand (positions [band.H, band.H +
-    band.W)). Writes the band slot and returns each GPU part's (routing, quantized, plan) for its compute()."""
+    """x [T, H] bf16, T <= MAX_TOKENS; hot / tail: split.py parts; band: band.py LayerBand or band4.py LayerBand4
+    (positions [band.H, band.H + band.W)). Writes the band slot and returns each GPU part's (routing, quantized, plan)
+    for its compute()."""
     tokens, hidden = x.shape
     assert tokens <= MAX_TOKENS and x.is_contiguous() and gate.weight.is_contiguous()
     assert is_padding is None or (is_padding.shape == (tokens,) and is_padding.dtype == torch.bool)
@@ -229,14 +272,19 @@ def route3(x, gate, hot, tail, band, is_padding, write_x=True):
     partials = torch.empty((groups, tokens, experts), dtype=torch.float32, device=x.device)
     routers = triton.cdiv(experts, block_n) * groups
     nl_a, nl_c = hot.counts.numel(), tail.counts.numel()
+    # the exact band's slot takes the quantized row (values, block scales, row amax) instead of the bf16 row
+    b4 = getattr(band, "q_g", None) is not None
+    assert not b4 or (band.nvfp4 == hot.nvfp4 and plan_a.tile < 128 and tokens <= band.max_tokens)
     _route3_kernel[(routers + 3 * tokens,)](
         x, gate.weight, gate.bias, partials, is_padding,
         hot.expert_bounds, hot.counts, *ra, *qa, *hot.scales("w13"), hot.counters, nl_a, plan_a.max_ctas,
         tail.expert_bounds, tail.counts, *rc, *qc, *tail.scales("w13"), tail.counters, nl_c, plan_c.max_ctas,
-        band.x_g, band.ids_g, band.gam_g, band.H, band.H + band.W, tokens, gate.route_scale,
+        None if b4 else band.x_g, band.ids_g, band.gam_g,
+        band.q_g if b4 else None, band.s_g if b4 else None, band.a_g if b4 and hot.nvfp4 else None,
+        band.H, band.H + band.W, tokens, gate.route_scale,
         H=hidden, E=experts, E_POW2=triton.next_power_of_2(experts), GROUPS=groups, TOPK=topk,
         LP2=triton.next_power_of_2(max(nl_a, nl_c)), TILE=plan_a.tile, NV=hot.nvfp4, HEAD=head, TAIL=hidden - head,
         BM=16 if tokens <= 16 else 32, BN=block_n, XBLOCK=512,
-        DROP=TOPK_TAU > 0, TAU=TOPK_TAU, KMIN=TOPK_MIN, WRITE_X=write_x,
+        DROP=TOPK_TAU > 0, TAU=TOPK_TAU, KMIN=TOPK_MIN, WRITE_X=write_x and not b4, BAND4=b4,
         num_warps=4, num_stages=4, enable_fp_fusion=False, launch_cooperative_grid=True, launch_pdl=True)
     return (ra, qa, plan_a), (rc, qc, plan_c)
