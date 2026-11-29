@@ -83,6 +83,9 @@ export INK2_CONVSTATE=${INK2_CONVSTATE:-1}
 # but it adds in another order than the separate kernels and its result for a row depends on the batch (the standard
 # profile's request-order check: 92/96 and 169/192 with it, 96/96 and 189/192 without): fast profile only
 if [ "$PROFILE" = fast ]; then export INK2_CONVMIX=${INK2_CONVMIX:-1}; else export INK2_CONVMIX=${INK2_CONVMIX:-0}; fi
+# the DSpark drafter's dense layers in FP8 when drafting is on (ink2/draft8.py): 1.54 GiB more KV cache (+37K tokens in
+# the fast profile), the same speed; speculative sampling keeps the model's own distribution, so outputs do not change
+export INK2_DRAFT_FP8=${INK2_DRAFT_FP8:-1}
 STATE=${STATE:-$E/state}
 log() { echo "[ink2 $(date +%T)] $*"; }
 
