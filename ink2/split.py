@@ -366,6 +366,21 @@ class SplitExperts(nn.Module):
             getattr(part, param._ink2_name).copy_(loaded.reshape(1))
 
 
+_TUNER = []
+
+
+def _tuning():
+    """True while FlashInfer's autotuner runs (vLLM's kernel warm-up)"""
+    if not _TUNER:
+        try:
+            from flashinfer.autotuner import AutoTuner
+            _TUNER.append(AutoTuner.get)
+        except Exception:  # noqa: BLE001
+            _TUNER.append(None)
+    get = _TUNER[0]
+    return bool(get is not None and getattr(get(), "is_tuning_mode", False))
+
+
 class SplitMoE(nn.Module):
     """drop-in for the image's Inkling2MoE (one rank, reduce=True only)"""
 
@@ -396,9 +411,10 @@ class SplitMoE(nn.Module):
     def forward(self, x, reduce=True, push=None, lora=None):
         if lora is not None or push is not None or not reduce:
             raise NotImplementedError("INK2 split experts: one rank, reduced output only")
-        # vLLM's first forward is its memory profile run: attention skipped, so the MoE input is not a real hidden state.
-        # It takes the two-tier path whatever its size (the band paths' routing assumes real inputs).
-        first = not self._warmed
+        # vLLM's first forward is its memory profile run: attention skipped, so the MoE input is not a real hidden state;
+        # and while FlashInfer autotunes (kernel warm-up) it replays the expert GEMMs at other row counts than the call's
+        # routing was laid out for. Both take the two-tier path whatever their size (the band paths assume neither).
+        first = not self._warmed or _tuning()
         if not self._warmed:
             self.experts.hot.warm()
             self.experts.cold.warm()
