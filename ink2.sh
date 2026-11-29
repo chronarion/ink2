@@ -50,6 +50,11 @@ MAXLEN=${MAXLEN:-1048576}
 export INK2_PLACEMENT=${INK2_PLACEMENT:-/ink2engine/placement/gen-count167-s64.json}
 # routing counts the placement was built from: the promotion's prior (ink2/follow.py)
 export INK2_FOLLOW_PRIOR=${INK2_FOLLOW_PRIOR:-/ink2engine/placement/counts-gen.json}
+# the short-convolution state keeps pages only where something reads it again (ink2/convstate.py): +35% KV at the
+# same memory, and 8,192-token prompt chunks at the full 1M context; 0 keeps vLLM's page per token
+export INK2_CONVSTATE=${INK2_CONVSTATE:-1}
+# the image's fused short convolution + AttnRes mix at one GPU (ink2/convmix.py): two kernels per layer instead of four
+export INK2_CONVMIX=${INK2_CONVMIX:-1}
 STATE=${STATE:-$E/state}
 log() { echo "[ink2 $(date +%T)] $*"; }
 
@@ -66,7 +71,7 @@ up() {
     $(env | grep -o "^INK2_[A-Z0-9_]*" | sed "s/^/-e /" | tr "\n" " ") \
     -e HF_HUB_OFFLINE=1 -e VLLM_LOGGING_LEVEL=INFO \
     --entrypoint ${ENTRY:-vllm} $IMG ${ENTRY_ARGS:-} serve $MODEL --served-model-name inkling-2-small Inkling-2-Small inkling2 \
-    --tensor-parallel-size 1 --max-model-len $MAXLEN --max-num-seqs ${MAXSEQS:-32} --max-num-batched-tokens ${MAXBT:-4096} \
+    --tensor-parallel-size 1 --max-model-len $MAXLEN --max-num-seqs ${MAXSEQS:-32} --max-num-batched-tokens ${MAXBT:-8192} \
     --gpu-memory-utilization ${GPU_MEM_UTIL:-0.94} \
     --reasoning-parser inkling --tool-call-parser inkling --enable-auto-tool-choice \
     ${SPEC:+--speculative-config "$SPEC"} ${EXTRA_ARGS:-} \
