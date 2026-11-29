@@ -557,8 +557,6 @@ def install():
     attn.install()
     pdl.install()
     qkvr8.install()
-    from ink2 import fuse5               # INK2_FUSE5: combine + MoE-side conv_mix (+ FP8 copy) in one launch
-    fuse5.install()
     follow.install_runner_hook()
     graceband.install_runner_check()
     debug.install_profiler_steps()
