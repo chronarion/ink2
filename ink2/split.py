@@ -478,27 +478,28 @@ class SplitMoE(nn.Module):
         gate = self.gate
         buf, g = st.workspace(T, x.shape[1])
         src = []
-        for part in (st.part, st.rest, ex.hot):
-            plan = st.plan(T, part)
-            routing, quantized = route(x, gate.weight, gate.bias, part.counters, part.counts, gate.topk,
-                                       gate.route_scale, part.expert_bounds, plan, *part.scales("w13"), is_padding)
-            src2dst, gammas, rows, tiles = routing
-            del routing
-            _stage.bmm_into(buf, quantized, part.w13_weight, part.w13_weight_scale, part.ones, tiles, plan, 0)
-            del quantized                               # (dropped as soon as its last reader is issued)
-            m = plan.max_ctas
-            activated = swiglu_quantize(buf, gammas, part.gate_cap, part.up_cap,
-                                        (rows, tiles[2 * m + 2:], tiles[:m]), plan.tile, *part.scales("w2"))
-            del gammas, rows
-            _stage.bmm_into(buf, activated, part.w2_weight, part.w2_weight_scale, part.ones, tiles, plan, 1)
-            del activated, tiles
-            src.append(src2dst)
-            if part is ex.hot:
-                break
-            _stage.gather(buf, src2dst, g, topk)
-            if part is st.rest:
-                _dbg.sync(f"staged + rest parts, layer {ex.layer_id} T={T} (staged)")
-                st.start_next(cap)                      # the link is free: the next layer's experts start moving
+        with _stage.one_router(x, gate.weight):         # (one router GEMV for the three parts' route() calls)
+            for part in (st.part, st.rest, ex.hot):
+                plan = st.plan(T, part)
+                routing, quantized = route(x, gate.weight, gate.bias, part.counters, part.counts, gate.topk,
+                                           gate.route_scale, part.expert_bounds, plan, *part.scales("w13"), is_padding)
+                src2dst, gammas, rows, tiles = routing
+                del routing
+                _stage.bmm_into(buf, quantized, part.w13_weight, part.w13_weight_scale, part.ones, tiles, plan, 0)
+                del quantized                           # (dropped as soon as its last reader is issued)
+                m = plan.max_ctas
+                activated = swiglu_quantize(buf, gammas, part.gate_cap, part.up_cap,
+                                            (rows, tiles[2 * m + 2:], tiles[:m]), plan.tile, *part.scales("w2"))
+                del gammas, rows
+                _stage.bmm_into(buf, activated, part.w2_weight, part.w2_weight_scale, part.ones, tiles, plan, 1)
+                del activated, tiles
+                src.append(src2dst)
+                if part is ex.hot:
+                    break
+                _stage.gather(buf, src2dst, g, topk)
+                if part is st.rest:
+                    _dbg.sync(f"staged + rest parts, layer {ex.layer_id} T={T} (staged)")
+                    st.start_next(cap)                  # the link is free: the next layer's experts start moving
         out = _stage.combine(g, src[0], src[1], buf, src[2], topk, x.dtype)
         _dbg.sync(f"hot part + combine, layer {ex.layer_id} T={T} (staged)")
         return out

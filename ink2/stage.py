@@ -39,6 +39,7 @@ waits for that stream first, so a staged expert is never stale.
   INK2_STAGE_GB (0)       size of the staging buffer in GB (1e9 bytes); 0 keeps the two-part path for every call
   INK2_STAGE_MIN (2048)   calls of at least this many tokens take the staged path
 """
+import contextlib
 import os
 import sys
 
@@ -47,7 +48,8 @@ import torch
 from vllm.triton_utils import tl, triton
 
 GB = float(os.environ.get("INK2_STAGE_GB", "0") or 0)
-MIN_T = max(513, int(os.environ.get("INK2_STAGE_MIN", "2048")))
+# (calls of up to INK2_PAR_MAX tokens run the two parts side by side, ink2/split.py: never staged)
+MIN_T = max(int(os.environ.get("INK2_PAR_MAX", "512")) + 1, int(os.environ.get("INK2_STAGE_MIN", "2048")))
 ENABLE = GB > 0.0
 _PDL = os.environ.get("INK2_PDL", "1") == "1"
 _LOG = lambda m: sys.stderr.write(f"INK2_STAGE {m}\n")
@@ -112,6 +114,9 @@ class LayerStage:
         up); these are counted once."""
         part = self.hot
         if _S["ws"] is None:
+            # (vLLM's first forward, its memory profile run, is eager and of the largest size: the buffers must not come
+            # out of a CUDA graph's pool)
+            assert not torch.cuda.is_current_stream_capturing(), "INK2_STAGE: first staged call inside a CUDA graph"
             dev = part.expert_bounds.device
             rows = self.plan(_S["max_t"], part).rows
             _S["ws"] = (torch.empty((rows, part.shapes[0][0]), dtype=torch.bfloat16, device=dev),
@@ -285,6 +290,25 @@ def _stage_combine_kernel(G, SrcA, SrcB, DownC, SrcC, Out, H: tl.constexpr, TOPK
         c = tl.load(DownC + rc * H + cols, in_c, other=0).to(tl.float32)
         acc += g + c
     tl.store(Out + token * H + cols, acc)
+
+
+@contextlib.contextmanager
+def one_router(x, gate_weight):
+    """Inside: the image's route() takes the router's output from here instead of computing it. route() starts with
+    the router GEMV (x times the gate's weights) and each part calls route(): the same GEMV on the same inputs every
+    time. Here it runs once for the layer's three parts."""
+    from vllm.models.inkling2.ops import moe as M
+    image = M.k_group_partials
+    partials = image(x, gate_weight)
+
+    def k_group_partials(x_, weight_, *args, **kwargs):
+        assert x_ is x and weight_ is gate_weight and not args and not kwargs
+        return partials
+    M.k_group_partials = k_group_partials
+    try:
+        yield
+    finally:
+        M.k_group_partials = image
 
 
 def bmm_into(out, quantized, weight, weight_scale, ones, tiles, plan, projection):
