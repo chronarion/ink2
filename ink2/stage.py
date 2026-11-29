@@ -16,21 +16,29 @@ and every token's 8 expert rows are added in fp32 in selection order and rounded
 an expert's row is the same bits wherever its weights are read from, so the output is that of INK2_STAGE_GB=0.
 
 Order within a layer, and what runs beside what:
-  attention of the layer                           | the copy of the layer's K experts (started earlier, see below)
+  attention of the layer                           | the second half of the copy of the layer's K experts
   staged part, then rest (the link reads in place)
-  hot part, combine, the next layer's first half   | the copy of the next layer's K experts
-The copy of the next layer starts when the rest part has finished with the link and must be complete when that
-layer's attention ends. vLLM runs a prompt chunk as CUDA-graph segments with the attention's prompt kernels in between
-(they are planned per batch, outside the graphs); the copy is started and awaited from such places outside the graphs,
-so nothing inside a graph depends on it: the wait sits at the end of the attention's own step, and this module adds one
-more break per layer, after the rest part, where the next copy starts. In a forward without such breaks (a FULL graph)
-the staged path is not taken.
+  hot part, combine, the next layer's first half   | the first half of the copy of the next layer's K experts
+vLLM runs a prompt chunk as CUDA-graph segments with the attention's prompt kernels in between (they are planned per
+batch and run outside the graphs, at capture and at every replay). The first half of a copy is a branch of the graph
+segment that holds the rest part: it starts behind it and is joined where the segment ends, before the attention's
+step. The second half is started and awaited by that step itself, outside the graphs. In a forward without such steps
+(a FULL graph) the staged path is not taken.
 
-Memory. The staging buffer is allocated once, with the weights. The staged path also holds less memory at a time than
-the two-part path: each part's rows are copied into one [tokens x 8, hidden] buffer (G) as soon as its down projection
-is done, so only one part's GEMM outputs exist at a time (each part's buffers are sized for the case that every row is
-its own), and the hot part, which has most rows, is combined straight from its GEMM output. vLLM sizes the KV cache
-from the memory a chunk needs at its peak, so this is what pays for the buffer.
+Memory. vLLM sizes the KV cache from what a prompt chunk needs at its peak, and counts a buffer that a chunk allocates
+twice: in the profiled peak, and again in the pool of the CUDA graphs (where blocks of different sizes add up). The
+staged path therefore allocates its large buffers once and keeps them:
+  the staging buffer;
+  one GEMM output buffer for all parts of all layers: every part plans its GEMMs for the same number of experts, each
+    part's down projection overwrites its gate/up output, and one part's outputs exist at a time. (Each part's buffer
+    must hold the case that every row of the chunk is its own, so three live at once would cost more than the staging
+    buffer saves.)
+  G, [tokens x 8, hidden] bf16: the rows of the staged and rest parts, copied there as soon as their down projection
+    is done; the hot part, which has most rows, is combined straight from the GEMM buffer. G lies in the end of the
+    staging buffer: a layer's staged weights are dead once its staged part has run, and G is dead once the layer's
+    combine has run, so the next layer's copy fills the buffer in two halves: the bytes below G right after the rest
+    part, the bytes in G's place at the next attention step.
+This takes less memory than the two-part path did, which is what pays for the staging buffer.
 
 The staged set is positional: whatever expert sits at positions [H, H + K) when the copy runs. Experts that trade
 places (ink2/follow.py) are copied before the next forward starts, on the forward's stream, and every copy made here
@@ -39,7 +47,6 @@ waits for that stream first, so a staged expert is never stale.
   INK2_STAGE_GB (0)       size of the staging buffer in GB (1e9 bytes); 0 keeps the two-part path for every call
   INK2_STAGE_MIN (2048)   calls of at least this many tokens take the staged path
 """
-import contextlib
 import os
 import sys
 
@@ -56,9 +63,10 @@ _LOG = lambda m: sys.stderr.write(f"INK2_STAGE {m}\n")
 _WEIGHTS = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
 # buf: the staging buffer; layers: layer id -> LayerStage; serial: counts model forwards (python side; a replayed CUDA
 # graph does not run python, so nothing a replay must repeat may depend on it)
-# pad: experts every part's GEMM plan is laid out for; max_t: the largest call (tokens); ws: the workspace
+# pad: experts every part's GEMM plan is laid out for; max_t: the largest call (tokens); ws: the GEMM output buffer;
+# g: the buffer of the first two parts' rows; g0: where g starts in the staging buffer (its size if g is elsewhere)
 _S = {"buf": None, "stream": None, "layers": {}, "serial": 0, "wired": False, "late": 0, "pad": 0, "max_t": 0,
-      "ws": None}
+      "ws": None, "g": None, "g0": 0}
 
 
 def _stream():
@@ -68,9 +76,21 @@ def _stream():
     return _S["stream"]
 
 
-def _buffer(device):
+def _buffer(part):
+    """the staging buffer, and G: [largest call x 8, hidden] bf16, the rows of a call's first two parts. G takes the
+    end of the staging buffer where that is large enough: a layer's staged experts are no longer read once its staged
+    part has run, and G is no longer read once the layer's combine has run (see LayerStage.issue)."""
     if _S["buf"] is None:
-        _S["buf"] = torch.empty(int(GB * 1e9) // 4096 * 4096, dtype=torch.uint8, device=device)
+        dev = part.expert_bounds.device
+        buf = _S["buf"] = torch.empty(int(GB * 1e9) // 4096 * 4096, dtype=torch.uint8, device=dev)
+        rows, hidden = _S["max_t"] * part.topk, part.shapes[1][0]
+        size = rows * hidden * 2
+        if buf.numel() >= size:
+            _S["g0"] = buf.numel() - size
+            _S["g"] = buf[_S["g0"]:].view(torch.bfloat16).view(rows, hidden)
+        else:
+            _S["g0"] = buf.numel()
+            _S["g"] = torch.empty((rows, hidden), dtype=torch.bfloat16, device=dev)
     return _S["buf"]
 
 
@@ -80,22 +100,28 @@ class LayerStage:
 
     def __init__(self, layer, hot, cold, make_part):
         self.layer, self.hot = layer, hot
-        buf = _buffer(cold.expert_bounds.device)
+        buf = _buffer(cold)
         per = sum(cold._host[n][0].numel() * cold._host[n].element_size() for n in _WEIGHTS)
         self.k = k = min(buf.numel() // per, cold.n - 1)
         self.bytes = k * per
-        self.pairs, tensors, off = [], {}, 0
+        # the copies, as byte ranges: `first` lie below G's place in the buffer, `last` in it
+        self.first, self.last, tensors, off, g0 = [], [], {}, 0, _S["g0"]
         for n in _WEIGHTS:
             src = cold._host[n][:k]                                 # registered host memory: a copy-engine copy
             size = src.numel() * src.element_size()
-            dst = buf[off:off + size].view(src.dtype).view(src.shape)
+            dst = buf[off:off + size].view(src.dtype)
+            tensors[n] = dst.view(src.shape)
+            cut = min(max(g0 - off, 0), size)
+            if cut:
+                self.first.append((dst[:cut], src.reshape(-1)[:cut]))
+            if cut < size:
+                self.last.append((dst[cut:], src.reshape(-1)[cut:]))
             off += size
-            tensors[n] = dst
-            self.pairs.append((dst, src))
         self.part = make_part(cold, 0, k, tensors)                  # positions [H, H + K), from the buffer
         self.rest = make_part(cold, k)                              # positions [H + K, 384), in place
         self.ev = torch.cuda.Event()
         self.mark = -1              # the forward (serial) whose copy was arranged for this layer
+        self.forked = -1            # the forward whose first half runs on the copies' stream, not yet awaited
         self.self_issue = True      # no staged layer before this one starts its copy: its attention step does
 
     def plan(self, tokens, part):
@@ -108,10 +134,10 @@ class LayerStage:
         return expert_plan(tokens, part.topk, _S["pad"], part.nvfp4, part.shapes)
 
     def workspace(self, tokens, hidden):
-        """(GEMM output buffer of one part, G) for a call of `tokens` tokens: views of two buffers that are allocated
-        once, for the largest call, and kept. A buffer allocated per call would be counted twice when vLLM sizes the
-        KV cache (in the profiled peak and again in the CUDA graphs' pool, where blocks of different sizes also add
-        up); these are counted once."""
+        """(GEMM output buffer of one part, G, memory of a part's quantized rows) for a call of `tokens` tokens: views
+        of buffers that are allocated once, for the largest call, and kept. A buffer allocated per call would be
+        counted twice when vLLM sizes the KV cache (in the profiled peak and again in the CUDA graphs' pool, where
+        blocks of different sizes also add up); these are counted once."""
         part = self.hot
         if _S["ws"] is None:
             # (vLLM's first forward, its memory profile run, is eager and of the largest size: the buffers must not come
@@ -119,25 +145,33 @@ class LayerStage:
             assert not torch.cuda.is_current_stream_capturing(), "INK2_STAGE: first staged call inside a CUDA graph"
             dev = part.expert_bounds.device
             rows = self.plan(_S["max_t"], part).rows
+            # quantized rows of the gate/up input per row: NVFP4 values, block scales and a row scale, or MXFP8 values
+            # and block scales (the down projection's input is smaller and takes the same place)
+            per = max((hidden // 2 + hidden // 16 + 4) if st.part.nvfp4 else (hidden + hidden // 32)
+                      for st in _S["layers"].values())
             _S["ws"] = (torch.empty((rows, part.shapes[0][0]), dtype=torch.bfloat16, device=dev),
-                        torch.empty((_S["max_t"] * part.topk, hidden), dtype=torch.bfloat16, device=dev))
-            _LOG(f"workspace {sum(t.numel() * 2 for t in _S['ws']) / 2 ** 20:.0f} MiB in GPU memory (GEMM outputs of one "
-                 f"part: {rows} rows; the first two parts' rows of {_S['max_t']} tokens)")
-        gemm, g = _S["ws"]
+                        torch.empty(rows * per + 4096, dtype=torch.uint8, device=dev))
+            _LOG(f"workspace {sum(t.numel() * t.element_size() for t in _S['ws']) / 2 ** 20:.0f} MiB in GPU memory (one "
+                 f"part's GEMM outputs and its quantized rows, {rows} rows)")
+        (gemm, xa), g = _S["ws"], _S["g"]
         rows = self.plan(tokens, part).rows
         assert rows <= gemm.shape[0] and gemm.shape[1] == hidden == g.shape[1]
-        return gemm[:rows], g[:tokens * part.topk]
+        return gemm[:rows], g[:tokens * part.topk], xa
 
-    # ---- the two steps that run outside CUDA graphs (in an eager forward, and again at every replay of a captured one)
-    def issue(self):
-        """start the copy: after everything issued so far on the forward's stream (the previous layer's staged part
-        still reads the buffer, and its rest part still uses the link)"""
+    # ---- the copy
+    def issue(self, first=True, last=True):
+        """start the layer's copy, or one half of it, after everything issued so far on the forward's stream.
+        first: the bytes below G's place. They may start once the previous layer's staged part has read the buffer
+        and its rest part has let go of the link; the hot part, the combine and what follows them run beside the copy.
+        last: the bytes in G's place, and the end of the copy. They may start once the previous layer's combine has
+        read G."""
         main, side = torch.cuda.current_stream(), _stream()
         side.wait_stream(main)
         with torch.cuda.stream(side):
-            for dst, src in self.pairs:
+            for dst, src in (self.first if first else []) + (self.last if last else []):
                 dst.copy_(src, non_blocking=True)
-            self.ev.record(side)
+            if last:
+                self.ev.record(side)
 
     def join(self):
         """the forward's stream goes on when the copy is complete"""
@@ -159,23 +193,29 @@ class LayerStage:
         self.mark = _S["serial"]
         cap.add_eager(self.issue_join) if cap is not None else self.issue_join()
 
-    def start_next(self, cap):
-        """the rest part is issued: the next layer's copy starts behind it"""
+    def start_next(self):
+        """the rest part is issued: the first half of the next layer's copy starts behind it, on the copies' stream.
+        Inside a CUDA graph this is a branch of the graph; it is joined where the graph segment ends (join_first)."""
         nxt = _S["layers"].get(self.layer + 1)
         if nxt is None:
             return
         nxt.mark = _S["serial"]
-        cap.add_eager(nxt.issue) if cap is not None else nxt.issue()
+        if nxt.first:
+            nxt.issue(last=False)
+            nxt.forked = _S["serial"]
+
+    def join_first(self):
+        """before the layer's attention step (where a graph segment ends): the forward's stream waits for the first
+        half that the previous layer started"""
+        if self.forked == _S["serial"]:
+            torch.cuda.current_stream().wait_stream(_stream())
+        self.forked = -1
 
 
 def attach(layer, hot, cold, make_part):
     """the layer's LayerStage, or None (staging off, or nothing to stage)"""
     if not ENABLE or cold.n < 2:
         return None
-    st = LayerStage(layer, hot, cold, make_part)
-    if st.k < 1:
-        return None
-    _S["layers"][layer] = st
     if not _S["max_t"]:         # the largest call the server makes (INK2_STAGE_MAX: outside a server)
         try:
             from vllm.config import get_current_vllm_config
@@ -183,6 +223,10 @@ def attach(layer, hot, cold, make_part):
         except Exception:  # noqa: BLE001
             _S["max_t"] = 8192
         _S["max_t"] = int(os.environ.get("INK2_STAGE_MAX", _S["max_t"]))
+    st = LayerStage(layer, hot, cold, make_part)
+    if st.k < 1:
+        return None
+    _S["layers"][layer] = st
     return st
 
 
@@ -195,9 +239,11 @@ def _wire():
         _LOG("no layer has experts to stage")
         return
     ks = sorted({(st.k, st.bytes) for st in ls.values()})
+    inside = _S["g0"] < _S["buf"].numel()
     _LOG(f"buffer {_S['buf'].numel() / 2 ** 20:.0f} MiB in GPU memory; {len(ls)} layers stage "
          + " or ".join(f"{k} experts ({b / 2 ** 20:.0f} MiB)" for k, b in ks)
-         + f" per prompt chunk; calls of {MIN_T} tokens or more")
+         + f" per prompt chunk; calls of {MIN_T} to {_S['max_t']} tokens; the first two parts' rows ("
+         + f"{_S['g'].numel() * 2 / 2 ** 20:.0f} MiB) " + ("in the buffer's end" if inside else "in a buffer of their own"))
 
 
 def new_forward():
@@ -235,9 +281,9 @@ def install():
 
     def _attention(self, positions, q, *args, **kwargs):
         st = getattr(self, "_ink2_stage", None)
-        live = st is not None and q.shape[0] >= MIN_T and not torch.cuda.is_current_stream_capturing()
-        if live and st.self_issue:
-            st.issue()
+        live = st is not None and MIN_T <= q.shape[0] <= _S["max_t"] and not torch.cuda.is_current_stream_capturing()
+        if live:
+            st.issue(first=st.self_issue)       # (its first half started behind the previous layer's rest part)
         inner(self, positions, q, *args, **kwargs)
         if live:
             st.join()
@@ -245,12 +291,15 @@ def install():
     step = eager_break_during_capture(_attention)
 
     def outer(self, positions, q, *args, **kwargs):
-        # python side of a forward: a layer that starts its own copy is marked here
+        # python side of a forward: a layer that starts its own copy is marked here, and the first half that the
+        # previous layer started is awaited
         if not _S["wired"]:
             _wire()
         st = getattr(self, "_ink2_stage", None)
-        if st is not None and st.self_issue and staged(q.shape[0])[0]:
-            st.mark = _S["serial"]
+        if st is not None:
+            if st.self_issue and staged(q.shape[0])[0]:
+                st.mark = _S["serial"]
+            st.join_first()
         return step(self, positions, q, *args, **kwargs)
     A.Inkling2Attention._attention = outer
     _LOG(f"on: {GB:g} GB")
@@ -292,23 +341,100 @@ def _stage_combine_kernel(G, SrcA, SrcB, DownC, SrcC, Out, H: tl.constexpr, TOPK
     tl.store(Out + token * H + cols, acc)
 
 
-@contextlib.contextmanager
-def one_router(x, gate_weight):
-    """Inside: the image's route() takes the router's output from here instead of computing it. route() starts with
-    the router GEMV (x times the gate's weights) and each part calls route(): the same GEMV on the same inputs every
-    time. Here it runs once for the layer's three parts."""
-    from vllm.models.inkling2.ops import moe as M
-    image = M.k_group_partials
-    partials = image(x, gate_weight)
+_BYTES = {torch.uint8: 1, torch.float8_e4m3fn: 1, torch.float32: 4}
 
-    def k_group_partials(x_, weight_, *args, **kwargs):
-        assert x_ is x and weight_ is gate_weight and not args and not kwargs
-        return partials
-    M.k_group_partials = k_group_partials
-    try:
-        yield
-    finally:
-        M.k_group_partials = image
+
+def _carve(mem, rows, *specs):
+    """views [rows, cols] of dtype ([rows] for one column), one behind the other in the flat byte buffer `mem`
+    (cols None: no tensor)"""
+    out, off = [], 0
+    for cols, dtype in specs:
+        if cols is None:
+            out.append(None)
+            continue
+        size = rows * cols * _BYTES[dtype]
+        assert off + size <= mem.numel()
+        t = mem[off:off + size].view(dtype)
+        out.append(t.view(rows, cols) if cols > 1 else t)
+        off = -(-(off + size) // 64) * 64
+    return tuple(out)
+
+
+def route_into(mem, partials, x, gate, part, plan, is_padding):
+    """The image's ops.moe.route for a call of more than 16 tokens, with two things passed in that route() makes
+    itself: `partials`, the router's output (route()'s first kernel, x times the gate's weights: the same for every
+    part, so the three parts of a staged call share one), and `mem`, where the quantized rows go (route() allocates
+    them per call). The kernels and their launch arguments are route()'s."""
+    from vllm.models.inkling2.ops import moe as M
+    tokens, hidden = x.shape
+    topk, bounds = gate.topk, part.expert_bounds
+    weight_amax, weight_denominator = part.scales("w13")
+    nvfp4 = weight_amax is not None
+    assert tokens > M.FUSED_ROUTING_MAX_TOKENS and x.is_contiguous() and gate.weight.is_contiguous()
+    assert is_padding is None or (is_padding.shape == (tokens,) and is_padding.dtype == torch.bool)
+    experts, num_local, n, rows, dev = gate.weight.shape[0], part.counts.numel(), tokens * topk, plan.rows, x.device
+    src2dst, routed, ids, ranks = (torch.empty(n, dtype=torch.int32, device=dev) for _ in range(4))
+    gammas = torch.empty(rows, dtype=torch.float32, device=dev)
+    weights = torch.empty(n, dtype=torch.float32, device=dev)
+    tiles = torch.empty(2 * plan.max_ctas + 3, dtype=torch.int32, device=dev)
+    if nvfp4:
+        quantized = _carve(mem, rows, (hidden // 2, torch.uint8), (hidden // 16, torch.float8_e4m3fn), (1, torch.float32))
+    else:
+        quantized = _carve(mem, rows, (hidden, torch.float8_e4m3fn), (hidden // 32, torch.uint8), (None, None))
+    head = 1 << (hidden.bit_length() - 1)
+    tail = hidden - head
+    assert tail & (tail - 1) == 0 and (tail == 0 or tail >= 32)
+    local_pow2 = triton.next_power_of_2(num_local)
+    starts = torch.empty(3 * local_pow2, dtype=torch.int32, device=dev)
+    M._route_tokens_kernel[(tokens,)](
+        partials, gate.bias, bounds, is_padding, part.counts, part.counters, ids, ranks, weights, starts, tiles, tokens,
+        gate.route_scale, E=experts, E_POW2=triton.next_power_of_2(experts), GROUPS=partials.shape[0], TOPK=topk,
+        SORT=tokens <= 128, NUM_LOCAL=num_local, LOCAL_POW2=local_pow2, TILE=plan.tile, MAX_CTAS=plan.max_ctas,
+        num_warps=4 if tokens <= 128 else 1, launch_pdl=True)
+    if nvfp4 and tokens >= M.NVFP4_SCATTER_MIN_TOKENS:
+        M._scatter_nvfp4_kernel[(tokens,)](
+            x, starts, ids, ranks, weights, src2dst, gammas, routed, *quantized, weight_amax, weight_denominator,
+            H=hidden, TOPK=topk, LOCAL_POW2=local_pow2, TILE=plan.tile, num_warps=1, enable_fp_fusion=False,
+            launch_pdl=True)
+    else:
+        M._scatter_kernel[(tokens,)](
+            x, starts, ids, ranks, weights, src2dst, gammas, routed, *quantized, weight_amax, weight_denominator,
+            H=hidden, TOPK=topk, LOCAL_POW2=local_pow2, TILE=plan.tile, NVFP4=nvfp4, HEAD=head, TAIL=tail,
+            BROADCAST=tokens < (4096 if nvfp4 else 512), LAUNCH_DEPENDENTS=tokens <= M.LAUNCH_DEPENDENTS_MAX_TOKENS,
+            num_warps=2, enable_fp_fusion=False, launch_pdl=True)
+    return (src2dst, gammas, routed, tiles), quantized
+
+
+def situ_into(mem, x, gammas, gate_cap, up_cap, rows, tile, weight_amax, weight_denominator):
+    """The image's ops.activation.swiglu_quantize with the memory of its outputs passed in (`mem`: the activation's
+    quantized rows take the place of the gate/up input's, which the gate/up GEMM has read by then). The kernel and
+    its launch arguments are swiglu_quantize's."""
+    from vllm.models.inkling2.ops import activation as A
+    num_rows, n = x.shape[0], x.shape[1] // 2
+    routed, num_routed, cta_expert = rows
+    nvfp4 = weight_amax is not None
+    max_rows = routed.numel()
+    num_warps, maxnreg = (4, None) if max_rows <= 16384 else (2, 72)
+    if not nvfp4 and max_rows <= 512:
+        assert n % 256 == 0
+        head, tail, num_warps = 256, 0, 2
+    else:
+        head = 1 << (n.bit_length() - 1)
+        tail = n - head
+        assert tail & (tail - 1) == 0 and (tail == 0 or tail >= 32)
+        if not nvfp4:
+            num_warps, maxnreg = 2, None
+    if nvfp4:
+        out = _carve(mem, num_rows, (n // 2, torch.uint8), (n // 16, torch.float8_e4m3fn), (1, torch.float32))
+    else:
+        out = _carve(mem, num_rows, (n, torch.float8_e4m3fn), (n // 32, torch.uint8), (None, None))
+    values, scales, row_scales = out
+    A._situ_quantize_kernel[(min(max_rows, 16384), n // (head + tail))](
+        x, gammas, values, scales, row_scales, routed, num_routed, cta_expert, weight_amax, weight_denominator,
+        N=n, GATE_CAP=gate_cap, UP_CAP=up_cap, HEAD=head, TAIL=tail, TILE=tile, NVFP4=nvfp4,
+        LAUNCH_DEPENDENTS=max_rows <= A.LAUNCH_DEPENDENTS_MAX_ROWS, num_warps=num_warps, maxnreg=maxnreg,
+        enable_fp_fusion=False, launch_pdl=True)
+    return out
 
 
 def bmm_into(out, quantized, weight, weight_scale, ones, tiles, plan, projection):
