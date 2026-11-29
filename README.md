@@ -133,6 +133,22 @@ warm-up. Boots differ by 2-4%.
   token reads half the bytes, the 3.3 GB saved go to the KV cache, and the next-token distributions move by about
   0.0002 in KL divergence (within the measurement's noise, see [Output quality](#output-quality)).
 
+- **Short-convolution state only where it is read again.** Inkling 2 runs a short convolution (4 tokens wide) on four
+  streams in every layer. vLLM's preview keeps its inputs like attention keys and values, one 32 KB slot per token and
+  layer, and reserves room for a whole prompt chunk per request in all 48 layers. But a convolution only ever looks
+  back 3 tokens, so only the last few tokens of each step (and the points where a cached prompt can be resumed) need a
+  real slot; here every other token's state goes to one shared scratch page. The outputs are unchanged bit for bit
+  (prompt log-probabilities and greedy texts identical), the KV cache holds 35% more tokens in the same memory, and a
+  request at the full 1M-token context no longer needs more room than the GPU has when prompts are read in larger
+  chunks.
+- **Larger prompt chunks.** Reading a prompt streams most of the model's experts from Grace memory once per chunk, so
+  the chunk size sets the prompt speed. Chunks are now 8,192 tokens (before: 4,096): prompts read about 60% faster,
+  with more KV cache than before. 16,384-token chunks (`MAXBT=16384`) read prompts twice as fast as before at about the
+  old KV capacity.
+- **Short convolution and residual mix in one kernel.** The image has a fused kernel for the short convolution and the
+  following attention-residual mix, used only when the model is split over several GPUs. It is used here on one GPU
+  too: two kernels per layer instead of four.
+
 ## Output quality
 
 The reference is the model's 8-bit release
