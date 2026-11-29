@@ -133,13 +133,18 @@ def _route3_kernel(X, GateWeight, Bias, Partials, Padding,
         padding = None
         if Padding is not None:
             padding = tl.load(Padding + tokens)
-        lo = tl.where(band, band_lo, tl.load(Bounds))
-        hi = tl.where(band, band_hi, tl.load(Bounds + 1))
+        part_lo = tl.load(Bounds)                 # the part's own positions (the band role: the hot part's)
+        part_hi = tl.load(Bounds + 1)
+        lo = tl.where(band, band_lo, part_lo)
+        hi = tl.where(band, band_hi, part_hi)
         wam = tl.zeros((LP2,), tl.float32)
         den = 1.0
         if NV:
             WAmax = tl.where(tail, WAmaxC, WAmaxA)
-            wam = tl.load(WAmax + lanes, lanes < NL, other=0.0)
+            # one entry per expert of the part, not per padded lane: the tail's amax is a view that ends where the
+            # Grace part's tensor ends, and loading NL entries read up to 63 floats past it (harmless while something
+            # is mapped behind that tensor, an illegal access when it is the last thing in its block of GPU memory)
+            wam = tl.load(WAmax + lanes, lanes < part_hi - part_lo, other=0.0)
             den = tl.load(tl.where(tail, WDenC, WDenA))
         tl.extra.cuda.gdc_wait()
         if band and WRITE_X:                    # (the early band copied the rows to the slot already)
