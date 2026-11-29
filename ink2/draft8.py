@@ -7,8 +7,10 @@ At load each of the drafter's linear weights (qkv_proj, kv_proj_ctx, o_proj, gat
 head) gets an FP8 copy with one scale per output row (amax / 448) and its bf16 storage is freed (~1.6 GB back to the KV
 cache). `dspark.linear` is replaced by a function that runs those weights as FP8 GEMMs: each input row is quantized
 with its own scale (amax / 448, one kernel) and torch._scaled_mm applies both scale vectors (rowwise scaling); weights
-without an FP8 copy take the image's path. INK2_DRAFT_FP8_MAX (default 32): calls with more rows keep bf16 (prefill-
-sized drafter calls; their weights are dequantized on the fly from the FP8 copy, so nothing needs the bf16 tensor)."""
+without an FP8 copy take the image's path. The drafter always runs a whole block (8 positions) per request, so a decode
+step at 8 requests is already 64 rows: every call takes the FP8 path unless INK2_DRAFT_FP8_MAX is set, above which a
+call dequantizes the weights on the fly (a debugging aid; the 32-row default of the first version sent every decode
+step above one request there and cost a third of the speed at 8-16 requests)."""
 import os
 import sys
 
@@ -17,7 +19,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 ENABLE = os.environ.get("INK2_DRAFT_FP8", "0") == "1"
-MAX_ROWS = int(os.environ.get("INK2_DRAFT_FP8_MAX", "32"))
+MAX_ROWS = int(os.environ.get("INK2_DRAFT_FP8_MAX", str(1 << 30)))
 _LOG = lambda m: sys.stderr.write(f"INK2_DRAFT_FP8 {m}\n")
 _NAMES = ("qkv_proj", "kv_proj_ctx", "o_proj", "gate_up_proj", "down_proj")
 
@@ -75,7 +77,7 @@ def _fp8_linear(orig):
         if f is None:
             return orig(x, weight, out=out) if out is not None else orig(x, weight)
         w8t, sw, (N, K) = f
-        if x.shape[0] > MAX_ROWS:                          # prefill-sized: dequantize on the fly (rare in decode)
+        if x.shape[0] > MAX_ROWS:                          # debugging aid: dequantize on the fly
             w = (w8t.t().float() * sw.t()).to(torch.bfloat16)
             y = torch.nn.functional.linear(x, w)
             return out.copy_(y) if out is not None else y
