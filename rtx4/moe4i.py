@@ -34,9 +34,12 @@ MINU = {NVFP4: 1, MXFP8: 1}                     # stream-K: minimum units per wa
 
 
 def load(name=None, extra=(), build=None, fast=False):
-    """JIT build of moe4i.cu. fast: -DMOE4I_FAST (one MMA per 64 k, tensor-core fp32 accumulation)"""
+    """JIT build of moe4i.cu. fast: True or "fast": -DMOE4I_FAST (one MMA per 64 k, tensor-core fp32 accumulation);
+    "fasti": -DMOE4I_FASTI (one MMA per 64 k from a zero accumulator, integer sums: independent of the batch by
+    construction); False or "exact": the exact build"""
     from torch.utils.cpp_extension import load as _load
-    extra = list(extra) + (["-DMOE4I_FAST"] if fast and "-DMOE4I_FAST" not in extra else [])
+    flag = {True: "-DMOE4I_FAST", "fast": "-DMOE4I_FAST", "fasti": "-DMOE4I_FASTI"}.get(fast)
+    extra = list(extra) + ([flag] if flag and flag not in extra else [])
     name = name or "moe4i" + "".join(f.replace("-D", "_").replace("=", "") for f in extra)
     bd = build or os.path.join(HERE, "build", name)
     os.makedirs(bd, exist_ok=True)

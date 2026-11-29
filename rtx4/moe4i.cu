@@ -32,6 +32,11 @@
 //   * -DMOE4I_FAST: one MMA per 64 k with all four scales, fp32 accumulation inside the tensor core along a warp's
 //     contiguous k range; the warps' partials meet as 64-bit integers (moe3i's deterministic stream-K sums). Same
 //     products, hardware summation order; a quarter of the MMAs.
+//   * -DMOE4I_FASTI: one MMA per 64 k as the fast build, but every MMA starts from a zero accumulator and its result
+//     joins a 64-bit integer sum (MXFP8: every 32-k MMA likewise). A sum is then a fixed function of the row and the
+//     expert: independent of the stream-K split and so of the other rows of the call, by construction (the fast build
+//     is independent of them only where its partial sums are exactly representable, which is every sum seen on
+//     ordinary rows). Costs a float-to-integer conversion per MMA result.
 //   * MXFP8 (layers 40-47): e4m3 x e4m3 products with power-of-two block scales are not exactly summable in fp32, so
 //     this format always accumulates in the tensor core (mma.sync kind::mxf8f6f4), partials merged as 64-bit integers.
 //
@@ -39,7 +44,7 @@
 // rings, an expert's picks as the n side of the MMA (<= 16 per weight pass), PDL chain
 //     prep -> A (gate + up) -> act (bf16, SiTU, requant) -> B (down) -> fin
 // Scratch self-cleans (gu by act, ds by fin). One CUDA graph serves every row count (device word `rows`).
-// Build: -DMOE4I_FAST (above); -DMOE4I_FPP=8 (one n8 fragment per weight pass); -DMOE4I_S4 / C4 / S8 / C8 (ring stages
+// Build: -DMOE4I_FAST / -DMOE4I_FASTI (above); -DMOE4I_FPP=8 (one n8 fragment per weight pass); -DMOE4I_S4 / C4 / S8 / C8 (ring stages
 // and stream blocks per SM for NVFP4 / MXFP8); -DMOE4I_L2_EVICT (L2 evict-first hint on the weight stream);
 // -DMOE4I_HOST (CPU emulation of this file: host/cuda_host.h).
 #ifdef MOE4I_HOST
@@ -83,10 +88,12 @@ constexpr float GATE_CAP = 4.0f, UP_CAP = 25.0f;       // config mlp_gate_softca
 constexpr int X_FMA_COLS = MOE4I_X_FMA_COLS, ACT_FMA_COLS = MOE4I_ACT_FMA_COLS;   // fused error terms below (see the header)
 static_assert(NT == NBMAX, "one plan thread per band expert");
 static_assert(N13 == H, "both matrices have 4608 output rows");
-#ifdef MOE4I_FAST
-constexpr bool EXACT = false;
+#if defined(MOE4I_FASTI)
+constexpr bool EXACT = false, FASTI = true;
+#elif defined(MOE4I_FAST)
+constexpr bool EXACT = false, FASTI = false;
 #else
-constexpr bool EXACT = true;
+constexpr bool EXACT = true, FASTI = false;
 #endif
 
 enum { NVFP4 = 0, MXFP8 = 1 };
@@ -433,7 +440,9 @@ __device__ void make_plan(const int* __restrict__ ids, int R, int nb, Plan& pl)
 // ---- one unit (64 rows x 64 k) against NF n8 fragments of activations -------------------------------------------------
 // st: the unit in shared memory; q[f] / s[f]: the lane's activation row (values already offset by the lane's k quad,
 // scales at the row start); kb: the unit's 64-k block. c: the lane's sums (rows g, g + 8 of each tile x picks 2t, 2t + 1).
-template <int F> using sum_t = std::conditional_t<(F == NVFP4 && EXACT), long long, float>;
+// a lane's sums are 64-bit integers (fixed point) where every MMA result is converted, else the MMA's own fp32 chain
+template <int F> constexpr bool ISUM = FASTI || (F == NVFP4 && EXACT);
+template <int F> using sum_t = std::conditional_t<ISUM<F>, long long, float>;
 
 template <int F, int NF>
 __device__ __forceinline__ void unit_mma(const uint32_t* st, const uint8_t* const* q, const uint8_t* const* s,
@@ -471,6 +480,15 @@ __device__ __forceinline__ void unit_mma(const uint32_t* st, const uint8_t* cons
                         for (int v = 0; v < 4; ++v) c[f][t][v] += f2fx<NVFP4>(d[v]);
                     }
                 }
+                else if constexpr (FASTI)
+                {
+                    // one MMA per 64 k from a zero accumulator; its four results join the integer sums
+                    const float z[4] = {0.f, 0.f, 0.f, 0.f};
+                    float d[4];
+                    mma_nvf4(d, a, b0[f], b1[f], z, sa, sb[f]);
+                    #pragma unroll
+                    for (int v = 0; v < 4; ++v) c[f][t][v] += f2fx<NVFP4>(d[v]);
+                }
                 else
                 {
                     float d[4];
@@ -504,9 +522,19 @@ __device__ __forceinline__ void unit_mma(const uint32_t* st, const uint8_t* cons
                 for (int f = 0; f < NF; ++f)
                 {
                     float d[4];
-                    mma_mxf8(d, a, b0[f], b1[f], c[f][t], sa, sb[f]);
-                    #pragma unroll
-                    for (int v = 0; v < 4; ++v) c[f][t][v] = d[v];
+                    if constexpr (FASTI)
+                    {
+                        const float z[4] = {0.f, 0.f, 0.f, 0.f};
+                        mma_mxf8(d, a, b0[f], b1[f], z, sa, sb[f]);
+                        #pragma unroll
+                        for (int v = 0; v < 4; ++v) c[f][t][v] += f2fx<MXFP8>(d[v]);
+                    }
+                    else
+                    {
+                        mma_mxf8(d, a, b0[f], b1[f], c[f][t], sa, sb[f]);
+                        #pragma unroll
+                        for (int v = 0; v < 4; ++v) c[f][t][v] = d[v];
+                    }
                 }
             }
         }
@@ -515,7 +543,7 @@ __device__ __forceinline__ void unit_mma(const uint32_t* st, const uint8_t* cons
 
 template <int F> __device__ __forceinline__ void acc_add(acc_t* p, sum_t<F> v)
 {
-    if constexpr (F == NVFP4 && EXACT) atomicAdd(p, (acc_t) v);
+    if constexpr (ISUM<F>) atomicAdd(p, (acc_t) v);
     else atomicAdd(p, (acc_t) f2fx<F>(v));
 }
 
@@ -834,7 +862,7 @@ __global__ void moe4i_probe_kernel(const uint8_t* __restrict__ unit, const uint8
     unit_mma<F, 1>(st, qp, sp, live, 0, lane, srow, c);
     auto fx = [](sum_t<F> v) -> acc_t
     {
-        if constexpr (F == NVFP4 && EXACT) return (acc_t) v;
+        if constexpr (ISUM<F>) return (acc_t) v;
         else return (acc_t) f2fx<F>(v);
     };
     #pragma unroll
@@ -893,6 +921,7 @@ void host_chain(int sms, const uint16_t* x, const int* ids, const float* gam, co
 
 extern "C" {
 int moe4i_host_exact() { return EXACT ? 1 : 0; }
+int moe4i_host_fasti() { return FASTI ? 1 : 0; }
 int moe4i_host_const(int which)
 {
     switch (which) { case 0: return H; case 1: return I; case 2: return MAXR; case 3: return NBMAX; case 4: return FPP;
@@ -1073,7 +1102,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("tables", &moe4i_tables);
     m.attr("H") = H; m.attr("I") = I; m.attr("MAXR") = MAXR; m.attr("NBMAX") = NBMAX; m.attr("FPP") = FPP;
     m.attr("UB_NVFP4") = Fm<NVFP4>::UB; m.attr("UB_MXFP8") = Fm<MXFP8>::UB;
-    m.attr("UNITS13") = G * KB13; m.attr("UNITS2") = G * KB2; m.attr("EXACT") = EXACT;
+    m.attr("UNITS13") = G * KB13; m.attr("UNITS2") = G * KB2; m.attr("EXACT") = EXACT; m.attr("FASTI") = FASTI;
     m.attr("S4") = Cfg<NVFP4>::S; m.attr("C4") = Cfg<NVFP4>::C; m.attr("S8") = Cfg<MXFP8>::S; m.attr("C8") = Cfg<MXFP8>::C;
     m.attr("X_FMA_COLS") = X_FMA_COLS; m.attr("ACT_FMA_COLS") = ACT_FMA_COLS;
 }

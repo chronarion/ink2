@@ -19,9 +19,11 @@ Per decode-sized call (up to 32 rows), inside vLLM's own CUDA graphs:
       band slots) writes the fp32 partial straight into the slot; an event;
   GB300: combine2 waits for that event and adds the partial before its single rounding.
 
-  INK2_BAND4_FAST (1)      1: one tensor-core instruction per 64 inputs, fp32 accumulation in the tensor core, as the
-                           GB300's GEMM does; 0: the exact build (64-bit integer sums; about twice the time per expert,
-                           the reference in tests)
+  INK2_BAND4_BUILD (fast)  fast: one tensor-core instruction per 64 inputs, fp32 accumulation in the tensor core, as the
+                           GB300's GEMM does; fasti: the same instruction from a zero accumulator each time, results
+                           added as 64-bit integers (a row's output cannot depend on the other rows of the call);
+                           exact: one instruction per 16-input scale block, integer sums (about twice the time per
+                           expert; the reference in tests)
   INK2_RTX_DEVICE (cuda:1), INK2_RTX_HOME (/ink2rtx: moe4i.cu, moe4i.py), INK2_RTX_BUILD (JIT build directory)
   INK2_BAND4_RESERVE_GB (2): RTX memory kept free beside the experts (scratch, CUDA context, kernels)
 """
@@ -37,7 +39,7 @@ from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 MAX_TOKENS = 32                           # route3's limit: larger calls take the two-tier path
 MAXR = max(1, min(int(os.environ.get("INK2_BAND_MAX", "32")), MAX_TOKENS))
 ROWS = -(-MAXR // 8) * 8                  # slot rows: whole 8-row tiles of the block scales' R8c4 layout
-FAST = os.environ.get("INK2_BAND4_FAST", "1") == "1"
+BUILD = os.environ.get("INK2_BAND4_BUILD", "fast")
 RESERVE = float(os.environ.get("INK2_BAND4_RESERVE_GB", "2")) * 1e9
 HID = 4608
 _LOG = lambda m: sys.stderr.write(f"INK2_BAND4 {m}\n")
@@ -68,15 +70,17 @@ def _rtx():
         _fail(f"{home}/moe4i.cu not found (ink2.sh mounts the engine's rtx4/ there: RTX_SRC)")
     sys.path.insert(0, home)
     import moe4i
-    build = os.environ.get("INK2_RTX_BUILD", "/root/.cache/vllm/moe4i" + ("_fast" if FAST else ""))
+    if BUILD not in ("fast", "fasti", "exact"):
+        _fail(f"INK2_BAND4_BUILD is fast (default), fasti or exact, not {BUILD!r}")
+    build = os.environ.get("INK2_RTX_BUILD", f"/root/.cache/vllm/moe4i_{BUILD}")
     with torch.cuda.device(dev):
         try:
-            m = moe4i.load(build=build, fast=FAST)
+            m = moe4i.load(build=build, fast=BUILD)
         except Exception as e:  # noqa: BLE001
             _fail(f"building rtx4/moe4i.cu for {gpu} failed ({type(e).__name__}: {str(e).strip().splitlines()[-1][:200]}); "
                   f"the full compiler output is above, the build directory is {build}")
         _STATE.update(dev=dev, gpu=gpu, moe4i=moe4i, m=m, scratch=m.scratch(dev), stream=torch.cuda.Stream(dev))
-    _LOG(f"official experts on {gpu} ({name}), {'fast' if FAST else 'exact'} build, calls of up to {MAXR} rows")
+    _LOG(f"official experts on {gpu} ({name}), {BUILD} build, calls of up to {MAXR} rows")
     return _STATE
 
 

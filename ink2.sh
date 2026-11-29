@@ -42,7 +42,7 @@ fi
 # of reading them from Grace memory. BAND4_RULE=nv (default) places NVFP4 layers only, where the RTX forms the same
 # sums as the GB300; BAND4_RULE=all also places layers 40-47 (MXFP8 in the checkpoint: their sums are rounded in another
 # order on the RTX). With DSpark (SPEC set) the placement with the smaller GPU set is used, which leaves the drafter's
-# memory to the KV cache. INK2_BAND4_FAST=0: the exact build of the RTX kernel (tests).
+# memory to the KV cache. INK2_BAND4_BUILD=fast (default) | fasti | exact: the RTX kernel's build (ink2/band4.py).
 if [ "${BAND4:-0}" = 1 ]; then
   if [ "$PROFILE" != standard ]; then echo "BAND4=1 is for the standard profile (the fast profile has its own RTX band)"; exit 2; fi
   case "${BAND4_RULE:-nv}" in nv|all) ;; *) echo "BAND4_RULE is nv (default: NVFP4 layers only) or all"; exit 2 ;; esac

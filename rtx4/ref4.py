@@ -272,7 +272,8 @@ class Nvfp4Matrix:
     def gemm(self, xq, xs, variants=("exact",), segments=None):
         """rows xq uint8 [R, K/2] (packed e2m1), xs uint8 [R, K/16] -> {variant: int64 [N, R]} in units of 2^-20.
         variants: exact | k64_rn | k64_rtz | k16_rn | fast (moe4i -DMOE4I_FAST: k64_rn inside each stream-K segment, the
-        segments' fp32 partials summed exactly). segments: list of 64-k block indices where a new segment starts in
+        segments' fp32 partials summed exactly) | k64i_rn, k64i_rtz (moe4i -DMOE4I_FASTI: every 64-k MMA from a zero
+        accumulator, its fp32 result (rounded to nearest / truncated) added as an integer). segments: list of 64-k block indices where a new segment starts in
         every row group, or bool [N / 64, K / 64] (per 64-row group, as the kernel's split produces: seg_starts())"""
         R = xq.shape[0]
         x2 = codes2(xq).astype(np.float32).reshape(R, self.K // 16, 16)
@@ -300,6 +301,10 @@ class Nvfp4Matrix:
                 acc["k64_rn"] = rn32(acc["k64_rn"] + chunk)
             if "k64_rtz" in acc:
                 acc["k64_rtz"] = rtz32(acc["k64_rtz"] + chunk)
+            if "k64i_rn" in acc:
+                acc["k64i_rn"] += rn32(chunk)
+            if "k64i_rtz" in acc:
+                acc["k64i_rtz"] += rtz32(chunk)
             if "fast" in acc:
                 m = np.repeat(starts[:, c], 64)
                 if c and m.any():
@@ -358,7 +363,9 @@ class Mxfp8Matrix:
                 MXFP8 block sums are NOT exact in fp32, so the hardware order matters for this format)
         seg     int64 in units of 2^-40: moe4i's MXFP8 path under that model: k32_rn inside each stream-K segment
                 (segments: bool [N / 64, K / 64], see seg_starts()), each segment's fp32 partial converted with
-                llrint(p * 2^40) and the integers added"""
+                llrint(p * 2^40) and the integers added
+        int     int64 in units of 2^-40: moe4i -DMOE4I_FASTI under that model: every 32-k MMA from a zero accumulator,
+                its fp32 result converted with llrint(p * 2^40) and the integers added"""
         R = xq.shape[0]
         xv = E4M3[xq].reshape(R, self.K // 32, 32)
         xe = xs.astype(np.int64) - 127
@@ -367,6 +374,8 @@ class Mxfp8Matrix:
             out["f64"] = np.zeros((self.N, R), dtype=np.float64)
         if "k32_rn" in variants:
             out["k32_rn"] = np.zeros((self.N, R), dtype=np.float32)
+        if "int" in variants:
+            out["int"] = np.zeros((self.N, R), dtype=np.int64)
         if "seg" in variants:
             out["seg"] = np.zeros((self.N, R), dtype=np.int64)
             seg = np.zeros((self.N, R), dtype=np.float32)
@@ -381,6 +390,8 @@ class Mxfp8Matrix:
                 out["f64"] += part
             if "k32_rn" in out:
                 out["k32_rn"] = (out["k32_rn"].astype(np.float64) + part).astype(np.float32)
+            if "int" in out:
+                out["int"] += fx(part.astype(np.float32))
             if "seg" in out:
                 if b % 2 == 0 and b:
                     m = np.repeat(starts[:, b // 2], 64)
@@ -532,11 +543,12 @@ class RefBand:
 
 
 def kernel_call(band, x, ids, gam, exact=True, nw=48, minu=1, fpp=16, tables=None, round_bf16=True, R=None, xquant=None,
-                x_fma=None, act_fma=None):
+                x_fma=None, act_fma=None, fasti=False):
     """moe4i's chain in numpy. band: RefBand; x fp32 [Rmax, H] (bf16 values); ids int [Rmax, 8] local band ids (-1: not in
     the band); gam fp32 [Rmax, 8]; exact: the default build (False: -DMOE4I_FAST under the emulator's MMA model, needs
     the stream warps nw = grid * 8 and minu to reproduce the split; MXFP8 always uses that model); R: live rows (rows
-    word); x_fma / act_fma: the kernel's MOE4I_X_FMA_COLS / MOE4I_ACT_FMA_COLS (default: X_FMA_COLS / ACT_FMA_COLS, the
+    word); fasti: the -DMOE4I_FASTI build under the emulator's MMA model (one rounding per MMA; no split to
+    reproduce: its sums do not depend on it); x_fma / act_fma: the kernel's MOE4I_X_FMA_COLS / MOE4I_ACT_FMA_COLS (default: X_FMA_COLS / ACT_FMA_COLS, the
     GB300's forms; 0: the unfused error term everywhere). Returns per stage: xq (values, scales[, amax]), gu int64 [512, 4608] (fixed point), gub [512, 4608] the bf16
     gate/up outputs, a [512, 2304] the bf16 activations, aq / as_ / rs2, ds int64, d [512, 4608] the bf16 down outputs,
     out fp32 [Rmax, 4608], picks (sorted), plan."""
@@ -554,7 +566,11 @@ def kernel_call(band, x, ids, gam, exact=True, nw=48, minu=1, fpp=16, tables=Non
         if fmt == 0:
             if exact:
                 return M.gemm(q, s, ("exact",))["exact"]
+            if fasti:
+                return M.gemm(q, s, ("k64i_rn",))["k64i_rn"]
             return M.gemm(q, s, ("fast",), seg_starts(v, kbn, nv, nw, minu))["fast"]
+        if fasti:
+            return M.gemm(q, s, ("int",))["int"]
         return M.gemm(q, s, ("seg",), seg_starts(v, kbn, nv, nw, minu))["seg"]
 
     tofl = fx_to_f32 if fmt == 0 else mx_fx_to_f32
