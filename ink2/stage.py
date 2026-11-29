@@ -216,7 +216,7 @@ def install():
 
 
 @triton.jit
-def _gather_kernel(Down, Src, G, H: tl.constexpr, TOPK: tl.constexpr, BLOCK: tl.constexpr):
+def _stage_gather_kernel(Down, Src, G, H: tl.constexpr, TOPK: tl.constexpr, BLOCK: tl.constexpr):
     """one part's rows into G: row (token, slot) of G is the down-projection row of the token's slot-th expert, for
     the slots whose expert is in this part (the others are left as they are)"""
     tl.extra.cuda.gdc_wait()
@@ -229,7 +229,7 @@ def _gather_kernel(Down, Src, G, H: tl.constexpr, TOPK: tl.constexpr, BLOCK: tl.
 
 
 @triton.jit
-def _combine_kernel(G, SrcA, SrcB, DownC, SrcC, Out, H: tl.constexpr, TOPK: tl.constexpr, BLOCK: tl.constexpr,
+def _stage_combine_kernel(G, SrcA, SrcB, DownC, SrcC, Out, H: tl.constexpr, TOPK: tl.constexpr, BLOCK: tl.constexpr,
                     TRIGGER: tl.constexpr):
     """combine2's sum with the rows of parts A and B taken from G and part C's from its GEMM output: per token the 8
     slots in selection order in fp32, each slot's row from the part that holds its expert, one rounding"""
@@ -256,7 +256,7 @@ def gather(down, src, g, topk):
     hidden = down.shape[1]
     block = 512
     assert hidden % block == 0 and g.shape[1] == hidden and g.dtype == down.dtype
-    _gather_kernel[(src.numel() // topk, hidden // block)](down, src, g, hidden, topk, block, num_warps=2,
+    _stage_gather_kernel[(src.numel() // topk, hidden // block)](down, src, g, hidden, topk, block, num_warps=2,
                                                            launch_pdl=True)
 
 
@@ -267,6 +267,6 @@ def combine(g, src_a, src_b, down_c, src_c, topk, out_dtype):
     out = torch.empty((tokens, hidden), dtype=out_dtype, device=down_c.device)
     block = 512
     assert hidden % block == 0 and g.shape == (tokens * topk, hidden)
-    _combine_kernel[(tokens, hidden // block)](g, src_a, src_b, down_c, src_c, out, hidden, topk, block, _PDL,
+    _stage_combine_kernel[(tokens, hidden // block)](g, src_a, src_b, down_c, src_c, out, hidden, topk, block, _PDL,
                                                num_warps=2, launch_pdl=True)
     return out
