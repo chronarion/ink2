@@ -87,6 +87,9 @@ _PAD = int(os.environ.get("INK2_PAD", "64"))
 # INK2_ROUTE3 (default 1; 0: the three routes): band calls of up to 32 tokens route once (ink2/route3.py: the hot and
 # tail layouts and the band slot from one router GEMV and top-k) instead of three route launches and the band's send
 _ROUTE3 = os.environ.get("INK2_ROUTE3", "1") == "1"
+# INK2_ROUTE4 (default 0): those calls route through ink2/route4.py instead (the same outputs from three small launches
+# chained by programmatic dependent launch: no cooperative launch, no spin waits; INK2_ROUTE4_* switches there)
+_ROUTE4 = os.environ.get("INK2_ROUTE4", "0") == "1"
 
 
 def _pad(n):
@@ -447,7 +450,12 @@ class SplitMoE(nn.Module):
                         _band.copy_rows(x, b.x_g[:T])
                         b.ev_x.record(side)
                     b.run_x(T)
-                (ra, qa, pa), (rc, qc, pc) = _r3.route3(x, self.gate, ex.hot, ex.tail, b, is_padding, write_x=not early)
+                if _ROUTE4:
+                    from ink2 import route4 as _r4
+                    route = _r4.route4
+                else:
+                    route = _r3.route3
+                (ra, qa, pa), (rc, qc, pc) = route(x, self.gate, ex.hot, ex.tail, b, is_padding, write_x=not early)
                 b.ev_go.record(main)                                # the band slot is written
                 _dbg.sync(f"route3, layer {ex.layer_id} T={T}")
                 b.run(T, early=early)
