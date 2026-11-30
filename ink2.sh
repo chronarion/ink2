@@ -109,6 +109,11 @@ export INK2_ROUTE5=${INK2_ROUTE5:-1}
 # and the RTX band's partial is taken through a done word instead of a wait between the GPUs. The same bits; built by
 # the image's nvcc at the first start (cached in the state directory)
 export INK2_MEGA=${INK2_MEGA:-0}
+# INK2_BAND_PEER=1 (default 0; needs INK2_MEGA=1 and an RTX band: the fast profile or BAND4=1): the RTX band as one
+# kernel per decode step that takes each layer's call by itself from a mailbox the routing kernel writes, instead of
+# five launches per layer behind an event of the serving GPU (ink2/peer.py, rtx/peer.cuh). The same bits; nothing
+# runs on the RTX between two steps
+export INK2_BAND_PEER=${INK2_BAND_PEER:-0}
 STATE=${STATE:-$E/state}
 log() { echo "[ink2 $(date +%T)] $*"; }
 
