@@ -57,7 +57,7 @@ SOURCE = """
 
 using namespace ink2_mega;
 
-using Config = MegaConfig<{params}>;
+using Config = MegaConfig<{cfg_params}>;
 
 __global__ void ink2_mega_info(uint32_t* out) {{
     if (blockIdx.x == 0 and threadIdx.x == 0) {{
@@ -110,7 +110,8 @@ def _headers():
 def build(params, build_dir, include=None, nvcc="/usr/local/cuda/bin/nvcc", extra=(), keep=False):
     """the cubin of one instantiation (cached by the hash of its sources and flags); keep: also the PTX and SASS"""
     include = include or deep_gemm_include()
-    src = SOURCE.format(params=params)
+    # (the kernel takes one parameter more than MegaConfig: the pipeline depth of the CTAs outside the lane)
+    src = SOURCE.format(params=params, cfg_params=params.rsplit(",", 1)[0])
     key = hashlib.sha256()
     for part in [src, *(open(h).read() for h in _headers()), " ".join(NVCC_FLAGS), " ".join(extra), include]:
         key.update(part.encode())
@@ -131,12 +132,17 @@ def build(params, build_dir, include=None, nvcc="/usr/local/cuda/bin/nvcc", extr
     return cubin
 
 
-def _tensor_map(dtype, ptr, dims, strides, box, swizzle):
+_PROMOTION = {0: cu.CUtensorMapL2promotion.CU_TENSOR_MAP_L2_PROMOTION_NONE,
+              64: cu.CUtensorMapL2promotion.CU_TENSOR_MAP_L2_PROMOTION_L2_64B,
+              128: cu.CUtensorMapL2promotion.CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+              256: cu.CUtensorMapL2promotion.CU_TENSOR_MAP_L2_PROMOTION_L2_256B}
+
+
+def _tensor_map(dtype, ptr, dims, strides, box, swizzle, promotion=256):
     return _ok(cu.cuTensorMapEncodeTiled(
         dtype, len(dims), ptr, [cu.cuuint64_t(int(d)) for d in dims], [cu.cuuint64_t(int(s)) for s in strides],
         [cu.cuuint32_t(int(b)) for b in box], [cu.cuuint32_t(1)] * len(dims),
-        cu.CUtensorMapInterleave.CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle,
-        cu.CUtensorMapL2promotion.CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+        cu.CUtensorMapInterleave.CU_TENSOR_MAP_INTERLEAVE_NONE, swizzle, _PROMOTION[promotion],
         cu.CUtensorMapFloatOOBfill.CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE))
 
 
@@ -160,13 +166,16 @@ class Kernel:
     largest call (the dense buffers hold max_tokens * topk picks)"""
 
     def __init__(self, device, hidden=4608, inter=2304, topk=8, block_m=16, max_tiles=256, max_tokens=32, stages=None,
-                 sms=None, act_fma_cols=ACT_FMA_COLS, static_first_wave=True, build_dir=None, include=None, extra=(),
-                 keep=False):
+                 hbm_stages=None, sms=None, act_fma_cols=ACT_FMA_COLS, static_first_wave=True, build_dir=None,
+                 include=None, extra=(), keep=False):
         self.device = torch.device(device)
-        # pipeline stages: 6 for 16-row tiles (a release waits for the SM's loads in flight: fewer stages hand a tile
-        # over sooner, and the stream holds its rate), 9 for 32-row tiles (calls of 17-32 rows read more experts)
-        stages = stages or (6 if block_m <= 16 else 9)
-        self.stages = stages
+        # pipeline stages: 9 for the lane's CTAs in a call with host tiles (host memory is far away: more bytes in
+        # flight keep its reads at the link's rate), and for the others 6 with 16-row tiles (a release waits for the
+        # SM's loads in flight: fewer stages hand a tile over sooner, and the stream holds its rate), 9 with 32-row
+        # tiles (calls of 17-32 rows read more experts)
+        stages = stages or 9
+        hbm_stages = hbm_stages or min(stages, 6 if block_m <= 16 else 9)
+        self.stages, self.hbm_stages = stages, hbm_stages
         self.H, self.I, self.topk, self.block_m, self.max_tiles = hidden, inter, topk, block_m, max_tiles
         self.max_tokens = max_tokens
         assert max_tiles * block_m >= max_tokens * topk, "every pick must fit a tile"
@@ -177,7 +186,8 @@ class Kernel:
             torch.zeros(1, device=self.device)                       # the device's context is current on this thread
             self.sms = sms or torch.cuda.get_device_properties(self.device).multi_processor_count
             params = (f"{hidden}, {inter}, {topk}, {block_m}, {self.block_n}, {self.block_k}, {self.store_block_m}, "
-                      f"{max_tiles}, {stages}, {self.sms}, {act_fma_cols}, {'true' if static_first_wave else 'false'}")
+                      f"{max_tiles}, {stages}, {self.sms}, {act_fma_cols}, {'true' if static_first_wave else 'false'}, "
+                      f"{hbm_stages}")
             self.cubin = build(params, build_dir or os.path.join(HERE, "build"), include, extra=extra, keep=keep)
             with open(self.cubin, "rb") as f:
                 self.module = _ok(cu.cuModuleLoadData(f.read()))
@@ -258,7 +268,7 @@ class Weights:
     `host`, the same for the part in host memory (device views of registered host memory: w13, s13, w2, s2, w2_amax,
     w2_den). Without it, the host maps repeat the GPU part's (a call then has no host tiles)."""
 
-    def __init__(self, k, w13, s13, w2, s2, w2_amax, w2_den, host=None):
+    def __init__(self, k, w13, s13, w2, s2, w2_amax, w2_den, host=None, host_promotion=256):
         self.n = w13.shape[0]
         self.map_w13, self.map_s13, self.map_w2, self.map_s2 = self._maps(k, w13, s13, w2, s2, w2_amax, w2_den)
         self.w2_amax, self.w2_den = w2_amax, w2_den
@@ -267,7 +277,7 @@ class Weights:
             hw13, hs13, hw2, hs2, ha2, hd2 = host
             self.n_host = hw13.shape[0]
             self.map_w13_host, self.map_s13_host, self.map_w2_host, self.map_s2_host = self._maps(
-                k, hw13, hs13, hw2, hs2, ha2, hd2)
+                k, hw13, hs13, hw2, hs2, ha2, hd2, host_promotion)
             self.w2_amax_host, self.w2_den_host = ha2, hd2
             self.keep += [hw13, hs13, hw2, hs2]
         else:
@@ -277,25 +287,25 @@ class Weights:
             self.w2_amax_host, self.w2_den_host = w2_amax, w2_den
 
     @staticmethod
-    def _maps(k, w13, s13, w2, s2, w2_amax, w2_den):
+    def _maps(k, w13, s13, w2, s2, w2_amax, w2_den, promotion=256):
         H, I, E = k.H, k.I, w13.shape[0]
         assert w2_amax.dtype == torch.float32 and w2_amax.is_contiguous() and w2_amax.numel() >= E
         assert w2_den.dtype == torch.float32 and w2_den.numel() >= 1
         with torch.cuda.device(k.device):
             # gate / up rows as stored: 64-byte tiles of 128 rows
             m_w13 = _tensor_map(_FP4, _dense(w13, (E, 2 * I, H // 2)), (H, E * 2 * I), (H // 2,), (k.block_k, k.block_n),
-                                _SW[64])
+                                _SW[64], promotion)
             # block scales [row block][K chunk][128 words]
             m_s13 = _tensor_map(_U32, _dense(s13, (E, 2 * I, H // 16)), (128, H // 64, E * 2 * I // 128),
-                                (512, H // 64 * 512), (128, k.block_k // 64, 1), _SW[0])
+                                (512, H // 64 * 512), (128, k.block_k // 64, 1), _SW[0], promotion)
             # down rows: each block of 32 stored rows is walked in the original row order (stored row 8 b + a holds
             # row 4 a + b: dimension 1 is b with a stride of 8 rows, dimension 2 is a with a stride of one row)
             kb = I // 2
             m_w2 = _tensor_map(_U8, _dense(w2, (E, H, kb)), (kb, 4, 8, E * H // 32), (8 * kb, kb, 32 * kb),
-                               (k.block_k // 2, 4, 8, 4), _SW[64])
+                               (k.block_k // 2, 4, 8, 4), _SW[64], promotion)
             # their scales: word (32-row group d0, b, a) of a 128-row atom -> the atom in original row order
             m_s2 = _tensor_map(_U32, _dense(s2, (E, H, I // 16)), (4, 4, 8, I // 64, E * H // 128),
-                               (128, 16, 512, I // 64 * 512), (4, 4, 8, k.block_k // 64, 1), _SW[0])
+                               (128, 16, 512, I // 64 * 512), (4, 4, 8, k.block_k // 64, 1), _SW[0], promotion)
         return m_w13, m_s13, m_w2, m_s2
 
 

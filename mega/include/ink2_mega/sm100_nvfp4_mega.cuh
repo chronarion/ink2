@@ -495,6 +495,7 @@ template <
     uint32_t kNumSMs,
     uint32_t kActFmaCols,
     bool kStaticFirstWave,
+    uint32_t kNumHbmStages,
     uint32_t SF_BLOCK_M = 128, uint32_t SF_BLOCK_N = 128,
     uint32_t kNumNonEpilogueThreads = 128, uint32_t kNumEpilogueThreads = 256,
     uint32_t L1_SHAPE_N = kIntermediateHidden * 2,
@@ -638,13 +639,23 @@ sm100_nvfp4_mega_impl(void* y,
                     shared_storage.task_info_empty_barriers,
                     shared_storage.task_infos);
 
+    // Pipeline depth of this CTA: in a call with host tiles, the lane's CTAs use every stage (host memory is far
+    // away: more bytes in flight keep its reads at the link's rate), the others kNumHbmStages (a release waits for the
+    // SM's loads in flight, so fewer stages hand a tile over sooner). Both CTAs of a cluster agree (one cluster index)
+    DG_STATIC_ASSERT(kNumHbmStages >= 2 and kNumHbmStages <= kNumPipelineStages, "Invalid pipeline depth");
+    const uint32_t num_stages = [&]() {
+        constexpr uint32_t kNumClusters = kNumSMs / 2;
+        const uint32_t lane = args.num_tiles[1] > 0 ? cute::min(args.lane_clusters, kNumClusters - 1) : 0u;
+        return sm_idx / 2 + lane >= kNumClusters ? kNumPipelineStages : kNumHbmStages;
+    }();
+
     // MMA pipeline and TMA phases
     uint32_t stage_idx = 0, phase = 0;
     auto advance_pipeline = [&](uint32_t& k_block_idx) {
         ++ k_block_idx;
 
         // Flip phases only if reach the next first stage
-        stage_idx = stage_idx == kNumPipelineStages - 1 ? 0 : stage_idx + 1;
+        stage_idx = stage_idx == num_stages - 1 ? 0 : stage_idx + 1;
         phase ^= stage_idx == 0;
     };
 
@@ -734,6 +745,12 @@ sm100_nvfp4_mega_impl(void* y,
 #else
         constexpr uint64_t kWeightCacheHint = static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_FIRST);
 #endif
+        // (INK2_MEGA_HOST_EVICT_NORMAL: the default policy for the host part's weights, for measurements)
+#ifdef INK2_MEGA_HOST_EVICT_NORMAL
+        constexpr uint64_t kHostWeightCacheHint = static_cast<uint64_t>(cute::TMA::CacheHintSm100::EVICT_NORMAL);
+#else
+        constexpr uint64_t kHostWeightCacheHint = kWeightCacheHint;
+#endif
         TaskInfo task_info;
         while (queue.get_next_task(task_info)) {
             const bool is_l1 = task_info.block_phase == BlockPhase::Linear1;
@@ -763,20 +780,27 @@ sm100_nvfp4_mega_impl(void* y,
                         auto* sf_dst = shared_storage.smem_sfb[stage_idx] + r * SF_BLOCK_N * (BLOCK_K / 64);
                         const uint32_t sf_k_chunk = k_idx / 64;
                         const uint32_t sf_row_block = n_idx / 128;
+                        const uint64_t hint = is_host ? kHostWeightCacheHint : kWeightCacheHint;
                         if (is_l1) {
                             // Gate / up rows as stored (shuffled in blocks of 32): the epilogue undoes the order
-                            tma::copy<BLOCK_K, LOAD_BLOCK_N, BLOCK_K / 2, routed_dtype_t, false, kWeightCacheHint>(
-                                map_w13, &shared_storage.full_barriers[stage_idx],
-                                reinterpret_cast<routed_dtype_t*>(b_dst), k_idx, n_idx, 2);
+                            if (is_host and kHostWeightCacheHint != kWeightCacheHint) {
+                                tma::copy<BLOCK_K, LOAD_BLOCK_N, BLOCK_K / 2, routed_dtype_t, false, kHostWeightCacheHint>(
+                                    map_w13, &shared_storage.full_barriers[stage_idx],
+                                    reinterpret_cast<routed_dtype_t*>(b_dst), k_idx, n_idx, 2);
+                            } else {
+                                tma::copy<BLOCK_K, LOAD_BLOCK_N, BLOCK_K / 2, routed_dtype_t, false, kWeightCacheHint>(
+                                    map_w13, &shared_storage.full_barriers[stage_idx],
+                                    reinterpret_cast<routed_dtype_t*>(b_dst), k_idx, n_idx, 2);
+                            }
                             cute::SM100_TMA_2SM_LOAD_3D::copy(
-                                map_s13, full, kWeightCacheHint, sf_dst, 0, sf_k_chunk, sf_row_block);
+                                map_s13, full, hint, sf_dst, 0, sf_k_chunk, sf_row_block);
                         } else {
                             // Down rows: the 4-D map walks each block of 32 stored rows in the original row order
                             // (stored row 8 b + a holds row 4 a + b), and the 5-D map does the same for the scales
                             cute::SM100_TMA_2SM_LOAD_4D::copy(
-                                map_w2, full, kWeightCacheHint, b_dst, k_idx / 2, 0, 0, n_idx / 32);
+                                map_w2, full, hint, b_dst, k_idx / 2, 0, 0, n_idx / 32);
                             cute::SM100_TMA_2SM_LOAD_5D::copy(
-                                map_s2, full, kWeightCacheHint, sf_dst, 0, 0, 0, sf_k_chunk, sf_row_block);
+                                map_s2, full, hint, sf_dst, 0, 0, 0, sf_k_chunk, sf_row_block);
                         }
                     }
                     if (is_leader_cta) {
