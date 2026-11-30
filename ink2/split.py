@@ -22,10 +22,12 @@ from torch import nn
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.inkling2 import moe as _moe
 from vllm.models.inkling2.ops.block_scales import shuffle_rows, swizzle_block_scales
+from vllm.models.inkling2.ops.linear import k_group_partials
 from vllm.models.inkling2.ops.moe import NUM_COUNTERS, combine, route
 from vllm.models.inkling2.ops.activation import swiglu_quantize
 from vllm.models.inkling2.ops.trtllm_bmm import bmm, expert_plan, load_kernels
 
+from ink2 import stage as _stage
 from ink2.combine2 import combine2
 
 _LOG = lambda m: sys.stderr.write(f"INK2_SPLIT {m}\n")
@@ -172,21 +174,27 @@ class _Part(nn.Module):
         self.register_buffer("ones", torch.ones(self.n_pad, dtype=torch.float32, device=dev), persistent=False)
 
     @classmethod
-    def view(cls, parent, off):
-        """experts [parent.start + off, parent.start + parent.n) of a parent part, sharing its buffers"""
+    def view(cls, parent, off, n=None, tensors=None, n_pad=None):
+        """experts [parent.start + off, parent.start + off + n) of a parent part (n: to its end), sharing its buffers;
+        with `tensors`, the four weight tensors are read from those instead (ink2/stage.py: the same experts' bytes,
+        copied into GPU memory); n_pad: the expert count its route state is laid out for (default: n in blocks)"""
         v = cls.__new__(cls)
         nn.Module.__init__(v)
-        v.n, v.start = parent.n - off, parent.start + off
-        v.n_pad = _pad(v.n)
+        v.n, v.start = (parent.n - off if n is None else n), parent.start + off
+        end = off + v.n
+        v.n_pad = _pad(v.n) if n_pad is None else n_pad
+        assert v.n_pad >= v.n
         v.nvfp4, v.shapes, v.topk = parent.nvfp4, parent.shapes, parent.topk
-        v.gate_cap, v.up_cap, v.host = parent.gate_cap, parent.up_cap, parent.host
-        v._host = {k: t[off:] for k, t in parent._host.items()}
+        v.gate_cap, v.up_cap, v.host = parent.gate_cap, parent.up_cap, parent.host and tensors is None
+        v._host = {} if tensors is not None else {k: t[off:end] for k, t in parent._host.items()}
         dev = parent.expert_bounds.device
         for name in ("w13", "w2"):
             for suffix in ("weight", "weight_scale"):
-                v.register_buffer(f"{name}_{suffix}", getattr(parent, f"{name}_{suffix}")[off:], persistent=False)
+                t = getattr(parent, f"{name}_{suffix}")[off:end] if tensors is None else tensors[f"{name}_{suffix}"]
+                v.register_buffer(f"{name}_{suffix}", t, persistent=False)
             if parent.nvfp4:
-                v.register_buffer(f"{name}_weight_amax", getattr(parent, f"{name}_weight_amax")[off:], persistent=False)
+                v.register_buffer(f"{name}_weight_amax", getattr(parent, f"{name}_weight_amax")[off:end],
+                                  persistent=False)
                 v.register_buffer(f"{name}_weight_outer_scale_denominator",
                                   getattr(parent, f"{name}_weight_outer_scale_denominator"), persistent=False)
         v.register_buffer("expert_bounds", torch.tensor([v.start, v.start + v.n], dtype=torch.int32, device=dev),
@@ -273,6 +281,12 @@ class SplitExperts(nn.Module):
         from ink2 import debug as _dbg
         _dbg.register(layer_id, "hot", self.hot)
         _dbg.register(layer_id, "cold", self.cold)
+        # prefill staging (ink2/stage.py): prompt chunks read positions [H, H + K) from a buffer in GPU memory
+        self.stage = _stage.attach(layer_id, self.hot, self.cold, _Part.view, _pad(max(
+            max(int(h), E - int(h)) for h in (list(pl["hot"].values()) or [H])))) if H else None
+        if self.stage is not None:
+            for name, part in zip(("staged", "rest", "hot (staged calls)"), self.stage.parts):
+                _dbg.register(layer_id, name, part)
         # the RTX band (ink2/band.py): positions [H, H + W) also run as TR3 on the RTX for decode-sized calls; the
         # Grace part keeps their native copies for prefill; decode reads only the tail [H + W, E) from Grace memory
         from ink2 import band as _band
@@ -409,14 +423,17 @@ class SplitMoE(nn.Module):
         if lora is not None or push is not None or not reduce:
             raise NotImplementedError("INK2 split experts: one rank, reduced output only")
         # vLLM's first forward is its memory profile run (attention skipped: the MoE input is not a real hidden state).
-        # It takes the two-tier path whatever its size, which also keeps vLLM's memory profile the same with and without
-        # an RTX band.
+        # It takes the path of a prompt chunk whatever its size (two-tier, or staged with INK2_STAGE_GB), which also
+        # keeps vLLM's memory profile the same with and without an RTX band.
         first = not self._warmed
         if not self._warmed:
             self.experts.hot.warm()
             self.experts.cold.warm()
             if self.experts.tail is not None:
                 self.experts.tail.warm()
+            if self.experts.stage is not None:
+                for part in self.experts.stage.parts:
+                    part.warm()
             if hasattr(self.experts.band, "load"):    # the exact band: its experts from the loaded checkpoint, now
                 self.experts.band.load(self.experts.cold)    # (the first forward is vLLM's warm-up: no graph yet)
             self._warmed = True
@@ -433,6 +450,8 @@ class SplitMoE(nn.Module):
             out = combine(down, src2dst, topk, x.dtype)
         elif ex.band is not None and not first and _BAND_MIN_T <= x.shape[0] <= getattr(ex.band, "max_tokens", _BAND_MAX):
             out = self._forward_band(x, is_padding, topk)
+        elif ex.stage is not None and (staged := _stage.staged(x.shape[0]))[0]:
+            out = self._forward_staged(x, is_padding, topk, staged[1])
         else:
             from ink2 import debug as _dbg
             _dbg.sync(f"before layer {ex.layer_id} T={x.shape[0]} (two-tier)")
@@ -455,6 +474,39 @@ class SplitMoE(nn.Module):
             _dbg.sync(f"combine, layer {ex.layer_id} T={x.shape[0]} (two-tier)")
             if acc is not None and _COUNT:
                 _count_start(x.device)
+        return out
+
+    def _forward_staged(self, x, is_padding, topk, cap):
+        """prompt chunk with staging (ink2/stage.py): the staged part (from the buffer in GPU memory), the rest of the
+        Grace part (in place), then the hot part, through the image's kernels with kept buffers: one part's rows and
+        GEMM outputs at a time (a part's down projection takes the place of its gate/up output and its activation
+        the place of its quantized input, as they do where the allocator hands a freed block out again); the first
+        two parts' rows are kept in g; the same sum as combine2's."""
+        ex, st, T = self.experts, self.experts.stage, x.shape[0]
+        from ink2 import debug as _dbg
+        _dbg.sync(f"before layer {ex.layer_id} T={T} (staged)")
+        st.ready(cap)
+        gate = self.gate
+        buf, g, mem = st.workspace(T, x.shape[1])
+        partials = k_group_partials(x, gate.weight)     # the router GEMV, once for the three parts
+        src = []
+        for part in st.parts:                           # staged, rest, hot
+            plan = st.plan(T, part)
+            (src2dst, gammas, rows, tiles), quantized = _stage.route_into(mem, partials, x, gate, part, plan, is_padding)
+            _stage.bmm_into(buf, quantized, part.w13_weight, part.w13_weight_scale, part.ones, tiles, plan, 0)
+            m = plan.max_ctas
+            activated = _stage.situ_into(mem, buf, gammas, part.gate_cap, part.up_cap,
+                                         (rows, tiles[2 * m + 2:], tiles[:m]), plan.tile, *part.scales("w2"))
+            _stage.bmm_into(buf, activated, part.w2_weight, part.w2_weight_scale, part.ones, tiles, plan, 1)
+            src.append(src2dst)
+            if part is st.hot:
+                break
+            _stage.gather(buf, src2dst, g, topk)
+            if part is st.rest:
+                _dbg.sync(f"staged + rest parts, layer {ex.layer_id} T={T} (staged)")
+                st.start_next()                         # the link is free: the next layer's experts start moving
+        out = _stage.combine(g, src[0], src[1], buf, src[2], topk, x.dtype)
+        _dbg.sync(f"hot part + combine, layer {ex.layer_id} T={T} (staged)")
         return out
 
     def _forward_band(self, x, is_padding, topk):
@@ -561,8 +613,18 @@ def install():
             orig_init(self, config, layer_id, quant_config, prefix)
         finally:
             _model.Inkling2MoE = orig_moe
+        self.attn._ink2_layer = layer_id                # (ink2/stage.py: its copies start and end at the attention)
+        self.attn._ink2_stage = self.mlp.experts.stage
     _model.Inkling2DecoderLayer.__init__ = __init__
+    if _stage.ENABLE:
+        orig_forward = _model.Inkling2Model.forward
+
+        def forward(self, *args, **kwargs):
+            _stage.new_forward()
+            return orig_forward(self, *args, **kwargs)
+        _model.Inkling2Model.forward = forward
     from ink2 import attn, convmix, convstate, debug, draft8, follow, graceband, pdl, qkvr8
+    _stage.install()
     convmix.install()
     draft8.install()
     convstate.install()                  # before pdl.install() (ink2/convstate.py)

@@ -6,7 +6,8 @@ between kernels they must all read zero; a nonzero entry is the footprint of a s
 did not finish), and the first one is logged with the stage it appeared at. note() logs the first band calls of
 layer 0 and the first non-finite MoE input, Grace partial or output.
 
-Always on: install_memory_report(), two INK2_MEMORY lines per start (what the GPU holds when the KV cache is sized)."""
+Always on: install_memory_report(), three INK2_MEMORY lines per start (what the GPU holds when the KV cache is sized, and
+what the CUDA graphs' pools hold)."""
 import os
 import sys
 
@@ -178,3 +179,44 @@ def install_memory_report():
         line(self, "profile run done", kv)
         return kv
     gw.Worker.determine_available_memory = determine_available_memory
+
+    # A third line after the CUDA graphs are captured: what their private pools hold. A pool keeps every block it ever
+    # needed; a freed block serves a later request only if it is large enough, so requests of several sizes that are
+    # never alive together can still add up there. Segments are listed by size (MiB x count), largest first.
+    try:
+        from vllm.v1.worker.gpu import model_runner as mr
+        orig_capture = mr.GPUModelRunner.capture_model
+    except Exception as e:  # noqa: BLE001
+        _LOG(f"no graph pool report: {e!r}")
+        return
+
+    def capture_model(self, *args, **kwargs):
+        try:
+            dev = torch.cuda.current_device()
+            torch.cuda.empty_cache()
+            free0, held0 = torch.cuda.mem_get_info(dev)[0], torch.cuda.memory_reserved(dev)
+        except Exception:  # noqa: BLE001
+            free0 = held0 = None
+        out = orig_capture(self, *args, **kwargs)
+        try:
+            segs = [s for s in torch.cuda.memory_snapshot()
+                    if s["device"] == dev and tuple(s.get("segment_pool_id", (0, 0))) != (0, 0)]
+            sizes = {}
+            for s in segs:
+                k = round(s["total_size"] / mib)
+                sizes[k] = sizes.get(k, 0) + 1
+            big = ", ".join(f"{k} x {n}" for k, n in sorted(sizes.items(), reverse=True)[:24])
+            took = ""
+            if free0 is not None:
+                used = free0 - torch.cuda.mem_get_info(dev)[0]
+                held = torch.cuda.memory_reserved(dev) - held0
+                took = (f"the capture took {used / mib:.1f} MiB: {held / mib:.1f} in the allocator, "
+                        f"{(used - held) / mib:.1f} outside it (kernel code, graphs); ")
+            sys.stderr.write(
+                f"INK2_MEMORY graphs captured: {took}the graphs' pools hold {sum(s['total_size'] for s in segs) / mib:.1f} "
+                f"MiB in {len(segs)} segments on {len({s['stream'] for s in segs})} streams "
+                f"({sum(s['active_size'] for s in segs) / mib:.1f} in live tensors); segments by size: {big}\n")
+        except Exception as e:  # noqa: BLE001
+            _LOG(f"graph pool report failed: {e!r}")
+        return out
+    mr.GPUModelRunner.capture_model = capture_model

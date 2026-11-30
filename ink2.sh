@@ -84,6 +84,12 @@ export INK2_FOLLOW_PRIOR=${INK2_FOLLOW_PRIOR:-/ink2engine/placement/counts-gen.j
 # the short-convolution state keeps pages only where something reads it again (ink2/convstate.py): +35% KV at the
 # same memory, and 8,192-token prompt chunks at the full 1M context; 0 keeps vLLM's page per token
 export INK2_CONVSTATE=${INK2_CONVSTATE:-1}
+# prompt staging (ink2/stage.py): while a layer's attention and its experts in GPU memory run, the copy engines move
+# the next layer's most used Grace-resident experts into a staging buffer in GPU memory, and prompt chunks compute
+# those from there: the link to Grace memory, the slowest part of reading a prompt, no longer idles. Outputs are the
+# same bit for bit. INK2_STAGE_GB is the buffer's size in GB (0: off). The staged path keeps its buffers instead of
+# allocating them per prompt chunk, which takes less memory than before: the KV cache does not shrink.
+if [ "$PROFILE" = fast ]; then export INK2_STAGE_GB=${INK2_STAGE_GB:-1.0}; else export INK2_STAGE_GB=${INK2_STAGE_GB:-1.5}; fi
 # the image's fused short convolution + AttnRes mix at one GPU (ink2/convmix.py): two kernels per layer instead of four,
 # but it adds in another order than the separate kernels and its result for a row depends on the batch (the standard
 # profile's request-order check: 92/96 and 169/192 with it, 96/96 and 189/192 without): fast profile only
@@ -92,9 +98,11 @@ if [ "$PROFILE" = fast ]; then export INK2_CONVMIX=${INK2_CONVMIX:-1}; else expo
 # the fast profile) at the same step rate, but slightly fewer drafts accepted (about -2% tokens per second at 1 and 8
 # requests, quick cells 11-28); speculative sampling keeps the model's own distribution. Off by default.
 export INK2_DRAFT_FP8=${INK2_DRAFT_FP8:-0}
-# INK2_ROUTE5=1 (off by default; profiles with a band: fast, BAND4=1): the routing of decode steps through one compact
-# CUDA kernel (ink2/route5.py, mega/route5.cu) instead of ink2/route3.py. It writes the same bytes; the kernel is built
-# by the image's nvcc at the first start (a few seconds, cached in the state directory).
+# INK2_ROUTE5 (default 1; profiles with a band: fast, BAND4=1): the routing of decode steps through one compact CUDA
+# kernel (ink2/route5.py, mega/route5.cu) instead of ink2/route3.py. It writes the same bytes (prompt log-probabilities
+# and greedy texts identical) and gives about +6% decode steps at 1 request, +3% at 8, +2% at 16; the kernel is built by
+# the image's nvcc at the first start (a few seconds, cached in the state directory). 0: route3.
+export INK2_ROUTE5=${INK2_ROUTE5:-1}
 STATE=${STATE:-$E/state}
 log() { echo "[ink2 $(date +%T)] $*"; }
 
