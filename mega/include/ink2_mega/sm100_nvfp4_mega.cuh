@@ -64,7 +64,8 @@ struct MegaArgs {
     const int32_t* num_tiles;
     // Zeroed by the routing kernel for every call: three claim counters a 128-byte line apart (GEMM 1 tasks, GEMM 2
     // tasks, combine units) and two words per tile: [2 t] bits 0..35 finished GEMM 1 blocks, bit 36 the tile's
-    // activation quantized; [2 t + 1] bits 0..35 finished GEMM 2 blocks
+    // activation quantized; [2 t + 1] bits 0..35 finished GEMM 2 blocks, bits 48..63 the count of GEMM 1 blocks
+    // that have ended (which CTA quantizes the tile)
     uint32_t* task_counts;
     uint64_t* tile_words;
     // Per layout row: output scale of GEMM 1 and routing weight; per (token, slot): layout row or -1
@@ -87,7 +88,7 @@ struct MegaArgs {
     const float* extra;
     uint32_t num_tokens;
     uint32_t reserved;
-    // Diagnosis only: 16 clock values per CTA (builds with INK2_MEGA_STAMPS), the bf16 gate / up outputs [rows][2 I]
+    // Diagnosis only: 32 clock values per CTA (builds with INK2_MEGA_STAMPS), the bf16 gate / up outputs [rows][2 I]
     // with gate_i at column 2 i and up_i at 2 i + 1 (builds with INK2_MEGA_TAP); null when unused
     uint64_t* stamps;
     nv_bfloat16* tap_gu;
@@ -95,9 +96,11 @@ struct MegaArgs {
 
 #ifdef INK2_MEGA_STAMPS
 #define INK2_MEGA_STAMP(k, cond) \
-    do { if (args.stamps != nullptr and (cond)) args.stamps[sm_idx * 16 + (k)] = static_cast<uint64_t>(clock64()); } while (0)
+    do { if (args.stamps != nullptr and (cond)) args.stamps[blockIdx.x * 32 + (k)] = static_cast<uint64_t>(clock64()); } while (0)
+#define INK2_MEGA_FIRST(k) (args.stamps != nullptr and args.stamps[blockIdx.x * 32 + (k)] == 0)
 #else
 #define INK2_MEGA_STAMP(k, cond) do {} while (0)
+#define INK2_MEGA_FIRST(k) false
 #endif
 
 enum class BlockPhase : uint32_t { None = 0, Linear1 = 1, Linear2 = 2 };
@@ -139,14 +142,26 @@ CUTLASS_DEVICE float ld_relaxed_gpu(const float* ptr) {
     return __uint_as_float(ld_relaxed_gpu(reinterpret_cast<const uint32_t*>(ptr)));
 }
 
-CUTLASS_DEVICE uint64_t atom_or_acq_rel_gpu(uint64_t* ptr, const uint64_t& value) {
-    uint64_t ret;
-    asm volatile("atom.acq_rel.gpu.global.or.b64 %0, [%1], %2;" : "=l"(ret) : "l"(ptr), "l"(value) : "memory");
-    return ret;
-}
-
 CUTLASS_DEVICE void red_or_release_gpu(uint64_t* ptr, const uint64_t& value) {
     asm volatile("red.release.gpu.global.or.b64 [%0], %1;" :: "l"(ptr), "l"(value) : "memory");
+}
+
+// Publish a bit of a tile word (each bit is added once, so the add is an OR) with release semantics at GPU scope.
+// The asynchronous reduction does not stall the warp behind the SM's other memory traffic, which the fenced form
+// (MEMBAR.ALL.GPU, then the reduction) waits for: several microseconds while the weights stream
+// (INK2_MEGA_FENCED_RELEASE: the fenced form, for measurements)
+CUTLASS_DEVICE void publish_bit(uint64_t* ptr, const uint64_t& bit) {
+#ifdef INK2_MEGA_FENCED_RELEASE
+    red_or_release_gpu(ptr, bit);
+#else
+    asm volatile("red.async.release.gpu.global.add.u64 [%0], %1;" :: "l"(ptr), "l"(bit) : "memory");
+#endif
+}
+
+CUTLASS_DEVICE uint64_t atom_add_relaxed_gpu(uint64_t* ptr, const uint64_t& value) {
+    uint64_t ret;
+    asm volatile("atom.relaxed.gpu.global.add.u64 %0, [%1], %2;" : "=l"(ret) : "l"(ptr), "l"(value) : "memory");
+    return ret;
 }
 
 CUTLASS_DEVICE void fence_proxy_async_global() {
@@ -158,12 +173,16 @@ CUTLASS_DEVICE uint4 ld_l2(const void* ptr) {
     return __ldcg(reinterpret_cast<const uint4*>(ptr));
 }
 
-// Spin until `pred()` holds. A wait that never ends is a fault, not a hang: the bound is a few seconds
+// Spin until `pred()` holds. A wait that never ends is a fault, not a hang: the bound is 2^26 polls, seconds
+// (INK2_MEGA_SPIN_LOG2: a shorter bound, for the test that provokes it)
+#ifndef INK2_MEGA_SPIN_LOG2
+#define INK2_MEGA_SPIN_LOG2 26
+#endif
 template <typename pred_t>
 CUTLASS_DEVICE void spin_until(const pred_t& pred) {
     uint32_t spins = 0;
     while (not pred()) {
-        if (++ spins == (1u << 26))
+        if (++ spins == (1u << INK2_MEGA_SPIN_LOG2))
             asm volatile("trap;");
     }
 }
@@ -258,6 +277,8 @@ struct MegaConfig {
     // The tile words: one bit per finished GEMM 1 block and the bit of the quantized activation; one bit per GEMM 2 block
     static constexpr uint32_t kActReadyBit = 36;
     static constexpr uint64_t kL1DoneMask = (1ull << kNumL1BlockNs) - 1;
+    // The second word's bits 48..63 count the GEMM 1 blocks that have ended (the election of the finalizing CTA)
+    static constexpr uint32_t kElectShift = 48;
     // The combine works in units of (token, 256 columns): the columns of one GEMM 2 cluster task
     static constexpr uint32_t kCombineCols = 2 * BLOCK_N;
     static constexpr uint32_t kNumCombineChunks = kHidden / kCombineCols;
@@ -276,6 +297,8 @@ struct MegaConfig {
         // The finalize stage: each row's quantization scales, and whether this CTA quantizes the tile
         exact::RowQuant fin_rows[BLOCK_M];
         uint32_t fin_flag;
+        // The combine: the first unit of this CTA's epilogue warps
+        uint32_t combine_base;
         TaskInfo task_infos[kNumScheduleStages];
         Barrier full_barriers[kNumPipelineStages];
         Barrier empty_barriers[kNumPipelineStages];
@@ -310,6 +333,26 @@ CUTLASS_DEVICE void finalize_tile(const MegaArgs& args, typename Config::SharedS
     constexpr uint32_t kNumBlocks = Config::kNumActBlocks;
     constexpr uint32_t kNumEpilogueWarps = kNumEpilogueThreads / 32;
     const uint32_t m_idx = tile_idx * BLOCK_M;
+    const uint32_t thread_idx = epilogue_warp_idx * 32 + lane_idx;
+
+    // 0. Every GEMM 1 block of the tile has ended (the election), but their releases are asynchronous: wait until all
+    // 36 are visible, which also makes their values visible to this CTA's loads below
+    uint64_t* l1_word = args.tile_words + 2 * tile_idx;
+    spin_until([&]() { return (ld_acquire_gpu(l1_word) & Config::kL1DoneMask) == Config::kL1DoneMask; });
+    const uint32_t num_pairs = valid_m * kNumBlocks;
+    const auto block_src = [&](const uint32_t& p) {
+        const uint32_t r = p / kNumBlocks, b = p - r * kNumBlocks;
+        return args.act + static_cast<uint64_t>(m_idx + r) * kIntermediateHidden + b * 16;
+    };
+
+#ifndef INK2_MEGA_FIN_PLAIN
+    // The values of this thread's first (row, 16-block) are loaded while the row scales are computed
+    uint4 cur_lo = make_uint4(0, 0, 0, 0), cur_hi = make_uint4(0, 0, 0, 0);
+    if (thread_idx < num_pairs) {
+        cur_lo = ld_l2(block_src(thread_idx));
+        cur_hi = ld_l2(block_src(thread_idx) + 8);
+    }
+#endif
 
     // 1. Row scales (a warp per row)
     const float rcp2 = exact::rcp_den(args.w2_den[0]);
@@ -317,8 +360,11 @@ CUTLASS_DEVICE void finalize_tile(const MegaArgs& args, typename Config::SharedS
     for (uint32_t r = epilogue_warp_idx; r < valid_m; r += kNumEpilogueWarps) {
         const float* bmax = args.act_bmax + static_cast<uint64_t>(m_idx + r) * kNumBlocks;
         float amax = 0.0f;
-        for (uint32_t b = lane_idx; b < kNumBlocks; b += 32)
-            amax = fmaxf(amax, __ldcg(bmax + b));
+        #pragma unroll
+        for (uint32_t i = 0; i < (kNumBlocks + 31) / 32; ++ i) {
+            if (lane_idx + 32 * i < kNumBlocks)
+                amax = fmaxf(amax, __ldcg(bmax + lane_idx + 32 * i));
+        }
         #pragma unroll
         for (uint32_t i = 16; i > 0; i >>= 1)
             amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, i));
@@ -328,13 +374,21 @@ CUTLASS_DEVICE void finalize_tile(const MegaArgs& args, typename Config::SharedS
         }
     }
     bar_sync(kBarrierIdx, kNumEpilogueThreads);
+    INK2_MEGA_STAMP(18, thread_idx == 0 and INK2_MEGA_FIRST(18));
 
-    // 2. Every (row, 16-block) of the tile; the first kActFmaCols columns with the fused error term
-    const uint32_t thread_idx = epilogue_warp_idx * 32 + lane_idx;
-    for (uint32_t p = thread_idx; p < valid_m * kNumBlocks; p += kNumEpilogueThreads) {
+    // 2. Every (row, 16-block) of the tile; the first kActFmaCols columns with the fused error term. The next
+    // pair's values are loaded while this one is quantized
+    for (uint32_t p = thread_idx; p < num_pairs; p += kNumEpilogueThreads) {
         const uint32_t r = p / kNumBlocks, b = p - r * kNumBlocks;
-        const auto* src = args.act + static_cast<uint64_t>(m_idx + r) * kIntermediateHidden + b * 16;
-        const uint4 lo = ld_l2(src), hi = ld_l2(src + 8);
+#ifndef INK2_MEGA_FIN_PLAIN
+        const uint4 lo = cur_lo, hi = cur_hi;
+        if (p + kNumEpilogueThreads < num_pairs) {
+            cur_lo = ld_l2(block_src(p + kNumEpilogueThreads));
+            cur_hi = ld_l2(block_src(p + kNumEpilogueThreads) + 8);
+        }
+#else
+        const uint4 lo = ld_l2(block_src(p)), hi = ld_l2(block_src(p) + 8);
+#endif
         const uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
         float x[16];
         #pragma unroll
@@ -353,10 +407,11 @@ CUTLASS_DEVICE void finalize_tile(const MegaArgs& args, typename Config::SharedS
     }
 
     // 3. The tile's GEMM 2 tasks may read it (through the tensor-map unit: the async proxy)
+    INK2_MEGA_STAMP(19, thread_idx == 0 and INK2_MEGA_FIRST(19));
     fence_proxy_async_global();
     bar_sync(kBarrierIdx, kNumEpilogueThreads);
     if (thread_idx == 0)
-        red_or_release_gpu(args.tile_words + 2 * tile_idx, 1ull << Config::kActReadyBit);
+        publish_bit(l1_word, 1ull << Config::kActReadyBit);
 }
 
 template <
@@ -537,8 +592,10 @@ sm100_nvfp4_mega_impl(void* y,
             if (not is_l1) {
                 // A GEMM 2 task reads the tile's quantized activation: wait until the finalize stage has written it
                 const uint64_t* word = args.tile_words + 2 * tile_idx;
+                INK2_MEGA_STAMP(20, lane_idx == 0 and INK2_MEGA_FIRST(20));
                 spin_until([&]() { return (ld_acquire_gpu(word) >> Config::kActReadyBit) & 1ull; });
                 fence_proxy_async_global();
+                INK2_MEGA_STAMP(21, lane_idx == 0 and INK2_MEGA_FIRST(21));
             }
 
             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
@@ -582,7 +639,7 @@ sm100_nvfp4_mega_impl(void* y,
                     }
                 }
                 __syncwarp();
-                INK2_MEGA_STAMP(13, lane_idx == 0 and args.stamps[sm_idx * 16 + 13] == 0);
+                INK2_MEGA_STAMP(13, lane_idx == 0 and INK2_MEGA_FIRST(13));
             }
         }
     } else if (warp_idx == 1) {
@@ -644,7 +701,7 @@ sm100_nvfp4_mega_impl(void* y,
                     }
                 }
                 __syncwarp();
-                INK2_MEGA_STAMP(4, lane_idx == 0 and args.stamps[sm_idx * 16 + 4] == 0);
+                INK2_MEGA_STAMP(4, lane_idx == 0 and INK2_MEGA_FIRST(4));
             }
         }
     } else if (warp_idx == 2) {
@@ -706,7 +763,7 @@ sm100_nvfp4_mega_impl(void* y,
                     // Wait TMA load completion
                     shared_storage.full_barriers[stage_idx].wait(phase);
                     ptx::tcgen05_after_thread_sync();
-                    INK2_MEGA_STAMP(5, lane_idx == 0 and args.stamps[sm_idx * 16 + 5] == 0);
+                    INK2_MEGA_STAMP(5, lane_idx == 0 and INK2_MEGA_FIRST(5));
 
                     if (cute::elect_one_sync()) {
                         // Each NVFP4 instruction consumes K = 64 and four E4M3 scales. The stage holds
@@ -788,7 +845,7 @@ sm100_nvfp4_mega_impl(void* y,
                     l1_open = task_idx < num_l1_tasks;
                 }
                 if (not l1_open) {
-                    INK2_MEGA_STAMP(11, lane_idx == 0 and args.stamps[sm_idx * 16 + 11] == 0);
+                    INK2_MEGA_STAMP(11, lane_idx == 0 and INK2_MEGA_FIRST(11));
                     task_idx = claim(l2_count_ptr);
                     if (task_idx >= num_l2_tasks)
                         break;
@@ -807,7 +864,7 @@ sm100_nvfp4_mega_impl(void* y,
                 task_info.shape_k = l1_open ? L1_SHAPE_K : L2_SHAPE_K;
                 task_info.reserved = 0;
                 queue.publish(task_info, lane_idx);
-                INK2_MEGA_STAMP(3, lane_idx == 0 and args.stamps[sm_idx * 16 + 3] == 0);
+                INK2_MEGA_STAMP(3, lane_idx == 0 and INK2_MEGA_FIRST(3));
             }
 
             // Sentinel
@@ -847,15 +904,8 @@ sm100_nvfp4_mega_impl(void* y,
         uint32_t current_iter_idx = 0;
         TaskInfo task_info;
         while (queue.get_next_task(task_info)) {
-            // Wait UMMA arrival
             const auto accum_stage_idx = current_iter_idx % kNumEpilogueStages;
             const auto accum_phase = (current_iter_idx ++ / kNumEpilogueStages) & 1;
-            shared_storage.tmem_full_barriers[accum_stage_idx].wait(accum_phase);
-            ptx::tcgen05_after_thread_sync();
-            INK2_MEGA_STAMP(6, epilogue_warp_idx == 0 and lane_idx == 0 and args.stamps[sm_idx * 16 + 6] == 0);
-
-            // Now we can release the task
-            queue.release_task_info();
 
             // Compute offsets
             // NOTES: use shuffle here to let NVCC know warp divergence won't happen
@@ -867,11 +917,44 @@ sm100_nvfp4_mega_impl(void* y,
             const uint32_t wg_start_m = epilogue_wg_idx * WG_BLOCK_M;
             const bool wg_row_valid = lane_idx < WG_BLOCK_M and wg_start_m + lane_idx < valid_m;
             uint64_t* l1_word = args.tile_words + 2 * tile_idx;
+            const bool is_l1 = task_info.block_phase == BlockPhase::Linear1;
 
-            if (task_info.block_phase == BlockPhase::Linear1) {
-                // Per row of this warpgroup (lane i: row wg_start_m + i): GEMM 1's output scale and the routing weight
-                const float row_rs1 = wg_row_valid ? args.row_scale[m_idx + wg_start_m + lane_idx] : 0.0f;
-                const float row_gamma = wg_row_valid ? args.gammas[m_idx + wg_start_m + lane_idx] : 0.0f;
+            // Per row of this warpgroup (lane i: row wg_start_m + i): the output scale of the task's GEMM, and for
+            // GEMM 1 the routing weight. They do not depend on the accumulator, so they are read while the MMAs run
+            // (GEMM 2's scales once the tile's finalize stage has stored them: it also released the operands the
+            // task's MMAs wait for, so this wait ends before the accumulator is ready)
+            float row_scale_v = 0.0f, row_gamma = 0.0f;
+#ifndef INK2_MEGA_LATE_SCALES
+            if (is_l1) {
+                row_scale_v = wg_row_valid ? args.row_scale[m_idx + wg_start_m + lane_idx] : 0.0f;
+                row_gamma = wg_row_valid ? args.gammas[m_idx + wg_start_m + lane_idx] : 0.0f;
+            } else {
+                spin_until([&]() { return (ld_acquire_gpu(l1_word) >> Config::kActReadyBit) & 1ull; });
+                row_scale_v = wg_row_valid ? ld_relaxed_gpu(args.row_scale2 + m_idx + wg_start_m + lane_idx) : 0.0f;
+            }
+#endif
+
+            // Wait UMMA arrival
+            shared_storage.tmem_full_barriers[accum_stage_idx].wait(accum_phase);
+            ptx::tcgen05_after_thread_sync();
+            INK2_MEGA_STAMP(6, epilogue_warp_idx == 0 and lane_idx == 0 and INK2_MEGA_FIRST(6));
+
+            // Now we can release the task
+            queue.release_task_info();
+
+#ifdef INK2_MEGA_LATE_SCALES
+            // (measurement switch: the per-row inputs read after the accumulator is ready, as S2 did)
+            if (is_l1) {
+                row_scale_v = wg_row_valid ? args.row_scale[m_idx + wg_start_m + lane_idx] : 0.0f;
+                row_gamma = wg_row_valid ? args.gammas[m_idx + wg_start_m + lane_idx] : 0.0f;
+            } else {
+                (void) ld_acquire_gpu(l1_word);
+                row_scale_v = wg_row_valid ? ld_relaxed_gpu(args.row_scale2 + m_idx + wg_start_m + lane_idx) : 0.0f;
+            }
+#endif
+
+            if (is_l1) {
+                const float row_rs1 = row_scale_v;
 
                 // TMEM -> registers. In the stored (shuffled) row order a lane holds the gate and the up row of two
                 // output channels: channel 2 g (k = 0) and 2 g + 1 (k = 1) of the warp's 16, g = lane / 4
@@ -958,27 +1041,31 @@ sm100_nvfp4_mega_impl(void* y,
                 }
 
                 // Count this block of the tile. The CTA whose block completes the tile quantizes the tile's rows
+                INK2_MEGA_STAMP(16, epilogue_warp_idx == 0 and lane_idx == 0 and INK2_MEGA_FIRST(16));
                 bar_sync(kEpilogueFullBarrierIdx, kNumEpilogueThreads);
                 if (epilogue_warp_idx == 0 and lane_idx == 0) {
-                    const uint64_t bit = 1ull << n_block_idx;
-                    const uint64_t old = atom_or_acq_rel_gpu(l1_word, bit);
-                    shared_storage.fin_flag = ((old | bit) & Config::kL1DoneMask) == Config::kL1DoneMask;
+                    // Publish the block's values (release), then count the block in the election word: the CTA whose
+                    // count is the tile's last quantizes the tile (the election carries no data, so it is relaxed)
+                    publish_bit(l1_word, 1ull << n_block_idx);
+                    const uint64_t count = atom_add_relaxed_gpu(l1_word + 1, 1ull << Config::kElectShift) >> Config::kElectShift;
+                    shared_storage.fin_flag = count == kNumL1BlockNs - 1;
+                    INK2_MEGA_STAMP(17, INK2_MEGA_FIRST(17));
                 }
                 bar_sync(kEpilogueFullBarrierIdx, kNumEpilogueThreads);
+                INK2_MEGA_STAMP(8, epilogue_warp_idx == 0 and lane_idx == 0 and INK2_MEGA_FIRST(8));
                 if (ptx::ld_shared(&shared_storage.fin_flag)) {
-                    INK2_MEGA_STAMP(14, epilogue_warp_idx == 0 and lane_idx == 0 and args.stamps[sm_idx * 16 + 14] == 0);
+                    INK2_MEGA_STAMP(14, epilogue_warp_idx == 0 and lane_idx == 0 and INK2_MEGA_FIRST(14));
                     finalize_tile<Config, kIntermediateHidden, BLOCK_M, kNumEpilogueThreads, kActFmaCols, kNumSFTokens,
                                   kEpilogueFullBarrierIdx>(
                         args, shared_storage, tile_idx, valid_m, task_info.expert_idx, epilogue_warp_idx, lane_idx);
+                    INK2_MEGA_STAMP(15, epilogue_warp_idx == 0 and lane_idx == 0 and INK2_MEGA_FIRST(15));
                 }
             } else {
                 DG_STATIC_ASSERT(STORE_BLOCK_M % 8 == 0, "Invalid store M");
                 constexpr uint32_t kNumRowsPerWarp = STORE_BLOCK_M / 8;
 
-                // The rows' output scales, written by the tile's finalize stage before its activation bit (which the
-                // task's loads waited for)
-                (void) ld_acquire_gpu(l1_word);
-                const float row_rs2 = wg_row_valid ? ld_relaxed_gpu(args.row_scale2 + m_idx + wg_start_m + lane_idx) : 0.0f;
+                // The rows' output scales (read above, after the tile's activation bit)
+                const float row_rs2 = row_scale_v;
 
                 // L2 BF16 epilogue: every row's output block goes to the row-indexed buffer the combine reads
                 #pragma unroll
@@ -1073,7 +1160,7 @@ sm100_nvfp4_mega_impl(void* y,
                 // Ensure the next epilogue safe to use shared memory, then mark this block of the tile as done
                 bar_sync(kEpilogueFullBarrierIdx, kNumEpilogueThreads);
                 if (epilogue_warp_idx == 0 and lane_idx == 0)
-                    red_or_release_gpu(l1_word + 1, 1ull << n_block_idx);
+                    publish_bit(l1_word + 1, 1ull << n_block_idx);
                 __syncwarp();
             }
         }
@@ -1090,31 +1177,39 @@ sm100_nvfp4_mega_impl(void* y,
             Allocator().free(0, kNumTmemCols);
 
         // Combine: per (token, 256 columns), the rows of the token's slots in slot order summed in fp32, another tier's
-        // partial added, one rounding to bf16. Units are claimed in token order by warps without GEMM work
+        // partial added, one rounding to bf16. Units are claimed in token order by warps without GEMM work: the CTA
+        // claims one unit per epilogue warp with one atomic, then each warp claims its next unit alone
         constexpr uint32_t kNumCombineChunks = Config::kNumCombineChunks;
         const uint32_t num_units = args.num_tokens * kNumCombineChunks;
         uint32_t* unit_counter = args.task_counts + 64;
-        while (true) {
-            uint32_t unit = num_units;
-            if (lane_idx == 0 and ld_relaxed_gpu(unit_counter) < num_units)
-                unit = ptx::atomic_add(unit_counter, 1u);
-            unit = __shfl_sync(0xffffffff, unit, 0);
-            if (unit >= num_units)
-                break;
+        if (epilogue_warp_idx == 0 and lane_idx == 0)
+            shared_storage.combine_base = ptx::atomic_add(unit_counter, kNumEpilogueWarps);
+        bar_sync(kEpilogueFullBarrierIdx, kNumEpilogueThreads);
+        uint32_t unit = ptx::ld_shared(&shared_storage.combine_base) + epilogue_warp_idx;
+        while (unit < num_units) {
             const uint32_t token_idx = unit / kNumCombineChunks;
             const uint32_t chunk_idx = unit - token_idx * kNumCombineChunks;
+            const uint32_t col = chunk_idx * Config::kCombineCols + lane_idx * 8;
 
-            // Each lane < top-k holds one slot's layout row; wait until GEMM 2 has written these columns of every row
+            // What the GEMMs do not write is read at once: each lane < top-k holds one slot's layout row, every lane
+            // its eight columns of the partial
             const int stored_row = lane_idx < kNumTopk ? args.src2dst[token_idx * kNumTopk + lane_idx] : -1;
+            float ev[8];
+            if (args.extra != nullptr) {
+                const float4* e = reinterpret_cast<const float4*>(args.extra + static_cast<uint64_t>(token_idx) * kHidden + col);
+                const float4 e0 = e[0], e1 = e[1];
+                ev[0] = e0.x, ev[1] = e0.y, ev[2] = e0.z, ev[3] = e0.w, ev[4] = e1.x, ev[5] = e1.y, ev[6] = e1.z, ev[7] = e1.w;
+            }
+
+            // Wait until GEMM 2 has written these columns of every row of the token
             const uint64_t need = 3ull << (2 * chunk_idx);
             const uint64_t* l2_word = args.tile_words + 2 * (stored_row >= 0 ? static_cast<uint32_t>(stored_row) / BLOCK_M : 0u) + 1;
             spin_until([&]() {
                 return __all_sync(0xffffffff, stored_row < 0 or (ld_acquire_gpu(l2_word) & need) == need);
             });
-            INK2_MEGA_STAMP(9, epilogue_warp_idx == 0 and lane_idx == 0 and args.stamps[sm_idx * 16 + 9] == 0);
+            INK2_MEGA_STAMP(9, epilogue_warp_idx == 0 and lane_idx == 0 and INK2_MEGA_FIRST(9));
 
             // Eight columns per lane: the rows of all slots in flight at once, then the sum in slot order
-            const uint32_t col = chunk_idx * Config::kCombineCols + lane_idx * 8;
             uint4 rows[kNumTopk];
             #pragma unroll
             for (uint32_t slot = 0; slot < kNumTopk; ++ slot) {
@@ -1139,9 +1234,6 @@ sm100_nvfp4_mega_impl(void* y,
                 }
             }
             if (args.extra != nullptr) {
-                const float4* e = reinterpret_cast<const float4*>(args.extra + static_cast<uint64_t>(token_idx) * kHidden + col);
-                const float4 e0 = e[0], e1 = e[1];
-                const float ev[8] = {e0.x, e0.y, e0.z, e0.w, e1.x, e1.y, e1.z, e1.w};
                 #pragma unroll
                 for (uint32_t v = 0; v < 8; ++ v)
                     acc[v] = __fadd_rn(acc[v], ev[v]);
@@ -1154,6 +1246,12 @@ sm100_nvfp4_mega_impl(void* y,
                 o[v] = *reinterpret_cast<const uint32_t*>(&pair);
             }
             *reinterpret_cast<uint4*>(static_cast<nv_bfloat16*>(y) + static_cast<uint64_t>(token_idx) * kHidden + col) = out;
+
+            // The next unit
+            uint32_t next = num_units;
+            if (lane_idx == 0 and ld_relaxed_gpu(unit_counter) < num_units)
+                next = ptx::atomic_add(unit_counter, 1u);
+            unit = __shfl_sync(0xffffffff, next, 0);
         }
         INK2_MEGA_STAMP(10, epilogue_warp_idx == 0 and lane_idx == 0);
     }

@@ -88,10 +88,15 @@ __device__ __forceinline__ uint32_t e2m1_pair(float lo, float hi) {
     return r;
 }
 
-// value of an e2m1 nibble (exact): magnitudes 0, 0.5, 1, 1.5, 2, 3, 4, 6; nibble 8 is -0
-__device__ __forceinline__ float e2m1_value(uint32_t nibble) {
-    const float m = __fmul_rn(static_cast<float>((0xC8643210u >> (4u * (nibble & 7u))) & 15u), 0.5f);
-    return (nibble & 8u) ? -m : m;
+// The same, and both rounded values back as floats (exact), with the image's instructions: the e2m1 pair widened to
+// two halves, each half to a float
+__device__ __forceinline__ uint32_t e2m1_pair_rt(float lo, float hi, float& lo_r, float& hi_r) {
+    uint32_t r, h;
+    asm("{ .reg .b8 q; cvt.rn.satfinite.e2m1x2.f32 q, %3, %2; cvt.u32.u8 %0, q; cvt.rn.f16x2.e2m1x2 %1, q; }"
+        : "=r"(r), "=r"(h) : "f"(lo), "f"(hi));
+    lo_r = __half2float(__ushort_as_half(static_cast<unsigned short>(h & 0xffffu)));
+    hi_r = __half2float(__ushort_as_half(static_cast<unsigned short>(h >> 16)));
+    return r;
 }
 
 // ---- the NVFP4 quantization of one row -----------------------------------------------------------------------------------
@@ -125,10 +130,10 @@ __device__ __forceinline__ float row_scale(float amax, float w_amax, float rcp) 
     return __fmul_rn(rcp, __fmul_rn(amax, w_amax));
 }
 
-// reconstruction error of one value: q * s is exact; fused: one rounding of (q * s) * outer - x, else the product is
-// rounded before the subtraction
-__device__ __forceinline__ float rec_error(uint32_t nibble, float scale, float outer, float x, bool fused) {
-    const float r = __fmul_rn(e2m1_value(nibble), scale);
+// reconstruction error of one value q (an e2m1 value as a float): q * s is exact; fused: one rounding of
+// (q * s) * outer - x, else the product is rounded before the subtraction
+__device__ __forceinline__ float rec_error(float q, float scale, float outer, float x, bool fused) {
+    const float r = __fmul_rn(q, scale);
     return fabsf(fused ? __fmaf_rn(r, outer, -x) : __fsub_rn(__fmul_rn(r, outer), x));
 }
 
@@ -148,12 +153,11 @@ __device__ __forceinline__ void quantize_block(const float (&x)[16], const RowQu
     float e6[8], e4[8];
     #pragma unroll
     for (int k = 0; k < 8; ++ k) {
-        p6[k] = e2m1_pair(__fmul_rn(x[2 * k], i6), __fmul_rn(x[2 * k + 1], i6));
-        p4[k] = e2m1_pair(__fmul_rn(x[2 * k], i4), __fmul_rn(x[2 * k + 1], i4));
-        e6[k] = __fadd_rn(rec_error(p6[k] & 15u, s6, rq.outer, x[2 * k], fused),
-                          rec_error(p6[k] >> 4, s6, rq.outer, x[2 * k + 1], fused));
-        e4[k] = __fadd_rn(rec_error(p4[k] & 15u, s4, rq.outer, x[2 * k], fused),
-                          rec_error(p4[k] >> 4, s4, rq.outer, x[2 * k + 1], fused));
+        float q6l, q6h, q4l, q4h;
+        p6[k] = e2m1_pair_rt(__fmul_rn(x[2 * k], i6), __fmul_rn(x[2 * k + 1], i6), q6l, q6h);
+        p4[k] = e2m1_pair_rt(__fmul_rn(x[2 * k], i4), __fmul_rn(x[2 * k + 1], i4), q4l, q4h);
+        e6[k] = __fadd_rn(rec_error(q6l, s6, rq.outer, x[2 * k], fused), rec_error(q6h, s6, rq.outer, x[2 * k + 1], fused));
+        e4[k] = __fadd_rn(rec_error(q4l, s4, rq.outer, x[2 * k], fused), rec_error(q4h, s4, rq.outer, x[2 * k + 1], fused));
     }
     // the pairwise tree of _block_error: (0 + 1), (2 + 3), ... then pairs of those
     const float E6 = __fadd_rn(__fadd_rn(__fadd_rn(e6[0], e6[1]), __fadd_rn(e6[2], e6[3])),

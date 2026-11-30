@@ -144,11 +144,15 @@ def _dense(t, shape, itemsize=1):
 class Kernel:
     """one compiled instantiation, loaded into the current CUDA context of `device`.
     act_fma_cols: columns of an activation row quantized with the fused error term (2048: the serving image; other
-    values only for the tests' control builds)"""
+    values only for the tests' control builds); stages: pipeline depth (default by tile, see below)"""
 
-    def __init__(self, device, hidden=4608, inter=2304, topk=8, block_m=16, max_tiles=256, stages=9, sms=None,
+    def __init__(self, device, hidden=4608, inter=2304, topk=8, block_m=16, max_tiles=256, stages=None, sms=None,
                  act_fma_cols=ACT_FMA_COLS, static_first_wave=True, build_dir=None, include=None, extra=(), keep=False):
         self.device = torch.device(device)
+        # pipeline stages: 6 for 16-row tiles (a release waits for the SM's loads in flight: fewer stages hand a tile
+        # over sooner, and the stream holds its rate), 9 for 32-row tiles (calls of 17-32 rows read more experts)
+        stages = stages or (6 if block_m <= 16 else 9)
+        self.stages = stages
         self.H, self.I, self.topk, self.block_m, self.max_tiles = hidden, inter, topk, block_m, max_tiles
         self.block_k, self.block_n = 128, 128
         self.store_block_m = 8 if block_m <= 16 else 16
