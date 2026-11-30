@@ -20,13 +20,15 @@
 //   - the epilogues and the combine are Inkling's (exact.cuh):
 //       GEMM 1:   gate / up = bf16(S1 * row scale); a = bf16(((softcap(g, 4) sigmoid(g)) softcap(u, 25)) gamma), stored
 //                 as bf16 rows with the max |a| of each 16-block;
-//       finalize: when all 36 blocks of a tile are done, the CTA that finished the last one quantizes the tile's rows
-//                 (row amax, the two-candidate NVFP4 rule with the image's fused error terms) into GEMM 2's operand
-//                 buffers and stores each row's output scale (amax * w2_amax) * rcp(1536 * den2);
+//       finalize: when all 36 blocks of a tile are done, the CTA whose block was counted last quantizes the tile's
+//                 rows (row amax, the two-candidate NVFP4 rule with the image's fused error terms) into GEMM 2's
+//                 operand buffers and stores each row's output scale (amax * w2_amax) * rcp(1536 * den2);
 //       GEMM 2:   down = bf16(S2 * row scale), one row per (token, slot) in a row-indexed buffer;
 //       combine:  per token, the rows of its slots in slot order summed in fp32, then another tier's fp32 partial (the
 //                 RTX band) if given, one rounding to bf16; claimed per (token, 256 columns) by warps that have no GEMM
 //                 work left, each waiting only for the GEMM 2 blocks of those columns.
+// Hand-overs between CTAs are bits of two words per tile, published with asynchronous release reductions (a fenced
+// release waits for all the SM's loads in flight) and read with acquire loads.
 // The MMA sequence of the trunk is unchanged (same instruction, same K order, one accumulator).
 #pragma once
 
