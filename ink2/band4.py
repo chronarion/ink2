@@ -221,6 +221,9 @@ class LayerBand4:
         self.ids_h = torch.full((ROWS, topk), -1, dtype=torch.int32, device="cpu").pin_memory()
         self.gam_h = torch.zeros(ROWS, topk, dtype=torch.float32, device="cpu").pin_memory()
         self.y_h = torch.zeros(ROWS, HID, dtype=torch.float32, device="cpu").pin_memory()
+        # the partial's done word (INK2_MEGA): set by the RTX stream after the partial, zeroed by route5 (ink2/mega.py)
+        from ink2 import mega as _mega
+        self.done_h, self.done_g, self.done_hr = _mega.done_word(layer, (gb300, S["dev"]))
         with torch.cuda.device(gb300):
             # route3's band role stores through these as it stores a part's rows (ops/moe.py _store_x), so they carry
             # the parts' dtypes: values (NVFP4: uint8 pairs, MXFP8: e4m3), block scales (e4m3, uint8), and the "row
@@ -364,9 +367,10 @@ class LayerBand4:
         self.slot[b], self.spare, self.flight = self.spare, self.slot[b], None
         band.keep[b] = self.buf[self.slot[b]]
 
-    def run(self, T, early=False):
+    def run(self, T, early=False, done=False):
         """on the RTX stream after ev_go: stage the slot (one SM kernel), run moe4i without its own row quantizer; the
-        last kernel writes the fp32 partial into the slot through the RTX's mapping; ev_done after that"""
+        last kernel writes the fp32 partial into the slot through the RTX's mapping; with `done` (INK2_MEGA) the slot's
+        done word is set after it; ev_done after that"""
         S = _STATE
         b = self.band
         with torch.cuda.device(S["dev"]), torch.cuda.stream(S["stream"]):
@@ -376,4 +380,7 @@ class LayerBand4:
                 self.q_hr, xq, self.s_hr, xs, self.a_hr, xa, self.ids_hr, self.ids_r, self.gam_hr, self.gam_r, T,
                 self.nq, self.ns, self.topk, 4096, self.nvfp4, num_warps=8)
             b.forward_q(self.ids_r[:T], self.gam_r[:T], out=self.y_hr[:T])
+            if done:
+                from ink2 import mega as _mega
+                _mega.signal_done(S["stream"], self.done_hr)
             self.ev_done.record(S["stream"])
