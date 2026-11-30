@@ -36,7 +36,10 @@ _COOP = os.environ.get("INK2_ROUTE5_COOP", "0") == "1"
 _SMEM_MIN = int(os.environ.get("INK2_ROUTE5_SMEM_MIN", str(120 << 10)))
 _LOG = lambda m: sys.stderr.write(f"INK2_ROUTE5 {m}\n")
 _STATE = {}
-F_WRITE_X, F_BAND_Q, F_COUNT, F_MEGA = 1, 2, 4, 8
+F_WRITE_X, F_BAND_Q, F_COUNT, F_MEGA, F_PEER, F_PEER_EARLY = 1, 2, 4, 8, 16, 32
+# the second GPU's mailbox (F_PEER; rtx/peer.cuh): the heads, then the id words, the routing weights and the early
+# words of up to 32 rows
+BOX_IDS, BOX_GAM, BOX_EARLY, BOX_ROWS = 128, 128 + 32 * 8 * 4, 128 + 2 * 32 * 8 * 4, 32
 
 
 class _Part(ctypes.Structure):
@@ -56,6 +59,7 @@ class _Args(ctypes.Structure):
     _fields_ += [(n, ctypes.c_void_p) for n in ("xb", "idsb", "gamb", "qvalb", "qscab", "qrowb", "accb")]
     _fields_ += [(n, ctypes.c_int32) for n in ("band_lo", "band_hi", "T", "tile")]
     _fields_ += [("route_scale", ctypes.c_float), ("flags", ctypes.c_int32), ("m", _Mega)]
+    _fields_ += [("head", ctypes.c_void_p), ("layer", ctypes.c_int32), ("pad", ctypes.c_int32)]
 
 
 def _ok(res):
@@ -101,6 +105,7 @@ class Kernel:
             funcs = {_ok(cu.cuFuncGetName(f)).decode(): f for f in _ok(cu.cuModuleEnumerateFunctions(n, self.module))}
             pick = lambda key: next(f for name, f in funcs.items() if key in name)  # noqa: E731
             self.f = {True: pick("route5_kernelILi0E"), False: pick("route5_kernelILi1E")}     # NVFP4, MXFP8 rows
+            self.f_leave = pick("route5_peer_leave")
             info = torch.zeros(16, dtype=torch.int32, device=self.device)
             ptr = ctypes.c_void_p(info.data_ptr())
             params = (ctypes.c_void_p * 1)(ctypes.addressof(ptr))
@@ -115,6 +120,8 @@ class Kernel:
             # the blocks' meeting words (they only count up) and the call's hand-over data
             self.scratch = torch.zeros(scratch + 1024, dtype=torch.uint8, device=self.device)
             assert self.scratch.data_ptr() % 128 == 0
+            self.leave(None)                # (loaded now: nothing is loaded for the first time during a graph capture)
+            torch.cuda.synchronize(self.device)
 
     def _stream(self):
         return self.cu.CUstream(torch.cuda.current_stream(self.device).cuda_stream)
@@ -143,6 +150,17 @@ class Kernel:
         with torch.cuda.device(self.device):      # (the caller may have another GPU current: the band's)
             cfg.hStream = self._stream()
             _ok(cu.cuLaunchKernelEx(cfg, self.f[bool(nvfp4)], ctypes.addressof(params), 0))
+
+
+    def leave(self, box):
+        """on the current torch stream of the device: the head that makes the band's persistent kernel leave
+        (ink2/peer.py). box: the mailbox's address as this GPU maps it (None: a launch that does nothing)"""
+        cu = self.cu
+        scratch = ctypes.c_void_p(self.scratch.data_ptr())
+        head = ctypes.c_void_p(box)
+        params = (ctypes.c_void_p * 2)(ctypes.addressof(scratch), ctypes.addressof(head))
+        with torch.cuda.device(self.device):
+            _ok(cu.cuLaunchKernel(self.f_leave, 1, 1, 1, 1, 1, 1, 0, self._stream(), ctypes.addressof(params), 0))
 
 
 def setup(device=None, build_dir=None):
@@ -216,13 +234,17 @@ class NoBand:
         self.x_g = None
 
 
-def route5_mega(x, gate, hot, tail, band, is_padding, lay, write_x=True, count_band=None, count_parts=None, done=None):
+def route5_mega(x, gate, hot, tail, band, is_padding, lay, write_x=True, count_band=None, count_parts=None, done=None,
+                peer=None):
     """megakernel mode (INK2_MEGA, NVFP4 layers): the same routing, weights and quantized rows as route5(), and the
     band slot as route5() writes it, but the hot part's and the tail's rows go into the megakernel's layout `lay`
     (mega/megamoe.py Layout: tiles of 16 rows, the hot part's first, block scales with one 128-row atom per tile); the
     kernel also zeroes the megakernel's counters and the call's tile words, counts the hot and tail rows per position
     into count_parts (int64 [E], what combine2 counts otherwise) and zeroes the band's done word `done` (host memory)
-    before the band can start. band: the layer's band, or NoBand. Returns nothing: everything is in `lay`."""
+    before the band can start. band: the layer's band, or NoBand. peer: (address of the mailbox as this GPU maps it,
+    layer, early) when the band's persistent kernel takes the call (ink2/peer.py): the picks' ids and weights then go
+    into the mailbox (rtx/peer.cuh: head, ids, weights) instead of the slot, the ids last and with the call's sequence
+    number; early: each row is also announced as soon as it is in the slot. Returns nothing: everything is in `lay`."""
     tokens, hidden = x.shape
     k = _STATE[x.device]
     assert x.data_ptr() % 16 == 0 and gate.weight.data_ptr() % 16 == 0
@@ -238,7 +260,10 @@ def route5_mega(x, gate, hot, tail, band, is_padding, lay, write_x=True, count_b
     assert count_parts is None or (count_parts.dtype == torch.int64 and count_parts.is_contiguous())
     assert hot.start == 0 and hot.n == band.H and tail.start == band.H + band.W and tail.start + tail.n == experts
     flags = (F_MEGA | (F_WRITE_X if (write_x and not b4 and band.x_g is not None) else 0) | (F_BAND_Q if b4 else 0)
-             | (F_COUNT if count_band is not None else 0))
+             | (F_COUNT if count_band is not None else 0) | (F_PEER if peer is not None else 0)
+             | (F_PEER_EARLY if peer is not None and peer[2] else 0))
+    assert peer is None or (done is not None and band.W > 0 and tokens <= BOX_ROWS), "a mailbox call needs the band's done word"
+    box = peer[0] if peer is not None else None
 
     def bounds(part):
         amax, den = part.scales("w13")
@@ -253,10 +278,11 @@ def route5_mega(x, gate, hot, tail, band, is_padding, lay, write_x=True, count_b
     args = _Args(
         x=x.data_ptr(), w=gate.weight.data_ptr(), bias=gate.bias.data_ptr(), padding=_ptr(is_padding),
         scratch=k.scratch.data_ptr(), a=bounds(hot), c=bounds(tail),
-        xb=None if (b4 or band.x_g is None) else band.x_g.data_ptr(), idsb=band.ids_g.data_ptr(),
-        gamb=band.gam_g.data_ptr(), qvalb=band.q_g.data_ptr() if b4 else None,
+        xb=None if (b4 or band.x_g is None) else band.x_g.data_ptr(),
+        idsb=band.ids_g.data_ptr() if box is None else box + BOX_IDS,
+        gamb=band.gam_g.data_ptr() if box is None else box + BOX_GAM, qvalb=band.q_g.data_ptr() if b4 else None,
         qscab=band.s_g.data_ptr() if b4 else None, qrowb=band.a_g.data_ptr() if b4 else None, accb=_ptr(count_band),
         band_lo=band.H, band_hi=band.H + band.W, T=tokens, tile=16, route_scale=float(gate.route_scale), flags=flags,
-        m=m)
+        m=m, head=box, layer=peer[1] if peer is not None else 0, pad=0)
     k.launch(args, True)
 
