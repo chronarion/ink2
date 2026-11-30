@@ -100,7 +100,8 @@ struct Mega                      // F_MEGA (NVFP4): the megakernel's layout inst
     int32_t* tile_expert;        // [tiles] expert of each tile, numbered within its part
     int32_t* tile_end;           // [tiles] end row of each tile
     int32_t* num_tiles;          // [2] tiles of the hot part, of the tail
-    uint32_t* task_counts;       // [160] the megakernel's claim counters (words 0, 32, 64, 96, 128): zeroed
+    uint32_t* task_counts;       // [160] the megakernel's claim counters (words 0, 32, 64, 96, 128) and its seen
+                                 // word (144): zeroed
     uint64_t* tile_words;        // [2 * tiles] the call's tile words: zeroed
     long long* acc;              // [E] rows per position of the hot part's and the tail's picks, or null
     uint32_t* done;              // the band's done word (host memory), zeroed; or null
@@ -758,6 +759,7 @@ __device__ __forceinline__ void token(const Args& a, char* sm)
                 if (a.m.done != nullptr) *(volatile uint32_t*) a.m.done = 0u;
             }
             if (t < 5) a.m.task_counts[32 * t] = 0u;
+            if (t == 5) a.m.task_counts[144] = 0u;            // (the done word as the megakernel's watchers see it)
             for (int i = t; i < 2 * (nh + nt); i += THREADS) a.m.tile_words[i] = 0ull;
         }
     }

@@ -31,7 +31,8 @@ A call's layout (the routing kernel's outputs; `Layout` allocates them, a routin
     tile_expert, tile_end                        int32 [tiles]: expert (within its part) and end row (tile * BLOCK_M +
                                                  rows) per tile
     num_tiles   int32 [2]                        tiles of the GPU part, tiles of the host part
-    task_counts uint32 [160], tile_words uint64 [2 tiles]   zero before every launch
+    task_counts uint32 [160], tile_words uint64 [2 tiles]   zero before every launch (the kernel's claim counters in
+                                                 words 0, 32, 64, 96, 128 and its seen word, 144; two words per tile)
 
 The kernel is built by nvcc from this directory's headers and the DeepGEMM headers of the serving image
 (vllm/third_party/deep_gemm/include: CUTLASS, CuTe and DeepGEMM's small PTX helpers)."""

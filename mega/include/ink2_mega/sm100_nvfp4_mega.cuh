@@ -34,7 +34,9 @@
 //       combine:  per token, the rows of its slots in slot order summed in fp32, then another tier's fp32 partial (the
 //                 RTX band) if given, one rounding to bf16; claimed per (token, 256 columns) by warps that have no GEMM
 //                 work left, each waiting only for the GEMM 2 blocks of those columns, and for the partial's done
-//                 word (set by the other device once the partial is in host memory) before it reads the partial.
+//                 word (set by the other device once the partial is in host memory) before it reads the partial. The
+//                 word is in host memory, and warps that keep asking for it slow every read of host memory; so a
+//                 few idle warps watch it and pass it on in a word in GPU memory, which the combine waits for.
 // Hand-overs between CTAs are bits of two words per tile, published with asynchronous release reductions (a fenced
 // release waits for all the SM's loads in flight) and read with acquire loads.
 // The MMA sequence of the trunk is unchanged (same instruction, same K order, one accumulator).
@@ -75,7 +77,8 @@ struct MegaArgs {
     const int32_t* tile_end;
     const int32_t* num_tiles;
     // Zeroed by the routing kernel for every call: five claim counters 32 words apart (GEMM 1 tasks, GEMM 2 tasks,
-    // combine units, host GEMM 1 tasks, host GEMM 2 tasks) and two words per tile: [2 t] bits 0..35 finished GEMM 1
+    // combine units, host GEMM 1 tasks, host GEMM 2 tasks), word 144 of the same buffer (the other tier's done word as
+    // the watchers saw it) and two words per tile: [2 t] bits 0..35 finished GEMM 1
     // blocks, bit 36 the tile's activation quantized; [2 t + 1] bits 0..35 finished GEMM 2 blocks, bits 48..63 the
     // count of GEMM 1 blocks that have ended (which CTA quantizes the tile)
     uint32_t* task_counts;
@@ -168,6 +171,12 @@ CUTLASS_DEVICE float ld_relaxed_gpu(const float* ptr) {
     return __uint_as_float(ld_relaxed_gpu(reinterpret_cast<const uint32_t*>(ptr)));
 }
 
+CUTLASS_DEVICE uint32_t ld_acquire_gpu(const uint32_t* ptr) {
+    uint32_t ret;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(ret) : "l"(ptr) : "memory");
+    return ret;
+}
+
 // A word another device sets (in host memory): acquire at system scope
 CUTLASS_DEVICE uint32_t ld_acquire_sys(const uint32_t* ptr) {
     uint32_t ret;
@@ -227,6 +236,41 @@ CUTLASS_DEVICE void spin_until(const pred_t& pred) {
         if (++ spins == (1u << INK2_MEGA_SPIN_LOG2))
             asm volatile("trap;");
     }
+}
+
+// The other tier's done word as this kernel's warps see it: word kSeenWord of the claim counters' buffer (GPU memory,
+// zeroed by the routing kernel). The done word itself is in host memory, and a warp that keeps asking for it at
+// system scope costs the link: measured with CTAs that only load, a polling warp in each of 144 CTAs takes 19-27% off
+// the rate at which 8 others read host memory (two polling warps per CTA: two thirds), while 16 polling CTAs take
+// nothing. So the combine's warps do not ask the host word. In each of the first kNumDoneWatchClusters clusters, the
+// two warps of the second CTA that have no other work (MMA issue and scheduling are the leader's) ask, one thread
+// each; the first to see the word set publishes it in the seen word, which the combine's warps wait for (an acquire
+// at GPU scope: free). A waiting call also sees the word sooner than one poll takes: eight polls are in flight
+// (-DINK2_MEGA_DIRECT_DONE: every waiting warp asks the host word, for measurements)
+constexpr uint32_t kSeenWord = 144;
+#ifndef INK2_MEGA_WATCH_CLUSTERS
+#define INK2_MEGA_WATCH_CLUSTERS 4
+#endif
+constexpr uint32_t kNumDoneWatchClusters = INK2_MEGA_WATCH_CLUSTERS;
+
+CUTLASS_DEVICE void watch_done_word(const MegaArgs& args, const uint32_t& lane_idx) {
+#ifndef INK2_MEGA_DIRECT_DONE
+    if (lane_idx == 0) {
+        uint32_t* seen = args.task_counts + kSeenWord;
+        // (a wait that never ends is a fault, as every wait here; the second test: another watcher was first)
+        spin_until([&]() { return ld_acquire_sys(args.extra_done) != 0u or ld_relaxed_gpu(seen) != 0u; });
+        asm volatile("red.release.gpu.global.or.b32 [%0], 1;" :: "l"(seen) : "memory");
+    }
+#endif
+}
+
+// Whether the other tier's partial may be read (one look)
+CUTLASS_DEVICE bool done_word_seen(const MegaArgs& args) {
+#ifndef INK2_MEGA_DIRECT_DONE
+    return ld_acquire_gpu(args.task_counts + kSeenWord) != 0u;
+#else
+    return ld_acquire_sys(args.extra_done) != 0u;
+#endif
 }
 
 // The two-stage task queue between the scheduling warp of the leader CTA and every other warp of the cluster
@@ -966,6 +1010,8 @@ sm100_nvfp4_mega_impl(void* y,
                 const auto accum_phase_idx = ((current_iter_idx - 1) / kNumEpilogueStages) & 1;
                 shared_storage.tmem_empty_barriers[(current_iter_idx - 1) % kNumEpilogueStages].wait(accum_phase_idx);
             }
+        } else if (args.extra_done != nullptr and sm_idx / 2 < kNumDoneWatchClusters) {
+            watch_done_word(args, lane_idx);
         }
     } else if (warp_idx == 3) {
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
@@ -1065,6 +1111,8 @@ sm100_nvfp4_mega_impl(void* y,
             none.expert_idx = none.n_cluster_idx = none.tile_idx = none.valid_m = none.shape_n = none.shape_k = none.is_host = 0;
             queue.publish(none, lane_idx);
             INK2_MEGA_STAMP(12, lane_idx == 0);
+        } else if (args.extra_done != nullptr and sm_idx / 2 < kNumDoneWatchClusters) {
+            watch_done_word(args, lane_idx);
         }
     } else {
         cutlass::arch::warpgroup_reg_alloc<kNumEpilogueRegisters>();
@@ -1396,9 +1444,9 @@ sm100_nvfp4_mega_impl(void* y,
 
             // What the GEMMs do not write is read at once: each lane < top-k holds one slot's layout row, every lane
             // its eight columns of the partial if it is there already. A partial written by another device is read
-            // only once its done word is seen set (then at system scope); if it is not set yet, the slots are summed
-            // first and the warp waits for the word afterwards, so only the partial's add and the store remain
-            // behind the other device
+            // only once its done word is seen set (as the watchers pass it on; then at system scope); if it is not set
+            // yet, the slots are summed first and the warp waits for the word afterwards, so only the partial's add and
+            // the store remain behind the other device
             const int stored_row = lane_idx < kNumTopk ? args.src2dst[token_idx * kNumTopk + lane_idx] : -1;
             const auto load_extra = [&](float* ev) {
                 const float* extra_src = args.extra + static_cast<uint64_t>(token_idx) * kHidden + col;
@@ -1416,7 +1464,7 @@ sm100_nvfp4_mega_impl(void* y,
             bool have_extra = false;
             if (args.extra != nullptr) {
                 if (not extra_ready)        // one look at the word (it is usually set already when the GPU is last)
-                    extra_ready = __all_sync(0xffffffff, ld_acquire_sys(args.extra_done) != 0u);
+                    extra_ready = __all_sync(0xffffffff, done_word_seen(args));
                 if (extra_ready) {
                     load_extra(ev);
                     have_extra = true;
@@ -1460,7 +1508,7 @@ sm100_nvfp4_mega_impl(void* y,
                 if (not have_extra) {
                     // The other device's done word (a bounded wait: a partial that never arrives is a fault, never a
                     // silent drop)
-                    spin_until([&]() { return __all_sync(0xffffffff, ld_acquire_sys(args.extra_done) != 0u); });
+                    spin_until([&]() { return __all_sync(0xffffffff, done_word_seen(args)); });
                     extra_ready = true;
                     load_extra(ev);
                 }
