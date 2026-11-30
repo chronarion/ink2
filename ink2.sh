@@ -98,9 +98,11 @@ if [ "$PROFILE" = fast ]; then export INK2_CONVMIX=${INK2_CONVMIX:-1}; else expo
 # the fast profile) at the same step rate, but slightly fewer drafts accepted (about -2% tokens per second at 1 and 8
 # requests, quick cells 11-28); speculative sampling keeps the model's own distribution. Off by default.
 export INK2_DRAFT_FP8=${INK2_DRAFT_FP8:-0}
-# INK2_ROUTE5=1 (off by default; profiles with a band: fast, BAND4=1): the routing of decode steps through one compact
-# CUDA kernel (ink2/route5.py, mega/route5.cu) instead of ink2/route3.py. It writes the same bytes; the kernel is built
-# by the image's nvcc at the first start (a few seconds, cached in the state directory).
+# INK2_ROUTE5 (default 1; profiles with a band: fast, BAND4=1): the routing of decode steps through one compact CUDA
+# kernel (ink2/route5.py, mega/route5.cu) instead of ink2/route3.py. It writes the same bytes (prompt log-probabilities
+# and greedy texts identical) and gives about +6% decode steps at 1 request, +3% at 8, +2% at 16; the kernel is built by
+# the image's nvcc at the first start (a few seconds, cached in the state directory). 0: route3.
+export INK2_ROUTE5=${INK2_ROUTE5:-1}
 STATE=${STATE:-$E/state}
 log() { echo "[ink2 $(date +%T)] $*"; }
 
