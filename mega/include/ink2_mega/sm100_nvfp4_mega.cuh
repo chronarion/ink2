@@ -21,7 +21,9 @@
 //   - the rows are read where the routing kernel put them: quantized values [rows][K / 2 bytes] in tiles of BLOCK_M rows
 //     sorted by expert, one fp32 output scale per row, block scales in the R128c4 layout with one 128-row atom per tile;
 //     the activation and each row's output live in dense buffers with one row per (token, slot) pick;
-//   - expert weights are read in the TRT-LLM layout the serving engine keeps them in (no second copy);
+//   - expert weights are read in the TRT-LLM layout the serving engine keeps them in (no second copy), a pipeline
+//     stage's 256 inputs in one request of 128 bytes per row (two cache lines: requests of one line per row read host
+//     memory a fifth more slowly, and ever more slowly the more CTAs read it);
 //   - the epilogues and the combine are Inkling's (exact.cuh):
 //       GEMM 1:   gate / up = bf16(S1 * row scale); a = bf16(((softcap(g, 4) sigmoid(g)) softcap(u, 25)) gamma), stored
 //                 as bf16 rows with the max |a| of each 16-block;
@@ -535,7 +537,8 @@ sm100_nvfp4_mega_impl(void* y,
     DG_STATIC_ASSERT(kNumEpilogueThreads == 256, "Two epilogue warpgroups");
     DG_STATIC_ASSERT(BLOCK_M % 16 == 0 and BLOCK_M <= 32, "One 128-row scale atom per tile holds up to 32 rows");
     DG_STATIC_ASSERT(BLOCK_N == 128 and SF_BLOCK_M == 128 and SF_BLOCK_N == 128, "Invalid block N");
-    DG_STATIC_ASSERT(BLOCK_K == 128, "The TRT-LLM layout loads below move 64-byte rows");
+    DG_STATIC_ASSERT(BLOCK_K == 128 and Config::kNumRoutedTilesPerStage == 2, "The loads below move 64-byte rows of the "
+                     "call's rows and 128-byte rows of the weights");
     DG_STATIC_ASSERT(kHidden % 256 == 0 and kIntermediateHidden % 256 == 0, "Invalid hidden sizes");
     DG_STATIC_ASSERT(kNumSMs % 2 == 0, "Number of SMs must be even for 2-CTA clusters");
     DG_STATIC_ASSERT(Config::kNumL1BlockNs <= Config::kActReadyBit and Config::kNumL2BlockNs <= 64, "Tile words too small");
@@ -773,22 +776,24 @@ sm100_nvfp4_mega_impl(void* y,
                 full = reinterpret_cast<uint64_t*>(&shared_storage.full_barriers[stage_idx]);
 
                 if (cute::elect_one_sync()) {
-                    #pragma unroll
-                    for (uint32_t r = 0; r < kNumRoutedTilesPerStage; ++ r) {
-                        const uint32_t k_idx = k_block_idx * ROUTED_STAGE_K + r * BLOCK_K;
-                        auto* b_dst = shared_storage.smem_b[stage_idx] + r * kRoutedBBytes;
-                        auto* sf_dst = shared_storage.smem_sfb[stage_idx] + r * SF_BLOCK_N * (BLOCK_K / 64);
+#ifndef INK2_MEGA_NARROW_WEIGHTS
+                    // The stage's 256 inputs in one request per operand: 128 bytes per weight row (a 128-byte swizzle
+                    // atom), and the four scale words per row that go with them
+                    {
+                        const uint32_t k_idx = k_block_idx * ROUTED_STAGE_K;
+                        auto* b_dst = shared_storage.smem_b[stage_idx];
+                        auto* sf_dst = shared_storage.smem_sfb[stage_idx];
                         const uint32_t sf_k_chunk = k_idx / 64;
                         const uint32_t sf_row_block = n_idx / 128;
                         const uint64_t hint = is_host ? kHostWeightCacheHint : kWeightCacheHint;
                         if (is_l1) {
                             // Gate / up rows as stored (shuffled in blocks of 32): the epilogue undoes the order
                             if (is_host and kHostWeightCacheHint != kWeightCacheHint) {
-                                tma::copy<BLOCK_K, LOAD_BLOCK_N, BLOCK_K / 2, routed_dtype_t, false, kHostWeightCacheHint>(
+                                tma::copy<ROUTED_STAGE_K, LOAD_BLOCK_N, ROUTED_STAGE_K / 2, routed_dtype_t, false, kHostWeightCacheHint>(
                                     map_w13, &shared_storage.full_barriers[stage_idx],
                                     reinterpret_cast<routed_dtype_t*>(b_dst), k_idx, n_idx, 2);
                             } else {
-                                tma::copy<BLOCK_K, LOAD_BLOCK_N, BLOCK_K / 2, routed_dtype_t, false, kWeightCacheHint>(
+                                tma::copy<ROUTED_STAGE_K, LOAD_BLOCK_N, ROUTED_STAGE_K / 2, routed_dtype_t, false, kWeightCacheHint>(
                                     map_w13, &shared_storage.full_barriers[stage_idx],
                                     reinterpret_cast<routed_dtype_t*>(b_dst), k_idx, n_idx, 2);
                             }
@@ -803,6 +808,36 @@ sm100_nvfp4_mega_impl(void* y,
                                 map_s2, full, hint, sf_dst, 0, 0, 0, sf_k_chunk, sf_row_block);
                         }
                     }
+#else
+                    // (measurement switch: two requests of 64 bytes per row, as the trunk loads them)
+                    #pragma unroll
+                    for (uint32_t r = 0; r < kNumRoutedTilesPerStage; ++ r) {
+                        const uint32_t k_idx = k_block_idx * ROUTED_STAGE_K + r * BLOCK_K;
+                        auto* b_dst = shared_storage.smem_b[stage_idx] + r * kRoutedBBytes;
+                        auto* sf_dst = shared_storage.smem_sfb[stage_idx] + r * SF_BLOCK_N * (BLOCK_K / 64);
+                        const uint32_t sf_k_chunk = k_idx / 64;
+                        const uint32_t sf_row_block = n_idx / 128;
+                        const uint64_t hint = is_host ? kHostWeightCacheHint : kWeightCacheHint;
+                        if (is_l1) {
+                            if (is_host and kHostWeightCacheHint != kWeightCacheHint) {
+                                tma::copy<BLOCK_K, LOAD_BLOCK_N, BLOCK_K / 2, routed_dtype_t, false, kHostWeightCacheHint>(
+                                    map_w13, &shared_storage.full_barriers[stage_idx],
+                                    reinterpret_cast<routed_dtype_t*>(b_dst), k_idx, n_idx, 2);
+                            } else {
+                                tma::copy<BLOCK_K, LOAD_BLOCK_N, BLOCK_K / 2, routed_dtype_t, false, kWeightCacheHint>(
+                                    map_w13, &shared_storage.full_barriers[stage_idx],
+                                    reinterpret_cast<routed_dtype_t*>(b_dst), k_idx, n_idx, 2);
+                            }
+                            cute::SM100_TMA_2SM_LOAD_3D::copy(
+                                map_s13, full, hint, sf_dst, 0, sf_k_chunk, sf_row_block);
+                        } else {
+                            cute::SM100_TMA_2SM_LOAD_4D::copy(
+                                map_w2, full, hint, b_dst, k_idx / 2, 0, 0, n_idx / 32);
+                            cute::SM100_TMA_2SM_LOAD_5D::copy(
+                                map_s2, full, hint, sf_dst, 0, 0, 0, sf_k_chunk, sf_row_block);
+                        }
+                    }
+#endif
                     if (is_leader_cta) {
                         shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(
                             (kRoutedBBytes + kRoutedSFBBytes) * 2 * kNumRoutedTilesPerStage);
@@ -829,8 +864,14 @@ sm100_nvfp4_mega_impl(void* y,
 
             auto routed_a_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_M, BLOCK_K, BLOCK_K / 2>(
                 reinterpret_cast<routed_dtype_t*>(shared_storage.smem_a[0]), 0, 0);
+#ifndef INK2_MEGA_NARROW_WEIGHTS
+            // (the weights of a stage: one tile of 128 rows x 128 bytes under a 128-byte swizzle)
+            auto routed_b_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_N, ROUTED_STAGE_K, ROUTED_STAGE_K / 2>(
+                reinterpret_cast<routed_dtype_t*>(shared_storage.smem_b[0]), 0, 0);
+#else
             auto routed_b_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_N, BLOCK_K, BLOCK_K / 2>(
                 reinterpret_cast<routed_dtype_t*>(shared_storage.smem_b[0]), 0, 0);
+#endif
             const uint32_t routed_a_desc_lo = routed_a_desc.lo;
             const uint32_t routed_b_desc_lo = routed_b_desc.lo;
 
@@ -898,8 +939,12 @@ sm100_nvfp4_mega_impl(void* y,
                             }
                             routed_a_desc.lo = routed_a_desc_lo + stage_idx * sizeof(SharedStorage::smem_a[0]) / 16 +
                                 (k / kNumKPerTile) * (kRoutedABytes / 16) + (k % kNumKPerTile) * 2;
+#ifndef INK2_MEGA_NARROW_WEIGHTS
+                            routed_b_desc.lo = routed_b_desc_lo + stage_idx * sizeof(SharedStorage::smem_b[0]) / 16 + k * 2;
+#else
                             routed_b_desc.lo = routed_b_desc_lo + stage_idx * sizeof(SharedStorage::smem_b[0]) / 16 +
                                 (k / kNumKPerTile) * (kRoutedBBytes / 16) + (k % kNumKPerTile) * 2;
+#endif
                             ptx::SM100_MMA_NVF4_2x1SM_SS::fma(
                                 routed_b_desc, routed_a_desc, accum_stage_idx * UMMA_N,
                                 k_block_idx > 0 or k > 0,

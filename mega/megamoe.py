@@ -150,7 +150,7 @@ _FP4 = cu.CUtensorMapDataType.CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN8B
 _U8 = cu.CUtensorMapDataType.CU_TENSOR_MAP_DATA_TYPE_UINT8
 _U32 = cu.CUtensorMapDataType.CU_TENSOR_MAP_DATA_TYPE_UINT32
 _SW = {0: cu.CUtensorMapSwizzle.CU_TENSOR_MAP_SWIZZLE_NONE, 32: cu.CUtensorMapSwizzle.CU_TENSOR_MAP_SWIZZLE_32B,
-       64: cu.CUtensorMapSwizzle.CU_TENSOR_MAP_SWIZZLE_64B}
+       64: cu.CUtensorMapSwizzle.CU_TENSOR_MAP_SWIZZLE_64B, 128: cu.CUtensorMapSwizzle.CU_TENSOR_MAP_SWIZZLE_128B}
 
 
 def _dense(t, shape, itemsize=1):
@@ -180,6 +180,9 @@ class Kernel:
         self.max_tokens = max_tokens
         assert max_tiles * block_m >= max_tokens * topk, "every pick must fit a tile"
         self.block_k, self.block_n = 128, 128
+        # inputs per request of the weights' loads: a pipeline stage's 256 as 128 bytes per row
+        # (-DINK2_MEGA_NARROW_WEIGHTS: the trunk's 128 inputs, 64 bytes per row, for measurements)
+        self.weight_k = 128 if "-DINK2_MEGA_NARROW_WEIGHTS" in extra else 256
         self.store_block_m = 8 if block_m <= 16 else 16
         self.act_fma_cols = act_fma_cols
         with torch.cuda.device(self.device):
@@ -291,21 +294,22 @@ class Weights:
         H, I, E = k.H, k.I, w13.shape[0]
         assert w2_amax.dtype == torch.float32 and w2_amax.is_contiguous() and w2_amax.numel() >= E
         assert w2_den.dtype == torch.float32 and w2_den.numel() >= 1
+        wk = k.weight_k                   # inputs per request: 128 (64 bytes per row) or 256 (128 bytes per row)
         with torch.cuda.device(k.device):
-            # gate / up rows as stored: 64-byte tiles of 128 rows
-            m_w13 = _tensor_map(_FP4, _dense(w13, (E, 2 * I, H // 2)), (H, E * 2 * I), (H // 2,), (k.block_k, k.block_n),
-                                _SW[64], promotion)
+            # gate / up rows as stored: tiles of 128 rows
+            m_w13 = _tensor_map(_FP4, _dense(w13, (E, 2 * I, H // 2)), (H, E * 2 * I), (H // 2,), (wk, k.block_n),
+                                _SW[wk // 2], promotion)
             # block scales [row block][K chunk][128 words]
             m_s13 = _tensor_map(_U32, _dense(s13, (E, 2 * I, H // 16)), (128, H // 64, E * 2 * I // 128),
-                                (512, H // 64 * 512), (128, k.block_k // 64, 1), _SW[0], promotion)
+                                (512, H // 64 * 512), (128, wk // 64, 1), _SW[0], promotion)
             # down rows: each block of 32 stored rows is walked in the original row order (stored row 8 b + a holds
             # row 4 a + b: dimension 1 is b with a stride of 8 rows, dimension 2 is a with a stride of one row)
             kb = I // 2
             m_w2 = _tensor_map(_U8, _dense(w2, (E, H, kb)), (kb, 4, 8, E * H // 32), (8 * kb, kb, 32 * kb),
-                               (k.block_k // 2, 4, 8, 4), _SW[64], promotion)
+                               (wk // 2, 4, 8, 4), _SW[wk // 2], promotion)
             # their scales: word (32-row group d0, b, a) of a 128-row atom -> the atom in original row order
             m_s2 = _tensor_map(_U32, _dense(s2, (E, H, I // 16)), (4, 4, 8, I // 64, E * H // 128),
-                               (128, 16, 512, I // 64 * 512), (4, 4, 8, k.block_k // 64, 1), _SW[0], promotion)
+                               (128, 16, 512, I // 64 * 512), (4, 4, 8, wk // 64, 1), _SW[0], promotion)
         return m_w13, m_s13, m_w2, m_s2
 
 
