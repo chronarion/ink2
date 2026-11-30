@@ -90,8 +90,11 @@ class MegaArgs(ctypes.Structure):
                                                "row_scale", "gammas", "row_pick", "src2dst", "w2_amax", "w2_amax_host",
                                                "w2_den", "w2_den_host", "act", "act_bmax", "row_scale2", "l2_acts",
                                                "l2_sf", "down", "extra", "extra_done")]
-    _fields_ += [("num_tokens", ctypes.c_uint32), ("lane_clusters", ctypes.c_uint32), ("stamps", ctypes.c_void_p),
-                 ("tap_gu", ctypes.c_void_p)]
+    _fields_ += [("num_tokens", ctypes.c_uint32), ("lane_clusters", ctypes.c_uint32), ("flags", ctypes.c_uint32),
+                 ("reserved", ctypes.c_uint32), ("stamps", ctypes.c_void_p), ("tap_gu", ctypes.c_void_p)]
+
+
+STEAL = 1        # MegaArgs.flags: clusters without GPU-memory work left help with the host tiles
 
 
 def deep_gemm_include():
@@ -196,13 +199,14 @@ class Kernel:
     def _stream(self):
         return cu.CUstream(torch.cuda.current_stream(self.device).cuda_stream)
 
-    def launch(self, weights, layout, ws, y, tokens, extra=None, extra_done=None, lane=4, pdl=True, stamps=None,
-               tap=None):
+    def launch(self, weights, layout, ws, y, tokens, extra=None, extra_done=None, lane=4, steal=False, pdl=True,
+               stamps=None, tap=None):
         """y bf16 [>= tokens, H] <- each token's sum of its rows (+ extra fp32 [>= tokens, H]). Returns immediately
         (stream order). extra_done: uint32 word (host memory) that another device sets once `extra` is complete (zeroed
         before the call, by the routing kernel); lane: clusters that take the host tiles; stamps: int64 [SMs, 32] for a
         build with -DINK2_MEGA_STAMPS, zeroed by the caller; tap: bf16 [rows, 2 I] for a build with -DINK2_MEGA_TAP (the
-        gate / up outputs)"""
+        gate / up outputs); steal: clusters that have no GPU-memory work left help with the host tiles, once their own
+        tasks are done"""
         assert y.dtype == torch.bfloat16 and y.is_contiguous() and y.shape[1] == self.H and y.shape[0] >= tokens
         assert y.data_ptr() % 16 == 0
         assert tokens <= self.max_tokens and tokens * self.topk <= layout.src2dst.numel()
@@ -221,7 +225,8 @@ class Kernel:
             act_bmax=ws.act_bmax.data_ptr(), row_scale2=ws.row_scale2.data_ptr(), l2_acts=ws.l2_acts.data_ptr(),
             l2_sf=ws.l2_sf.data_ptr(), down=ws.down.data_ptr(), extra=None if extra is None else extra.data_ptr(),
             extra_done=None if extra_done is None else extra_done.data_ptr(), num_tokens=tokens, lane_clusters=lane,
-            stamps=None if stamps is None else stamps.data_ptr(), tap_gu=None if tap is None else tap.data_ptr())
+            flags=STEAL if steal else 0, reserved=0, stamps=None if stamps is None else stamps.data_ptr(),
+            tap_gu=None if tap is None else tap.data_ptr())
         y_ptr = ctypes.c_void_p(y.data_ptr())
         maps = [layout.map_values, layout.map_scales, weights.map_w13, weights.map_s13, ws.map_l2_acts, ws.map_l2_sf,
                 weights.map_w2, weights.map_s2, weights.map_w13_host, weights.map_s13_host, weights.map_w2_host,

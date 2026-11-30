@@ -106,6 +106,10 @@ struct MegaArgs {
     uint32_t num_tokens;
     // Clusters that take the host tiles (the last ones of the grid) when a call has any
     uint32_t lane_clusters;
+    // Bit 0: a cluster that has no work left on the tiles in GPU memory helps with what is left of the host tiles,
+    // once its own tasks are done (kMegaSteal)
+    uint32_t flags;
+    uint32_t reserved;
     // Diagnosis only: 32 clock values per CTA (builds with INK2_MEGA_STAMPS), the bf16 gate / up outputs [rows][2 I]
     // with gate_i at column 2 i and up_i at 2 i + 1 (builds with INK2_MEGA_TAP); null when unused
     uint64_t* stamps;
@@ -122,6 +126,8 @@ struct MegaArgs {
 #endif
 
 enum class BlockPhase : uint32_t { None = 0, Linear1 = 1, Linear2 = 2 };
+
+constexpr uint32_t kMegaSteal = 1;
 
 struct alignas(16) TaskInfo {
     BlockPhase block_phase;
@@ -253,6 +259,14 @@ struct TaskQueue {
 
     CUTLASS_DEVICE void wait_empty() {
         empty_barriers[stage_idx].wait(phase ^ 1);
+    }
+
+    // Both slots released: every task published so far has had its accumulator handed to the epilogue (the slot
+    // published last is the other one; its release completes that barrier's phase `phase` if the current slot is 1,
+    // else `phase ^ 1`). Before any publication, this returns at once
+    CUTLASS_DEVICE void wait_drained() {
+        wait_empty();
+        empty_barriers[stage_idx ^ 1].wait(stage_idx == 1 ? phase : phase ^ 1);
     }
 
     CUTLASS_DEVICE void publish(const TaskInfo& task_info, const uint32_t& lane_idx) {
@@ -918,8 +932,16 @@ sm100_nvfp4_mega_impl(void* y,
                 return not kStaticFirstWave ? 0u : ph == 0 ? lane : ph == 2 ? num_hbm_clusters : 0u;
             };
             const uint32_t static_task = is_lane ? cluster_idx - num_hbm_clusters : cluster_idx;
-            uint32_t phase = is_lane ? 0u : 2u;
-            bool first = kStaticFirstWave;
+            // The phases in this cluster's order: the lane takes host tasks first, then joins the tiles in GPU memory;
+            // the other clusters take the tiles in GPU memory, and with kMegaSteal then help with what is left of the
+            // host tiles. They claim a host task only once their own tasks are done: a claimed task waits in the
+            // cluster's queue behind its earlier ones, and a host task claimed behind a GEMM 2 task that waits for
+            // a hand-over would hold up the host tiles instead of speeding them up
+            const bool steal = (args.flags & kMegaSteal) != 0 and num_host_tiles > 0;
+            const uint32_t num_steps = is_lane ? 4u : (steal ? 4u : 2u);
+            const auto phase_of = [&](const uint32_t& step) { return is_lane ? step : (step + 2u) & 3u; };
+            uint32_t step = 0, phase = phase_of(0);
+            bool first = kStaticFirstWave, drained = is_lane;
             const auto claim = [&](uint32_t* count_ptr) {
                 uint32_t result = 0;
                 if (cute::elect_one_sync())
@@ -931,12 +953,19 @@ sm100_nvfp4_mega_impl(void* y,
 
                 uint32_t task_idx = 0;
                 bool found = false;
-                while (not found and phase < 4) {
-                    task_idx = first ? static_task : claim(counter(phase)) + static_offset(phase);
+                while (not found and step < num_steps) {
+                    phase = phase_of(step);
+                    if (num_tasks(phase) > 0) {             // (a phase without tasks costs no claim)
+                        if (phase < 2 and not drained) {
+                            queue.wait_drained();
+                            drained = true;
+                        }
+                        task_idx = first ? static_task : claim(counter(phase)) + static_offset(phase);
+                        found = task_idx < num_tasks(phase);
+                    }
                     first = false;
-                    found = task_idx < num_tasks(phase);
                     if (not found)
-                        ++ phase;
+                        ++ step;
                 }
                 if (not found)
                     break;

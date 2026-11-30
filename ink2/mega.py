@@ -27,6 +27,7 @@ cache does not change; without staging they are allocated at vLLM's first forwar
 
   INK2_MEGA (0)           1: on (needs INK2_ROUTE5=1)
   INK2_MEGA_LANE (4)      clusters that read the Grace tail
+  INK2_MEGA_STEAL (0)     1: the other clusters help with the Grace tail once they have nothing else to do
   INK2_MEGA_BUILD         where the kernel is cached (/root/.cache/vllm/mega)
 """
 import importlib.util
@@ -37,6 +38,8 @@ import torch
 
 ENABLE = os.environ.get("INK2_MEGA", "0") == "1"
 LANE = int(os.environ.get("INK2_MEGA_LANE", "4"))
+# INK2_MEGA_STEAL=1: clusters with no GPU-memory work left help with the call's host tiles once their own tasks are done
+STEAL = os.environ.get("INK2_MEGA_STEAL", "0") == "1"
 BUILD = os.environ.get("INK2_MEGA_BUILD", "/root/.cache/vllm/mega")
 MAX_TOKENS = 32
 _LOG = lambda m: sys.stderr.write(f"INK2_MEGA {m}\n")
@@ -120,7 +123,7 @@ class LayerMega:
 
     def launch(self, y, tokens, extra=None, extra_done=None):
         lay, ws = buffers(y.device)
-        self.k.launch(self.w, lay, ws, y, tokens, extra=extra, extra_done=extra_done, lane=LANE)
+        self.k.launch(self.w, lay, ws, y, tokens, extra=extra, extra_done=extra_done, lane=LANE, steal=STEAL)
 
 
 def done_word(index, devices):
