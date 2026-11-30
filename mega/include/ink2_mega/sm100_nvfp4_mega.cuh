@@ -1350,26 +1350,32 @@ sm100_nvfp4_mega_impl(void* y,
             const uint32_t col = chunk_idx * Config::kCombineCols + lane_idx * 8;
 
             // What the GEMMs do not write is read at once: each lane < top-k holds one slot's layout row, every lane
-            // its eight columns of the partial
+            // its eight columns of the partial if it is there already. A partial written by another device is read
+            // only once its done word is seen set (then at system scope); if it is not set yet, the slots are summed
+            // first and the warp waits for the word afterwards, so only the partial's add and the store remain
+            // behind the other device
             const int stored_row = lane_idx < kNumTopk ? args.src2dst[token_idx * kNumTopk + lane_idx] : -1;
-            float ev[8];
-            if (args.extra != nullptr) {
-                const float* e = args.extra + static_cast<uint64_t>(token_idx) * kHidden + col;
+            const auto load_extra = [&](float* ev) {
+                const float* extra_src = args.extra + static_cast<uint64_t>(token_idx) * kHidden + col;
                 float4 e0, e1;
                 if (args.extra_done != nullptr) {
-                    // The partial is written by another device: wait for its done word (a bounded wait: a partial
-                    // that never arrives is a fault, never a silent drop), then read it at system scope
-                    if (not extra_ready) {
-                        spin_until([&]() { return __all_sync(0xffffffff, ld_acquire_sys(args.extra_done) != 0u); });
-                        extra_ready = true;
-                    }
-                    e0 = ld_relaxed_sys_f4(e);
-                    e1 = ld_relaxed_sys_f4(e + 4);
+                    e0 = ld_relaxed_sys_f4(extra_src);
+                    e1 = ld_relaxed_sys_f4(extra_src + 4);
                 } else {
-                    e0 = reinterpret_cast<const float4*>(e)[0];
-                    e1 = reinterpret_cast<const float4*>(e)[1];
+                    e0 = reinterpret_cast<const float4*>(extra_src)[0];
+                    e1 = reinterpret_cast<const float4*>(extra_src)[1];
                 }
                 ev[0] = e0.x, ev[1] = e0.y, ev[2] = e0.z, ev[3] = e0.w, ev[4] = e1.x, ev[5] = e1.y, ev[6] = e1.z, ev[7] = e1.w;
+            };
+            float ev[8];
+            bool have_extra = false;
+            if (args.extra != nullptr) {
+                if (not extra_ready)        // one look at the word (it is usually set already when the GPU is last)
+                    extra_ready = __all_sync(0xffffffff, ld_acquire_sys(args.extra_done) != 0u);
+                if (extra_ready) {
+                    load_extra(ev);
+                    have_extra = true;
+                }
             }
 
             // Wait until GEMM 2 has written these columns of every row of the token
@@ -1406,6 +1412,13 @@ sm100_nvfp4_mega_impl(void* y,
                 }
             }
             if (args.extra != nullptr) {
+                if (not have_extra) {
+                    // The other device's done word (a bounded wait: a partial that never arrives is a fault, never a
+                    // silent drop)
+                    spin_until([&]() { return __all_sync(0xffffffff, ld_acquire_sys(args.extra_done) != 0u); });
+                    extra_ready = true;
+                    load_extra(ev);
+                }
                 #pragma unroll
                 for (uint32_t v = 0; v < 8; ++ v)
                     acc[v] = __fadd_rn(acc[v], ev[v]);
