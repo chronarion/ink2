@@ -174,5 +174,47 @@ __device__ __forceinline__ void quantize_block(const float (&x)[16], const RowQu
     scale_byte = e4m3_byte(four ? s4 : s6);
 }
 
+// ---- the MXFP8 quantization of 32 values (the image's ops/mxfp8.py _mxfp8_block) ------------------------------------------
+// The layers with MXFP8 experts (40-47 of the official checkpoint) quantize the activation per 32 columns: e4m3 values
+// under a power-of-two scale, the smallest one that is >= max |x| * fl(1/448). There is no row scale and no second
+// candidate, and the image's machine code for it holds no fused pair (a product, a clamp and a conversion per value), so
+// the operations below are the image's PTX instructions one for one.
+
+// What the 32 values of a block share: the exponent byte of its scale (ue8m0: the scale is 2^(e - 127); 0 for a block
+// of zeros) and the factor its values are multiplied with (the scale's reciprocal)
+struct Mx8Scale {
+    uint32_t exponent;
+    float inverse;
+};
+
+__device__ __forceinline__ Mx8Scale mx8_scale(float amax) {
+    const float raw = __fmul_rn(amax, __uint_as_float(0x3B124925u));           // amax * fl(1/448)
+    const float min_scale = __uint_as_float(0x00400000u);                      // 2^-127
+    // raw rounded up to a power of two: its exponent field after the carry of a nonzero mantissa
+    uint32_t ex = ((__float_as_uint(raw) + 0x007FFFFFu) >> 23) & 0xffu;
+    ex = raw <= min_scale ? 0u : (ex < 254u ? ex : 254u);
+    const bool nan = raw != raw;
+    if (nan)
+        ex = 255u;
+    const float scale = fmaxf(__uint_as_float(ex << 23), min_scale);
+    float inverse;
+    asm("rcp.rn.ftz.f32 %0, %1;" : "=f"(inverse) : "f"(scale));
+    if (ex == 0u)
+        inverse = __uint_as_float(0x7F000000u);                                // 2^127
+    if (nan)
+        inverse = 0.0f;
+    return {ex, inverse};
+}
+
+// The e4m3 bytes of two values of a block (lo in the low byte): the product with the block's factor, clamped to
+// [-448, 448] (a NaN product becomes -448, as the image's max / min pair makes it), rounded to nearest even
+__device__ __forceinline__ uint32_t mx8_pair(float lo, float hi, float inverse) {
+    uint32_t r;
+    asm("{ .reg .f32 a, b; .reg .b16 q; mul.rn.f32 a, %3, %1; mul.rn.f32 b, %3, %2; "
+        "max.f32 a, a, 0fC3E00000; max.f32 b, b, 0fC3E00000; min.NaN.f32 a, a, 0f43E00000; min.NaN.f32 b, b, 0f43E00000; "
+        "cvt.rn.satfinite.e4m3x2.f32 q, b, a; cvt.u32.u16 %0, q; }" : "=r"(r) : "f"(lo), "f"(hi), "f"(inverse));
+    return r;
+}
+
 } // namespace exact
 } // namespace ink2_mega

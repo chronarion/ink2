@@ -34,4 +34,10 @@ that a routing kernel wrote and expert weights in the TRT-LLM layout; the SwiGLU
 scale and the weighted combine are replaced by Inkling 2 Small's activation, its NVFP4 quantization stage and a
 combine in slot order (include/ink2_mega/exact.cuh, not derived from DeepGEMM). The header's first comment lists the
 changes in detail.
-The kernel is built against the DeepGEMM, CUTLASS and CuTe headers of the serving image; none of them is copied here.
+include/ink2_mega/sm100_mxfp8_mega.cuh (the kernel for layers with MXFP8 experts) is derived the same way: its
+structure is that of sm100_nvfp4_mega.cuh above, and its tensor-core loop (one block-scaled MMA per 32 inputs, four per
+128-input tile with the tile's scales) is that of include/deep_gemm/impls/sm100_fp8_fp4_mega_moe.cuh of the
+vllm-project/DeepGEMM fork with FP8 weights. Changes beyond those listed above: the weights are read in the TRT-LLM
+layout, and the SwiGLU epilogue with its FP8 requantization is replaced by Inkling 2 Small's activation and its MXFP8
+quantization (include/ink2_mega/exact.cuh).
+The kernels are built against the DeepGEMM, CUTLASS and CuTe headers of the serving image; none of them is copied here.
