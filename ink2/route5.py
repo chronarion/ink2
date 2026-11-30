@@ -217,9 +217,9 @@ class NoBand:
 
 
 def route5_mega(x, gate, hot, tail, band, is_padding, lay, write_x=True, count_band=None, count_parts=None, done=None):
-    """megakernel mode (INK2_MEGA, NVFP4 layers): the same routing, weights and quantized rows as route5(), and the
-    band slot as route5() writes it, but the hot part's and the tail's rows go into the megakernel's layout `lay`
-    (mega/megamoe.py Layout: tiles of 16 rows, the hot part's first, block scales with one 128-row atom per tile); the
+    """megakernel mode (INK2_MEGA): the same routing, weights and quantized rows as route5(), and the band slot as
+    route5() writes it, but the hot part's and the tail's rows go into the megakernel's layout `lay` (mega/megamoe.py
+    Layout of the layer's format: tiles of 16 rows, the hot part's first, block scales with one 128-row atom per tile); the
     kernel also zeroes the megakernel's counters and the call's tile words, counts the hot and tail rows per position
     into count_parts (int64 [E], what combine2 counts otherwise) and zeroes the band's done word `done` (host memory)
     before the band can start. band: the layer's band, or NoBand. Returns nothing: everything is in `lay`."""
@@ -230,10 +230,10 @@ def route5_mega(x, gate, hot, tail, band, is_padding, lay, write_x=True, count_b
     assert is_padding is None or (is_padding.shape == (tokens,) and is_padding.dtype == torch.bool)
     experts, topk = gate.weight.shape[0], gate.topk
     assert (experts, hidden, topk) == (384, 4608, 8), "the kernel is built for 384 experts, 4,608 inputs and 8 picks"
-    assert hot.nvfp4 and tail.nvfp4, "the megakernel takes NVFP4 layers"
+    assert hot.nvfp4 == tail.nvfp4 == lay.k.nvfp4, "the layout is another format's"
     assert lay.k.block_m == 16 and lay.k.max_tiles * 16 >= tokens * topk and lay.src2dst.numel() >= tokens * topk
     b4 = getattr(band, "q_g", None) is not None      # the exact band: its slot takes the quantized row
-    assert not b4 or (band.nvfp4 and tokens <= band.max_tokens)
+    assert not b4 or (band.nvfp4 == hot.nvfp4 and tokens <= band.max_tokens)
     assert count_band is None or (b4 and count_band.dtype == torch.int64 and count_band.is_contiguous())
     assert count_parts is None or (count_parts.dtype == torch.int64 and count_parts.is_contiguous())
     assert hot.start == 0 and hot.n == band.H and tail.start == band.H + band.W and tail.start + tail.n == experts
@@ -245,7 +245,7 @@ def route5_mega(x, gate, hot, tail, band, is_padding, lay, write_x=True, count_b
         lo = int(part.start)
         return _Part(wamax=_ptr(amax), wden=_ptr(den), lo=lo, hi=lo + int(part.n), mc=0, unused=0)
 
-    m = _Mega(qval=lay.values.data_ptr(), qsca=lay.scales.data_ptr(), qrow=lay.row_scale.data_ptr(),
+    m = _Mega(qval=lay.values.data_ptr(), qsca=lay.scales.data_ptr(), qrow=_ptr(lay.row_scale),
               gammas=lay.gammas.data_ptr(), row_pick=lay.row_pick.data_ptr(), src2dst=lay.src2dst.data_ptr(),
               tile_expert=lay.tile_expert.data_ptr(), tile_end=lay.tile_end.data_ptr(),
               num_tiles=lay.num_tiles.data_ptr(), task_counts=lay.task_counts.data_ptr(),
@@ -255,8 +255,8 @@ def route5_mega(x, gate, hot, tail, band, is_padding, lay, write_x=True, count_b
         scratch=k.scratch.data_ptr(), a=bounds(hot), c=bounds(tail),
         xb=None if (b4 or band.x_g is None) else band.x_g.data_ptr(), idsb=band.ids_g.data_ptr(),
         gamb=band.gam_g.data_ptr(), qvalb=band.q_g.data_ptr() if b4 else None,
-        qscab=band.s_g.data_ptr() if b4 else None, qrowb=band.a_g.data_ptr() if b4 else None, accb=_ptr(count_band),
-        band_lo=band.H, band_hi=band.H + band.W, T=tokens, tile=16, route_scale=float(gate.route_scale), flags=flags,
-        m=m)
-    k.launch(args, True)
+        qscab=band.s_g.data_ptr() if b4 else None, qrowb=band.a_g.data_ptr() if (b4 and hot.nvfp4) else None,
+        accb=_ptr(count_band), band_lo=band.H, band_hi=band.H + band.W, T=tokens, tile=16,
+        route_scale=float(gate.route_scale), flags=flags, m=m)
+    k.launch(args, hot.nvfp4)
 
