@@ -92,9 +92,9 @@ _ROUTE3 = os.environ.get("INK2_ROUTE3", "1") == "1"
 # INK2_ROUTE5=1 (default 0): the same call through one compact CUDA kernel instead (ink2/route5.py, mega/route5.cu):
 # route3's outputs byte for byte, on a shorter path
 _ROUTE5 = os.environ.get("INK2_ROUTE5", "0") == "1"
-# INK2_MEGA=1 (default 0; needs INK2_ROUTE5=1): decode calls of up to 32 rows of the NVFP4 layers run route5 in
-# megakernel mode, then the exact NVFP4 megakernel (ink2/mega.py): one launch instead of the two parts' GEMM chains
-# and the combine, the Grace tail on a lane of its own; the same bits
+# INK2_MEGA=1 (default 0; needs INK2_ROUTE5=1): decode calls of up to 32 rows run route5 in megakernel mode, then the
+# exact megakernel of the layer's format (ink2/mega.py): one launch instead of the two parts' GEMM chains and the
+# combine, the Grace tail on a lane of its own; the same bits. INK2_MEGA_MXFP8=0: NVFP4 layers only
 _MEGA = os.environ.get("INK2_MEGA", "0") == "1"
 
 
@@ -323,7 +323,8 @@ class SplitExperts(nn.Module):
                 _r5.setup(dev)
         # INK2_MEGA: the layer's tensor maps for the megakernel (built and loaded now, as route5's kernel)
         self.mega = None
-        if _MEGA and self.nvfp4 and 0 < H < E:
+        from ink2 import mega as _mega0
+        if _MEGA and (self.nvfp4 or _mega0.MXFP8) and 0 < H < E:
             from ink2 import band as _band0, graceband as _gb1
             if not (_ROUTE5 and _ROUTE3) or _gb1.ENABLE or (W and not _band0.OFFICIAL and _band0.EARLY):
                 raise RuntimeError("INK2_MEGA=1 needs INK2_ROUTE5=1 and INK2_ROUTE3=1, and neither INK2_GRACE nor "
@@ -498,7 +499,7 @@ class SplitMoE(nn.Module):
             # the megakernel's buffers, once per GPU, at vLLM's first forward (after the staging path has set up its
             # workspace, which they share)
             from ink2 import mega as _mega
-            _mega.buffers(x.device)
+            _mega.buffers(x.device, ex.nvfp4)
         return out
 
     @staticmethod
@@ -508,7 +509,7 @@ class SplitMoE(nn.Module):
         return min(_mega.MAX_TOKENS, _r3.MAX_TOKENS)
 
     def _forward_mega(self, x, is_padding, band=None):
-        """INK2_MEGA, a decode-sized call of an NVFP4 layer: route5 in megakernel mode (the layout of the hot part and
+        """INK2_MEGA, a decode-sized call: route5 in megakernel mode (the layout of the hot part and
         of the part in host memory, the band's slot as before), then the megakernel; with a band, the RTX computes its
         part meanwhile and sets the slot's done word after its partial, which the megakernel's combine waits for"""
         ex, T = self.experts, x.shape[0]
@@ -516,7 +517,7 @@ class SplitMoE(nn.Module):
         from ink2 import mega as _mega
         from ink2 import route5 as _r5
         main = torch.cuda.current_stream()
-        lay, _ = _mega.buffers(x.device)
+        lay, _ = _mega.buffers(x.device, ex.nvfp4)
         acc = self._count_acc if (self._count_acc is not None and T <= _COUNT_MAX) else None
         out = torch.empty((T, x.shape[1]), dtype=x.dtype, device=x.device)
         if band is None:
