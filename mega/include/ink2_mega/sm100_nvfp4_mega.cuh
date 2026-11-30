@@ -1,10 +1,10 @@
-// A stripped NVFP4 MoE megakernel for one GPU (SM100 family): GEMM 1 (gate / up), activation with its re-quantization,
-// GEMM 2 (down) and the weighted sum of each token's rows in one persistent launch.
+// An NVFP4 MoE megakernel for one GPU (SM100 family) with the exact numerics of Inkling 2 Small's serving path:
+// GEMM 1 (gate / up), the activation, its NVFP4 quantization, GEMM 2 (down) and each token's sum of its rows in one
+// persistent launch, bit for bit what the TRT-LLM batched GEMMs, the image's activation kernel and the combine compute.
 //
 // Derived from DeepGEMM (MIT, Copyright (c) 2025 DeepSeek; see LICENSE.DeepGEMM at the top of the mega directory):
 //   - trunk: include/deep_gemm/impls/sm100_nvfp4_mega_moe.cuh of the vllm-project/DeepGEMM fork (the routed NVFP4 path:
-//     two BLOCK_K tiles per pipeline stage, 2-CTA block-scaled MMA, the SwiGLU epilogue with a static activation scale,
-//     the weighted combine);
+//     two BLOCK_K tiles per pipeline stage, 2-CTA block-scaled MMA, persistent task queue, TMEM epilogues);
 //   - the TRT-LLM weight layout loads (rows shuffled in blocks of 32, block scales in the R128c4 layout) follow
 //     include/deep_gemm/impls/sm100_fp4_fp4_mega_moe.cuh of the same fork.
 // What was changed against the trunk:
@@ -15,11 +15,19 @@
 //     of BLOCK_M rows, one expert per tile (expert position and end row per tile, the number of tiles). The table's
 //     size and the number of experts are run-time values, so one compiled kernel serves every layer;
 //   - the rows are read where the routing kernel put them: quantized values [rows][K / 2 bytes] in tiles of BLOCK_M rows
-//     sorted by expert, one fp32 scale per row, block scales in the R128c4 layout with one 128-row atom per tile;
+//     sorted by expert, one fp32 output scale per row, block scales in the R128c4 layout with one 128-row atom per tile;
 //   - expert weights are read in the TRT-LLM layout the serving engine keeps them in (no second copy);
-//   - GEMM 2 writes each row's output to a row-indexed buffer; the combine finds a token's rows through the routing
-//     kernel's (token, slot) -> row map and waits per tile, on a word that counts the tile's finished blocks.
-// The arithmetic of the trunk is unchanged (the same MMA sequence, epilogue operations and summation order).
+//   - the epilogues and the combine are Inkling's (exact.cuh):
+//       GEMM 1:   gate / up = bf16(S1 * row scale); a = bf16(((softcap(g, 4) sigmoid(g)) softcap(u, 25)) gamma), stored
+//                 as bf16 rows with the max |a| of each 16-block;
+//       finalize: when all 36 blocks of a tile are done, the CTA that finished the last one quantizes the tile's rows
+//                 (row amax, the two-candidate NVFP4 rule with the image's fused error terms) into GEMM 2's operand
+//                 buffers and stores each row's output scale (amax * w2_amax) * rcp(1536 * den2);
+//       GEMM 2:   down = bf16(S2 * row scale), one row per (token, slot) in a row-indexed buffer;
+//       combine:  per token, the rows of its slots in slot order summed in fp32, then another tier's fp32 partial (the
+//                 RTX band) if given, one rounding to bf16; claimed per (token, 256 columns) by warps that have no GEMM
+//                 work left, each waiting only for the GEMM 2 blocks of those columns.
+// The MMA sequence of the trunk is unchanged (same instruction, same K order, one accumulator).
 #pragma once
 
 #include <cstdint>
@@ -41,34 +49,48 @@
 #include <deep_gemm/ptx/tma.cuh>
 #include <deep_gemm/ptx/utils.cuh>
 
+#include <ink2_mega/exact.cuh>
+
 namespace ink2_mega {
 
 using namespace deep_gemm;
 
-// What the routing kernel leaves for one call, and the kernel's own working buffers. All pointers are device memory.
+// What the routing kernel leaves for one call, the experts' scales and the kernel's own working buffers. All pointers
+// are device memory.
 struct MegaArgs {
     // Task table: tile t holds rows [t * BLOCK_M, tile_end[t]) of expert tile_expert[t]
     const int32_t* tile_expert;
     const int32_t* tile_end;
     const int32_t* num_tiles;
-    // Zeroed by the routing kernel for every call: the two claim counters (a 128-byte line apart) and one word per
-    // tile (bits 0..35: finished GEMM 1 blocks, bits 40..: number of finished GEMM 2 blocks)
+    // Zeroed by the routing kernel for every call: three claim counters a 128-byte line apart (GEMM 1 tasks, GEMM 2
+    // tasks, combine units) and two words per tile: [2 t] bits 0..35 finished GEMM 1 blocks, bit 36 the tile's
+    // activation quantized; [2 t + 1] bits 0..35 finished GEMM 2 blocks
     uint32_t* task_counts;
-    uint64_t* tile_ready;
+    uint64_t* tile_words;
     // Per layout row: output scale of GEMM 1 and routing weight; per (token, slot): layout row or -1
     const float* row_scale;
     const float* gammas;
     const int32_t* src2dst;
-    // Working set: block scales of the re-quantized activations ([K2 / 64][tiles * 128] words) and each row's output
+    // The down projection's weight scales: amax per expert position, the outer-scale denominator (one value)
+    const float* w2_amax;
+    const float* w2_den;
+    // Working set (rows are layout rows): the bf16 activation [rows][I], the max |a| per 16-block [rows][I / 16], the
+    // output scale of GEMM 2 [rows], the quantized activation [rows][I / 2] with its block scales ([I / 64][tiles * 128]
+    // words, one 128-row atom per tile), each row's output [rows][H]
+    nv_bfloat16* act;
+    float* act_bmax;
+    float* row_scale2;
+    uint8_t* l2_acts;
     uint8_t* l2_sf;
     nv_bfloat16* down;
-    // Optional per-expert factors of the two GEMM outputs
-    const float* l1_alpha;
-    const float* l2_alpha;
-    float l2_activation_scale;
+    // Another tier's fp32 partial [tokens][H], added to each token's sum before the rounding (the RTX band), or null
+    const float* extra;
     uint32_t num_tokens;
-    // Diagnosis only (builds with INK2_MEGA_STAMPS): 16 clock values per CTA, or null
+    uint32_t reserved;
+    // Diagnosis only: 16 clock values per CTA (builds with INK2_MEGA_STAMPS), the bf16 gate / up outputs [rows][2 I]
+    // with gate_i at column 2 i and up_i at 2 i + 1 (builds with INK2_MEGA_TAP); null when unused
     uint64_t* stamps;
+    nv_bfloat16* tap_gu;
 };
 
 #ifdef INK2_MEGA_STAMPS
@@ -96,8 +118,44 @@ struct alignas(16) TaskInfo {
 
 #if defined(__CUDACC__)
 
-CUTLASS_DEVICE void red_add_rel_u64(uint64_t* ptr, const uint64_t& value) {
-    asm volatile("red.release.gpu.global.add.u64 [%0], %1;" :: "l"(ptr), "l"(value) : "memory");
+// ---- memory ordering between CTAs (all with a compiler barrier) ---------------------------------------------------------
+CUTLASS_DEVICE void bar_sync(const uint32_t& barrier_idx, const uint32_t& num_threads) {
+    asm volatile("bar.sync %0, %1;" :: "r"(barrier_idx), "r"(num_threads) : "memory");
+}
+
+CUTLASS_DEVICE uint64_t ld_acquire_gpu(const uint64_t* ptr) {
+    uint64_t ret;
+    asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(ret) : "l"(ptr) : "memory");
+    return ret;
+}
+
+CUTLASS_DEVICE uint32_t ld_relaxed_gpu(const uint32_t* ptr) {
+    uint32_t ret;
+    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(ret) : "l"(ptr) : "memory");
+    return ret;
+}
+
+CUTLASS_DEVICE float ld_relaxed_gpu(const float* ptr) {
+    return __uint_as_float(ld_relaxed_gpu(reinterpret_cast<const uint32_t*>(ptr)));
+}
+
+CUTLASS_DEVICE uint64_t atom_or_acq_rel_gpu(uint64_t* ptr, const uint64_t& value) {
+    uint64_t ret;
+    asm volatile("atom.acq_rel.gpu.global.or.b64 %0, [%1], %2;" : "=l"(ret) : "l"(ptr), "l"(value) : "memory");
+    return ret;
+}
+
+CUTLASS_DEVICE void red_or_release_gpu(uint64_t* ptr, const uint64_t& value) {
+    asm volatile("red.release.gpu.global.or.b64 [%0], %1;" :: "l"(ptr), "l"(value) : "memory");
+}
+
+CUTLASS_DEVICE void fence_proxy_async_global() {
+    asm volatile("fence.proxy.async.global;" ::: "memory");
+}
+
+// 16 bytes from L2 (not through this SM's L1: the data was written by other SMs during this launch)
+CUTLASS_DEVICE uint4 ld_l2(const void* ptr) {
+    return __ldcg(reinterpret_cast<const uint4*>(ptr));
 }
 
 // Spin until `pred()` holds. A wait that never ends is a fault, not a hang: the bound is a few seconds
@@ -162,7 +220,7 @@ template <
     uint32_t kNumMaxTiles,
     uint32_t kNumPipelineStages,
     uint32_t kNumSMs,
-    bool kFastMath,
+    uint32_t kActFmaCols,
     bool kStaticFirstWave,
     uint32_t SF_BLOCK_M = 128, uint32_t SF_BLOCK_N = 128,
     uint32_t kNumNonEpilogueThreads = 128, uint32_t kNumEpilogueThreads = 256,
@@ -179,7 +237,6 @@ struct MegaConfig {
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
 
     static constexpr uint32_t kGranK = 16;
-    static constexpr uint32_t kNumUTCCPAlignedElems = 128;
     static constexpr uint32_t LAYOUT_AD_M = 128;
     static constexpr uint32_t UMMA_M = LAYOUT_AD_M * 2;
     static constexpr uint32_t UMMA_N = BLOCK_M;                 // A and B are swapped: the rows are the MMA's N side
@@ -189,38 +246,41 @@ struct MegaConfig {
     static constexpr uint32_t ROUTED_STAGE_K = BLOCK_K * kNumRoutedTilesPerStage;
     static constexpr uint32_t kSwizzleCDMode = 128;
     static constexpr uint32_t kNumEpilogueStages = 2;
-    static constexpr uint32_t kNumTMAStoreStages = 2;
     static constexpr uint32_t kSharedMemoryAlignment = 1024;
     static constexpr uint32_t kNumScheduleStages = 2;
     static constexpr uint32_t kNumScheduleConsumerThreads = 2 * kNumEpilogueThreads;
-    static constexpr uint32_t L1_OUT_BLOCK_N = BLOCK_N / 2;
+    static constexpr uint32_t L1_OUT_BLOCK_N = BLOCK_N / 2;     // activation channels per GEMM 1 block
     static constexpr uint32_t kNumL1BlockNs = L1_SHAPE_N / BLOCK_N;
     static constexpr uint32_t kNumL2BlockNs = L2_SHAPE_N / BLOCK_N;
     static constexpr uint32_t kNumL1Clusters = kNumL1BlockNs / 2;
     static constexpr uint32_t kNumL2Clusters = kNumL2BlockNs / 2;
-    // The tile word: one bit per finished GEMM 1 block, a count of finished GEMM 2 blocks above them
-    static constexpr uint32_t kL2DoneShift = 40;
+    static constexpr uint32_t kNumActBlocks = kIntermediateHidden / 16;    // 16-blocks of an activation row
+    // The tile words: one bit per finished GEMM 1 block and the bit of the quantized activation; one bit per GEMM 2 block
+    static constexpr uint32_t kActReadyBit = 36;
     static constexpr uint64_t kL1DoneMask = (1ull << kNumL1BlockNs) - 1;
+    // The combine works in units of (token, 256 columns): the columns of one GEMM 2 cluster task
+    static constexpr uint32_t kCombineCols = 2 * BLOCK_N;
+    static constexpr uint32_t kNumCombineChunks = kHidden / kCombineCols;
 
     // Bytes per CTA and tile that the tensor-map loads deliver
     static constexpr uint32_t kRoutedABytes = LOAD_BLOCK_M * BLOCK_K / 2, kRoutedBBytes = LOAD_BLOCK_N * BLOCK_K / 2;
     static constexpr uint32_t kRoutedSFABytes = SF_BLOCK_M * (BLOCK_K / 64) * 4, kRoutedSFBBytes = SF_BLOCK_N * (BLOCK_K / 64) * 4;
 
     struct SharedStorage {
-        union {
-            alignas(kSharedMemoryAlignment) uint8_t l1[kNumEpilogueWarpgroups][kNumTMAStoreStages][STORE_BLOCK_M * L1_OUT_BLOCK_N];
-            alignas(kSharedMemoryAlignment) nv_bfloat16 l2[kNumEpilogueWarpgroups][STORE_BLOCK_M * BLOCK_N];
-        } smem_d;
+        // GEMM 2's epilogue: a store block of bf16 rows, transposed through shared memory
+        alignas(kSharedMemoryAlignment) nv_bfloat16 smem_d[kNumEpilogueWarpgroups][STORE_BLOCK_M * BLOCK_N];
         alignas(kSharedMemoryAlignment) uint8_t smem_a[kNumPipelineStages][kRoutedABytes * kNumRoutedTilesPerStage];
         alignas(kSharedMemoryAlignment) uint8_t smem_b[kNumPipelineStages][kRoutedBBytes * kNumRoutedTilesPerStage];
         uint32_t smem_sfa[kNumPipelineStages][SF_BLOCK_M * (ROUTED_STAGE_K / 64)];
         uint32_t smem_sfb[kNumPipelineStages][SF_BLOCK_N * (ROUTED_STAGE_K / 64)];
+        // The finalize stage: each row's quantization scales, and whether this CTA quantizes the tile
+        exact::RowQuant fin_rows[BLOCK_M];
+        uint32_t fin_flag;
         TaskInfo task_infos[kNumScheduleStages];
         Barrier full_barriers[kNumPipelineStages];
         Barrier empty_barriers[kNumPipelineStages];
         Barrier tmem_full_barriers[kNumEpilogueStages];
         Barrier tmem_empty_barriers[kNumEpilogueStages];
-        Barrier combine_barriers[kNumEpilogueWarps * 2];
         Barrier task_info_full_barriers[kNumScheduleStages];
         Barrier task_info_empty_barriers[kNumScheduleStages];
         uint32_t tmem_ptr_in_smem;
@@ -239,6 +299,66 @@ struct MegaConfig {
     static constexpr uint32_t kThreads = kNumThreads;
 };
 
+// The finalize stage of one tile, run by the 256 epilogue threads of the CTA that finished the tile's last GEMM 1
+// block: (1) each row's amax from the per-block maxima, its quantization scales and GEMM 2's output scale; (2) every
+// 16-block of the rows quantized into GEMM 2's operand buffers; (3) the tile's activation bit set
+template <typename Config, uint32_t kIntermediateHidden, uint32_t BLOCK_M, uint32_t kNumEpilogueThreads,
+          uint32_t kActFmaCols, uint32_t kNumSFTokens, uint32_t kBarrierIdx>
+CUTLASS_DEVICE void finalize_tile(const MegaArgs& args, typename Config::SharedStorage& smem, const uint32_t& tile_idx,
+                                  const uint32_t& valid_m, const uint32_t& expert_idx,
+                                  const uint32_t& epilogue_warp_idx, const uint32_t& lane_idx) {
+    constexpr uint32_t kNumBlocks = Config::kNumActBlocks;
+    constexpr uint32_t kNumEpilogueWarps = kNumEpilogueThreads / 32;
+    const uint32_t m_idx = tile_idx * BLOCK_M;
+
+    // 1. Row scales (a warp per row)
+    const float rcp2 = exact::rcp_den(args.w2_den[0]);
+    const float w_amax = args.w2_amax[expert_idx];
+    for (uint32_t r = epilogue_warp_idx; r < valid_m; r += kNumEpilogueWarps) {
+        const float* bmax = args.act_bmax + static_cast<uint64_t>(m_idx + r) * kNumBlocks;
+        float amax = 0.0f;
+        for (uint32_t b = lane_idx; b < kNumBlocks; b += 32)
+            amax = fmaxf(amax, __ldcg(bmax + b));
+        #pragma unroll
+        for (uint32_t i = 16; i > 0; i >>= 1)
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, i));
+        if (lane_idx == 0) {
+            smem.fin_rows[r] = exact::row_quant(amax);
+            args.row_scale2[m_idx + r] = exact::row_scale(amax, w_amax, rcp2);
+        }
+    }
+    bar_sync(kBarrierIdx, kNumEpilogueThreads);
+
+    // 2. Every (row, 16-block) of the tile; the first kActFmaCols columns with the fused error term
+    const uint32_t thread_idx = epilogue_warp_idx * 32 + lane_idx;
+    for (uint32_t p = thread_idx; p < valid_m * kNumBlocks; p += kNumEpilogueThreads) {
+        const uint32_t r = p / kNumBlocks, b = p - r * kNumBlocks;
+        const auto* src = args.act + static_cast<uint64_t>(m_idx + r) * kIntermediateHidden + b * 16;
+        const uint4 lo = ld_l2(src), hi = ld_l2(src + 8);
+        const uint32_t words[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+        float x[16];
+        #pragma unroll
+        for (uint32_t j = 0; j < 8; ++ j) {
+            x[2 * j] = __uint_as_float(words[j] << 16);
+            x[2 * j + 1] = __uint_as_float(words[j] & 0xffff0000u);
+        }
+        const exact::RowQuant rq = smem.fin_rows[r];
+        uint32_t w0, w1, scale_byte;
+        exact::quantize_block(x, rq, b * 16 < kActFmaCols, w0, w1, scale_byte);
+        *reinterpret_cast<uint2*>(args.l2_acts + static_cast<uint64_t>(m_idx + r) * (kIntermediateHidden / 2) + b * 8) =
+            make_uint2(w0, w1);
+        // Block scale (row r, block b): byte b % 4 of the word of K chunk b / 4 at the row's place in the tile's atom
+        args.l2_sf[(static_cast<uint64_t>(b / 4) * kNumSFTokens + tile_idx * 128 + r * 4) * 4 + b % 4] =
+            static_cast<uint8_t>(scale_byte);
+    }
+
+    // 3. The tile's GEMM 2 tasks may read it (through the tensor-map unit: the async proxy)
+    fence_proxy_async_global();
+    bar_sync(kBarrierIdx, kNumEpilogueThreads);
+    if (thread_idx == 0)
+        red_or_release_gpu(args.tile_words + 2 * tile_idx, 1ull << Config::kActReadyBit);
+}
+
 template <
     uint32_t kHidden, uint32_t kIntermediateHidden,
     uint32_t kNumTopk,
@@ -247,7 +367,7 @@ template <
     uint32_t kNumMaxTiles,
     uint32_t kNumPipelineStages,
     uint32_t kNumSMs,
-    bool kFastMath,
+    uint32_t kActFmaCols,
     bool kStaticFirstWave,
     uint32_t SF_BLOCK_M = 128, uint32_t SF_BLOCK_N = 128,
     uint32_t kNumNonEpilogueThreads = 128, uint32_t kNumEpilogueThreads = 256,
@@ -267,14 +387,13 @@ sm100_nvfp4_mega_impl(void* y,
                       const __grid_constant__ cute::TmaDescriptor tensor_map_l1_acts_sf,
                       const __grid_constant__ cute::TmaDescriptor tensor_map_l1_weights,
                       const __grid_constant__ cute::TmaDescriptor tensor_map_l1_weights_sf,
-                      const __grid_constant__ cute::TmaDescriptor tensor_map_l1_output,
                       const __grid_constant__ cute::TmaDescriptor tensor_map_l2_acts,
                       const __grid_constant__ cute::TmaDescriptor tensor_map_l2_acts_sf,
                       const __grid_constant__ cute::TmaDescriptor tensor_map_l2_weights,
                       const __grid_constant__ cute::TmaDescriptor tensor_map_l2_weights_sf) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000))
     using Config = MegaConfig<kHidden, kIntermediateHidden, kNumTopk, BLOCK_M, BLOCK_N, BLOCK_K, STORE_BLOCK_M,
-                              kNumMaxTiles, kNumPipelineStages, kNumSMs, kFastMath, kStaticFirstWave>;
+                              kNumMaxTiles, kNumPipelineStages, kNumSMs, kActFmaCols, kStaticFirstWave>;
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
     using Allocator = cute::TMEM::Allocator2Sm;
     using SharedStorage = typename Config::SharedStorage;
@@ -282,18 +401,19 @@ sm100_nvfp4_mega_impl(void* y,
 
     // Template checks
     DG_STATIC_ASSERT(kNumNonEpilogueThreads == 128, "Invalid number of MMA non-epilogue threads");
-    DG_STATIC_ASSERT(kNumEpilogueThreads % 128 == 0, "Invalid number of MMA epilogue and combine threads");
+    DG_STATIC_ASSERT(kNumEpilogueThreads == 256, "Two epilogue warpgroups");
     DG_STATIC_ASSERT(BLOCK_M % 16 == 0 and BLOCK_M <= 32, "One 128-row scale atom per tile holds up to 32 rows");
     DG_STATIC_ASSERT(BLOCK_N == 128 and SF_BLOCK_M == 128 and SF_BLOCK_N == 128, "Invalid block N");
     DG_STATIC_ASSERT(BLOCK_K == 128, "The TRT-LLM layout loads below move 64-byte rows");
     DG_STATIC_ASSERT(kHidden % 256 == 0 and kIntermediateHidden % 256 == 0, "Invalid hidden sizes");
     DG_STATIC_ASSERT(kNumSMs % 2 == 0, "Number of SMs must be even for 2-CTA clusters");
-    DG_STATIC_ASSERT(Config::kNumL1BlockNs <= Config::kL2DoneShift, "The tile word has no room for the GEMM 1 bits");
+    DG_STATIC_ASSERT(Config::kNumL1BlockNs <= Config::kActReadyBit and Config::kNumL2BlockNs <= 64, "Tile words too small");
     DG_STATIC_ASSERT(L1_SHAPE_K % Config::ROUTED_STAGE_K == 0 and L2_SHAPE_K % Config::ROUTED_STAGE_K == 0, "Invalid shape");
     DG_STATIC_ASSERT(kNumPipelineStages >= 2 and kNumPipelineStages <= 32, "Invalid number of stages");
+    DG_STATIC_ASSERT(kActFmaCols % 16 == 0 and kActFmaCols <= kIntermediateHidden, "Fused columns: whole 16-blocks");
+    DG_STATIC_ASSERT(kHidden % Config::kCombineCols == 0 and Config::kCombineCols == 32 * 8, "A combine unit: 8 columns per lane");
+    DG_STATIC_ASSERT(kNumTopk <= 32u, "Top-k must fit in a single warp");
 
-    constexpr uint32_t kGranK = Config::kGranK;
-    constexpr uint32_t kNumUTCCPAlignedElems = Config::kNumUTCCPAlignedElems;
     constexpr uint32_t UMMA_M = Config::UMMA_M;
     constexpr uint32_t UMMA_N = Config::UMMA_N;
     constexpr uint32_t LOAD_BLOCK_M = Config::LOAD_BLOCK_M;
@@ -302,15 +422,13 @@ sm100_nvfp4_mega_impl(void* y,
     constexpr uint32_t ROUTED_STAGE_K = Config::ROUTED_STAGE_K;
     constexpr uint32_t kSwizzleCDMode = Config::kSwizzleCDMode;
     constexpr uint32_t kNumEpilogueStages = Config::kNumEpilogueStages;
-    constexpr uint32_t kNumTMAStoreStages = Config::kNumTMAStoreStages;
     constexpr uint32_t kNumScheduleStages = Config::kNumScheduleStages;
     constexpr uint32_t kNumScheduleConsumerThreads = Config::kNumScheduleConsumerThreads;
     constexpr uint32_t L1_OUT_BLOCK_N = Config::L1_OUT_BLOCK_N;
     constexpr uint32_t kNumL1BlockNs = Config::kNumL1BlockNs;
-    constexpr uint32_t kNumL2BlockNs = Config::kNumL2BlockNs;
     constexpr uint32_t kNumL1Clusters = Config::kNumL1Clusters;
     constexpr uint32_t kNumL2Clusters = Config::kNumL2Clusters;
-    constexpr uint32_t kL2DoneShift = Config::kL2DoneShift;
+    constexpr uint32_t kNumActBlocks = Config::kNumActBlocks;
     constexpr uint32_t kRoutedABytes = Config::kRoutedABytes, kRoutedBBytes = Config::kRoutedBBytes;
     constexpr uint32_t kRoutedSFABytes = Config::kRoutedSFABytes, kRoutedSFBBytes = Config::kRoutedSFBBytes;
     constexpr uint32_t kNumSFSubblocks = Config::kNumSFSubblocks;
@@ -333,24 +451,15 @@ sm100_nvfp4_mega_impl(void* y,
         cute::prefetch_tma_descriptor(&tensor_map_l1_acts_sf);
         cute::prefetch_tma_descriptor(&tensor_map_l1_weights);
         cute::prefetch_tma_descriptor(&tensor_map_l1_weights_sf);
-        cute::prefetch_tma_descriptor(&tensor_map_l1_output);
         cute::prefetch_tma_descriptor(&tensor_map_l2_acts);
         cute::prefetch_tma_descriptor(&tensor_map_l2_acts_sf);
         cute::prefetch_tma_descriptor(&tensor_map_l2_weights);
         cute::prefetch_tma_descriptor(&tensor_map_l2_weights_sf);
     }
 
-    // UTCCP 4x32 transpose index mapping within each 128-element group
-    const auto transform_sf_token_idx = [](const uint32_t& token_idx_in_tile) {
-        const uint32_t idx = token_idx_in_tile % BLOCK_M;
-        return token_idx_in_tile / BLOCK_M * SF_BLOCK_M +
-               (idx & ~127u) + (idx & 31u) * 4 + ((idx >> 5) & 3u);
-    };
-
     // Shared memory
     extern __shared__ __align__(Config::kSharedMemoryAlignment) uint8_t smem_buffer[];
     SharedStorage &shared_storage = *reinterpret_cast<SharedStorage*>(smem_buffer);
-    constexpr uint32_t kNumReusableSmemBytes = offsetof(SharedStorage, full_barriers);
 
     // A cluster sync is essential for 2CTA tensor memory allocation
     cute::cluster_arrive_relaxed();
@@ -372,9 +481,6 @@ sm100_nvfp4_mega_impl(void* y,
                 // Arrive only at the leader CTA
                 shared_storage.tmem_empty_barriers[i].init(2 * kNumEpilogueThreads);
             }
-            #pragma unroll
-            for (uint32_t i = 0; i < kNumEpilogueWarps * 2; ++ i)
-                shared_storage.combine_barriers[i].init(1);
             #pragma unroll
             for (uint32_t i = 0; i < kNumScheduleStages; ++ i) {
                 shared_storage.task_info_full_barriers[i].init(1);
@@ -427,18 +533,15 @@ sm100_nvfp4_mega_impl(void* y,
             const auto tensor_map_a_ptr = is_l1 ? &tensor_map_l1_acts : &tensor_map_l2_acts;
             const auto num_k_blocks = task_info.shape_k / ROUTED_STAGE_K;
             const uint32_t tile_idx = task_info.tile_idx;
-            const uint64_t* ready_ptr = args.tile_ready + tile_idx;
-            uint64_t ready_bits = 0;
+
+            if (not is_l1) {
+                // A GEMM 2 task reads the tile's quantized activation: wait until the finalize stage has written it
+                const uint64_t* word = args.tile_words + 2 * tile_idx;
+                spin_until([&]() { return (ld_acquire_gpu(word) >> Config::kActReadyBit) & 1ull; });
+                fence_proxy_async_global();
+            }
 
             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
-                if (not is_l1) {
-                    // A GEMM 2 tile needs the GEMM 1 blocks that feed its K range (two per BLOCK_K tile)
-                    constexpr uint32_t kNumL1BlockNsPerStage = ROUTED_STAGE_K / (BLOCK_N / 2);
-                    const uint64_t need = ((1ull << kNumL1BlockNsPerStage) - 1) << (k_block_idx * kNumL1BlockNsPerStage);
-                    if ((ready_bits & need) != need)
-                        spin_until([&]() { return ((ready_bits = ptx::ld_acq_gpu(ready_ptr)) & need) == need; });
-                }
-
                 // Wait consumer release
                 shared_storage.empty_barriers[stage_idx].wait(phase ^ 1);
 
@@ -485,7 +588,8 @@ sm100_nvfp4_mega_impl(void* y,
     } else if (warp_idx == 1) {
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
-        // TMA load warp for the weights with their block scales, in the TRT-LLM layout.
+        // TMA load warp for the weights with their block scales, in the TRT-LLM layout. It never waits for the other
+        // tiles: a GEMM 2 task's weights stream into the pipeline while its activation is still being quantized.
         // Every routed weight tile is read once per launch: its L2 cache lines are marked evict-first
         // (INK2_MEGA_WEIGHTS_EVICT_NORMAL: the default policy, for measurements)
 #ifdef INK2_MEGA_WEIGHTS_EVICT_NORMAL
@@ -728,15 +832,15 @@ sm100_nvfp4_mega_impl(void* y,
 
         // NOTES:
         //  - 2 warpgroups divide the whole BM into BM / 2
-        //  - 4 warps divide the whole BN into BN / 4
-        //  - BM / 2 is further divided into stored blocks, i.e. with `STORE_BLOCK_M` size
-        //  - `STORE_BLOCK_M` in further divided into `ATOM_M`
+        //  - 4 warps divide the whole BN into BN / 4 (each warp: 32 tensor-memory lanes)
+        //  - a warpgroup's rows are taken in atoms of 8: a lane holds rows 2 (lane % 4) and 2 (lane % 4) + 1 of an atom
         constexpr uint32_t WG_BLOCK_M = BLOCK_M / kNumEpilogueWarpgroups;
         constexpr uint32_t ATOM_M = 8;
         constexpr uint32_t kNumBankGroupBytes = 16u;
+        constexpr uint32_t kNumAtoms = WG_BLOCK_M / ATOM_M;
         constexpr uint32_t kNumAtomsPerStore = STORE_BLOCK_M / ATOM_M;
         DG_STATIC_ASSERT(BLOCK_M % kNumEpilogueWarpgroups == 0, "Invalid block M");
-        DG_STATIC_ASSERT(WG_BLOCK_M % STORE_BLOCK_M == 0, "Invalid warpgroup block M");
+        DG_STATIC_ASSERT(WG_BLOCK_M % STORE_BLOCK_M == 0 and WG_BLOCK_M <= 32, "Invalid warpgroup block M");
         DG_STATIC_ASSERT(STORE_BLOCK_M % ATOM_M == 0, "Invalid store block M");
 
         // Persistently schedule over blocks
@@ -760,211 +864,137 @@ sm100_nvfp4_mega_impl(void* y,
             const uint32_t m_idx = tile_idx * BLOCK_M;
             const uint32_t n_block_idx = task_info.n_cluster_idx * 2 + (is_leader_cta ? 0u : 1u);
             const uint32_t n_idx = n_block_idx * BLOCK_N;
-            const float gemm_alpha = task_info.block_phase == BlockPhase::Linear1 ?
-                (args.l1_alpha == nullptr ? 1.0f : args.l1_alpha[task_info.expert_idx]) :
-                (args.l2_alpha == nullptr ? 1.0f : args.l2_alpha[task_info.expert_idx]);
+            const uint32_t wg_start_m = epilogue_wg_idx * WG_BLOCK_M;
+            const bool wg_row_valid = lane_idx < WG_BLOCK_M and wg_start_m + lane_idx < valid_m;
+            uint64_t* l1_word = args.tile_words + 2 * tile_idx;
 
             if (task_info.block_phase == BlockPhase::Linear1) {
-                // Drain this warpgroup's accumulator slice from TMEM first, then release the TMEM stage, so the next
-                // task's MMAs overlap the SwiGLU, quantization and stores below. The slice is kept as the per-row-scaled,
-                // BF16-rounded gate/up pairs that SwiGLU consumes.
-                constexpr uint32_t kNumStoreBlocks = WG_BLOCK_M / STORE_BLOCK_M;
-                constexpr uint32_t kNumAtoms = WG_BLOCK_M / ATOM_M;
-                constexpr uint32_t kNumTokenCaches = math::constexpr_ceil_div(WG_BLOCK_M, 32u);
-                const uint32_t wg_start_m = epilogue_wg_idx * WG_BLOCK_M;
-                const uint32_t num_valid_store_blocks = valid_m <= wg_start_m ? 0u :
-                    cute::min(math::ceil_div(valid_m - wg_start_m, STORE_BLOCK_M), kNumStoreBlocks);
+                // Per row of this warpgroup (lane i: row wg_start_m + i): GEMM 1's output scale and the routing weight
+                const float row_rs1 = wg_row_valid ? args.row_scale[m_idx + wg_start_m + lane_idx] : 0.0f;
+                const float row_gamma = wg_row_valid ? args.gammas[m_idx + wg_start_m + lane_idx] : 0.0f;
 
-                // Per-row scales, one register cache per 32 rows
-                DG_STATIC_ASSERT(32 % ATOM_M == 0, "Invalid block size");
-                float cached_x_scales[kNumTokenCaches];
+                // TMEM -> registers. In the stored (shuffled) row order a lane holds the gate and the up row of two
+                // output channels: channel 2 g (k = 0) and 2 g + 1 (k = 1) of the warp's 16, g = lane / 4
+                uint2 raw[kNumAtoms][4];
                 #pragma unroll
-                for (uint32_t c = 0; c < kNumTokenCaches; ++ c) {
-                    cached_x_scales[c] = 1.0f;
-                    if (WG_BLOCK_M % 32 == 0 or c * 32 + lane_idx < WG_BLOCK_M)
-                        cached_x_scales[c] = args.row_scale[m_idx + wg_start_m + c * 32 + lane_idx];
-                }
-
-                // TMEM -> registers, one store block of loads in flight
-                __nv_bfloat162 gate_up[kNumAtoms][2][2];
-                #pragma unroll
-                for (uint32_t s = 0; s < kNumStoreBlocks; ++ s) {
-                    if (s < num_valid_store_blocks) {
-                        uint2 raw_values[kNumAtomsPerStore][4];
-                        #pragma unroll
-                        for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
-                            const uint32_t tmem_addr = accum_stage_idx * UMMA_N + wg_start_m + (s * kNumAtomsPerStore + i) * ATOM_M;
-                            cute::SM100_TMEM_LOAD_16dp256b1x::copy(tmem_addr,
-                                raw_values[i][0].x, raw_values[i][0].y, raw_values[i][1].x, raw_values[i][1].y);
-                            cute::SM100_TMEM_LOAD_16dp256b1x::copy(tmem_addr | 0x00100000,
-                                raw_values[i][2].x, raw_values[i][2].y, raw_values[i][3].x, raw_values[i][3].y);
-                        }
-                        cutlass::arch::fence_view_async_tmem_load();
-                        #pragma unroll
-                        for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
-                            const uint32_t j = s * kNumAtomsPerStore + i;
-
-                            // Per-row scales join the per-expert alpha before BF16 rounding
-                            const float2 x_scales = {
-                                ptx::exchange(cached_x_scales[(j * ATOM_M) / 32], (j * ATOM_M) % 32 + (lane_idx % 4) * 2 + 0),
-                                ptx::exchange(cached_x_scales[(j * ATOM_M) / 32], (j * ATOM_M) % 32 + (lane_idx % 4) * 2 + 1)
-                            };
-                            const float2 l1_scales = __fmul2_rn(x_scales, {gemm_alpha, gemm_alpha});
-                            const auto fp32_values = reinterpret_cast<const float2*>(raw_values[i]);
-                            #pragma unroll
-                            for (uint32_t k = 0; k < 2; ++ k) {
-                                // In the stored (shuffled) row order a lane holds the gate and the up row of one
-                                // output channel in each of its two TMEM fragments: channel 2 g (k = 0) and
-                                // 2 g + 1 (k = 1) of the warp's 16 channels, g = lane / 4
-                                gate_up[j][k][0] = __float22bfloat162_rn(__fmul2_rn(fp32_values[k * 2 + 0], l1_scales));
-                                gate_up[j][k][1] = __float22bfloat162_rn(__fmul2_rn(fp32_values[k * 2 + 1], l1_scales));
-                            }
-                        }
+                for (uint32_t j = 0; j < kNumAtoms; ++ j) {
+                    if (wg_start_m + j * ATOM_M < valid_m) {
+                        const uint32_t tmem_addr = accum_stage_idx * UMMA_N + wg_start_m + j * ATOM_M;
+                        cute::SM100_TMEM_LOAD_16dp256b1x::copy(tmem_addr,
+                            raw[j][0].x, raw[j][0].y, raw[j][1].x, raw[j][1].y);
+                        cute::SM100_TMEM_LOAD_16dp256b1x::copy(tmem_addr | 0x00100000,
+                            raw[j][2].x, raw[j][2].y, raw[j][3].x, raw[j][3].y);
                     }
                 }
+                cutlass::arch::fence_view_async_tmem_load();
                 ptx::tcgen05_before_thread_sync();
                 shared_storage.tmem_empty_barriers[accum_stage_idx].arrive(0u);
 
-                // L1 epilogue: SwiGLU, then the activation's NVFP4 form
+                // The warp's 16 channels of this block: one 16-block of the activation row
+                const uint32_t channel = n_block_idx * L1_OUT_BLOCK_N + warp_idx_in_wg * 16 + (lane_idx / 4) * 2;
+                const uint32_t act_block = n_block_idx * (L1_OUT_BLOCK_N / 16) + warp_idx_in_wg;
                 #pragma unroll
-                for (uint32_t s = 0; s < kNumStoreBlocks; ++ s) {
-                    // Early break if the entire store block is beyond the valid row range
-                    if (epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M >= valid_m)
+                for (uint32_t j = 0; j < kNumAtoms; ++ j) {
+                    if (wg_start_m + j * ATOM_M >= valid_m)
                         break;
-
-                    // Iterate all atoms in the store block
-                    float2 activation_values[kNumAtomsPerStore][2];
-                    float2 amax_values[kNumAtomsPerStore];
+                    // Rows x = 2 (lane % 4) and y = x + 1 of the atom (relative to the warpgroup's first row)
+                    const uint32_t row_x = j * ATOM_M + (lane_idx % 4) * 2;
+                    const float rs_x = ptx::exchange(row_rs1, row_x), rs_y = ptx::exchange(row_rs1, row_x + 1);
+                    const float gamma_x = ptx::exchange(row_gamma, row_x), gamma_y = ptx::exchange(row_gamma, row_x + 1);
+                    float a[2][2];
                     #pragma unroll
-                    for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
-                        const uint32_t j = s * kNumAtomsPerStore + i;
-
-                        // Apply SwiGLU: gate * sigmoid(gate) * up
-                        #pragma unroll
-                        for (uint32_t k = 0; k < 2; ++ k) {
-                            const auto gate = __bfloat1622float2(gate_up[j][k][0]);
-                            auto neg_gate_exp = make_float2(
-                                kFastMath ? __expf(-gate.x) : expf(-gate.x),
-                                kFastMath ? __expf(-gate.y) : expf(-gate.y));
-                            const auto denom = __fadd2_rn({1.0f, 1.0f}, neg_gate_exp);
-                            float2 gated;
-                            if constexpr (kFastMath) {
-                                gated = __fmul2_rn(
-                                    gate, {math::fast_rcp(denom.x), math::fast_rcp(denom.y)});
-                            } else {
-                                gated = {gate.x / denom.x, gate.y / denom.y};
+                    for (uint32_t k = 0; k < 2; ++ k) {
+                        // gate / up = bf16(S1 * row scale): the TRT-LLM GEMM's epilogue (times 1.0 after it: exact)
+                        const float2 gv = *reinterpret_cast<const float2*>(&raw[j][k * 2 + 0]);
+                        const float2 uv = *reinterpret_cast<const float2*>(&raw[j][k * 2 + 1]);
+                        const float g_x = __bfloat162float(__float2bfloat16_rn(__fmul_rn(gv.x, rs_x)));
+                        const float g_y = __bfloat162float(__float2bfloat16_rn(__fmul_rn(gv.y, rs_y)));
+                        const float u_x = __bfloat162float(__float2bfloat16_rn(__fmul_rn(uv.x, rs_x)));
+                        const float u_y = __bfloat162float(__float2bfloat16_rn(__fmul_rn(uv.y, rs_y)));
+#ifdef INK2_MEGA_TAP
+                        if (args.tap_gu != nullptr) {
+                            const uint32_t c = channel + k;
+                            if (wg_start_m + row_x < valid_m) {
+                                auto* t = args.tap_gu + static_cast<uint64_t>(m_idx + wg_start_m + row_x) * (2 * kIntermediateHidden) + 2 * c;
+                                t[0] = __float2bfloat16_rn(g_x);
+                                t[1] = __float2bfloat16_rn(u_x);
                             }
-                            const auto up = __bfloat1622float2(gate_up[j][k][1]);
-                            activation_values[i][k] = __fmul2_rn(gated, up);
+                            if (wg_start_m + row_x + 1 < valid_m) {
+                                auto* t = args.tap_gu + static_cast<uint64_t>(m_idx + wg_start_m + row_x + 1) * (2 * kIntermediateHidden) + 2 * c;
+                                t[0] = __float2bfloat16_rn(g_y);
+                                t[1] = __float2bfloat16_rn(u_y);
+                            }
                         }
-
-                        // Amax reduction (thread-level)
-                        float2 thread_local_amax = {0.f, 0.f};
-                        #pragma unroll
-                        for (uint32_t k = 0; k < 2; ++ k) {
-                            thread_local_amax.x = fmaxf(thread_local_amax.x, fabsf(activation_values[i][k].x));
-                            thread_local_amax.y = fmaxf(thread_local_amax.y, fabsf(activation_values[i][k].y));
-                        }
-
-                        // Amax reduction (warp-level): one warp owns the 16 output channels of one block scale
-                        amax_values[i].x = math::warp_reduce<4, true>(
-                            thread_local_amax.x, math::ReduceMax<float>());
-                        amax_values[i].y = math::warp_reduce<4, true>(
-                            thread_local_amax.y, math::ReduceMax<float>());
+#endif
+                        a[k][0] = exact::situ(g_x, u_x, gamma_x);
+                        a[k][1] = exact::situ(g_y, u_y, gamma_y);
                     }
 
-                    // Wait shared memory release from previous TMA store
-                    const uint32_t tma_stage_idx = s % kNumTMAStoreStages;
-                    ptx::tma_store_wait<kNumTMAStoreStages - 1>();
-                    ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
-
-                    // Cast to packed E2M1 with an E4M3 block scale and store into shared memory
+                    // max |a| of the block, per row: the lanes with the same lane % 4 hold the row's 16 channels
+                    float m_x = fmaxf(fabsf(a[0][0]), fabsf(a[1][0]));
+                    float m_y = fmaxf(fabsf(a[0][1]), fabsf(a[1][1]));
                     #pragma unroll
-                    for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
-                        // `amax / (6 * l2_activation_scale)`: the division's FMA-corrected fast path with the
-                        // divisor's refined reciprocal hoisted; this matches IEEE division for every quotient in
-                        // the [2^-9, 448] clamp range, and larger inputs are capped so `amax * r1` stays finite
-                        const float quant_d = 6.0f * args.l2_activation_scale;
-                        const float quant_r = math::fast_rcp(quant_d);
-                        const float quant_r1 = __fmaf_rn(quant_r, __fmaf_rn(-quant_d, quant_r, 1.0f), quant_r);
-                        const float quant_cap = 448.0f * quant_d;
-                        const auto div_d = [&](float a) {
-                            a = a > quant_cap ? quant_cap : a;
-                            const float q0 = __fmul_rn(a, quant_r1);
-                            return __fmaf_rn(quant_r1, __fmaf_rn(-quant_d, q0, a), q0);
-                        };
-                        const __nv_fp8_e4m3 sf_x(fminf(448.0f, fmaxf(0x1p-9f, div_d(amax_values[i].x))));
-                        const __nv_fp8_e4m3 sf_y(fminf(448.0f, fmaxf(0x1p-9f, div_d(amax_values[i].y))));
-                        const float2 inv = {1.0f / (static_cast<float>(sf_x) * args.l2_activation_scale),
-                                            1.0f / (static_cast<float>(sf_y) * args.l2_activation_scale)};
-                        const uint32_t token_base = epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M + i * ATOM_M;
-                        const uint32_t row = token_base + (lane_idx % 4) * 2;
-
-                        // A lane holds two adjacent output channels (k = 0, 1) of two rows: one byte per row, at
-                        // byte g of the warp's eight, staged as a 32B-swizzled tile that TMA stores into the
-                        // activation buffer
-                        const uint32_t smem_row = i * ATOM_M + (lane_idx % 4) * 2;
-                        const uint32_t col = warp_idx_in_wg * 8 + lane_idx / 4;
-                        const auto v0 = __fmul2_rn(activation_values[i][0], inv);
-                        const auto v1 = __fmul2_rn(activation_values[i][1], inv);
-                        auto dst = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx]) +
-                            smem_row * (L1_OUT_BLOCK_N / 2) + (col ^ ((smem_row & 4) << 2));
-                        dst[0] = __nv_cvt_float2_to_fp4x2(float2{v0.x, v1.x}, __NV_E2M1, cudaRoundNearest);
-                        dst[L1_OUT_BLOCK_N / 2] = __nv_cvt_float2_to_fp4x2(float2{v0.y, v1.y}, __NV_E2M1, cudaRoundNearest);
-
-                        // Scale bytes of the two rows: lanes 0-3 and 4-7 (the amax is identical across lanes
-                        // with the same `lane_idx % 4`)
-                        if (lane_idx < 8) {
-                            const uint32_t sf_k = n_block_idx * 4 + warp_idx_in_wg;
-                            const uint32_t sf_row = tile_idx * SF_BLOCK_M + transform_sf_token_idx(row);
-                            auto sf_dst = args.l2_sf + ((sf_k / 4) * kNumSFTokens + sf_row) * 4 + sf_k % 4;
-                            if (lane_idx < 4)
-                                sf_dst[0] = sf_x.__x;
-                            else
-                                sf_dst[16] = sf_y.__x;
-                        }
+                    for (uint32_t i = 4; i < 32; i <<= 1) {
+                        m_x = fmaxf(m_x, __shfl_xor_sync(0xffffffff, m_x, i));
+                        m_y = fmaxf(m_y, __shfl_xor_sync(0xffffffff, m_y, i));
                     }
-                    ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
 
-                    // Issue TMA store after all atoms in this store block
-                    if (warp_idx_in_wg == 0 and cute::elect_one_sync()) {
-                        const uint32_t out_n_idx = n_block_idx * L1_OUT_BLOCK_N;
-                        cute::tma_store_fence();
-                        cute::SM90_TMA_STORE_2D::copy(
-                            &tensor_map_l1_output,
-                            shared_storage.smem_d.l1[epilogue_wg_idx][tma_stage_idx],
-                            out_n_idx,
-                            m_idx + epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M);
-                        cute::tma_store_arrive();
+                    // The two rows' channels 2 g and 2 g + 1 as one bf16 pair each, and the block maxima
+                    const uint32_t tile_row_x = wg_start_m + row_x;
+                    if (tile_row_x < valid_m) {
+                        const auto row = static_cast<uint64_t>(m_idx + tile_row_x);
+                        *reinterpret_cast<__nv_bfloat162*>(args.act + row * kIntermediateHidden + channel) =
+                            __floats2bfloat162_rn(a[0][0], a[1][0]);
+                        if (lane_idx < 4)
+                            args.act_bmax[row * kNumActBlocks + act_block] = m_x;
                     }
-                    __syncwarp();
+                    if (tile_row_x + 1 < valid_m) {
+                        const auto row = static_cast<uint64_t>(m_idx + tile_row_x + 1);
+                        *reinterpret_cast<__nv_bfloat162*>(args.act + row * kIntermediateHidden + channel) =
+                            __floats2bfloat162_rn(a[0][1], a[1][1]);
+                        if (lane_idx < 4)
+                            args.act_bmax[row * kNumActBlocks + act_block] = m_y;
+                    }
                 }
 
-                // Tell GEMM 2 that this block of its input is complete
-                ptx::tma_store_wait<0>();
-                ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
-                if (epilogue_warp_idx == 0 and cute::elect_one_sync())
-                    ptx::red_or_rel_gpu(args.tile_ready + tile_idx, 1ull << n_block_idx);
-                __syncwarp();
+                // Count this block of the tile. The CTA whose block completes the tile quantizes the tile's rows
+                bar_sync(kEpilogueFullBarrierIdx, kNumEpilogueThreads);
+                if (epilogue_warp_idx == 0 and lane_idx == 0) {
+                    const uint64_t bit = 1ull << n_block_idx;
+                    const uint64_t old = atom_or_acq_rel_gpu(l1_word, bit);
+                    shared_storage.fin_flag = ((old | bit) & Config::kL1DoneMask) == Config::kL1DoneMask;
+                }
+                bar_sync(kEpilogueFullBarrierIdx, kNumEpilogueThreads);
+                if (ptx::ld_shared(&shared_storage.fin_flag)) {
+                    INK2_MEGA_STAMP(14, epilogue_warp_idx == 0 and lane_idx == 0 and args.stamps[sm_idx * 16 + 14] == 0);
+                    finalize_tile<Config, kIntermediateHidden, BLOCK_M, kNumEpilogueThreads, kActFmaCols, kNumSFTokens,
+                                  kEpilogueFullBarrierIdx>(
+                        args, shared_storage, tile_idx, valid_m, task_info.expert_idx, epilogue_warp_idx, lane_idx);
+                }
             } else {
                 DG_STATIC_ASSERT(STORE_BLOCK_M % 8 == 0, "Invalid store M");
                 constexpr uint32_t kNumRowsPerWarp = STORE_BLOCK_M / 8;
+
+                // The rows' output scales, written by the tile's finalize stage before its activation bit (which the
+                // task's loads waited for)
+                (void) ld_acquire_gpu(l1_word);
+                const float row_rs2 = wg_row_valid ? ld_relaxed_gpu(args.row_scale2 + m_idx + wg_start_m + lane_idx) : 0.0f;
 
                 // L2 BF16 epilogue: every row's output block goes to the row-indexed buffer the combine reads
                 #pragma unroll
                 for (uint32_t s = 0; s < WG_BLOCK_M / STORE_BLOCK_M; ++ s) {
                     // Early break if the entire store block is beyond the valid row range
-                    if (epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M >= valid_m) {
+                    if (wg_start_m + s * STORE_BLOCK_M >= valid_m) {
                         ptx::tcgen05_before_thread_sync();
                         shared_storage.tmem_empty_barriers[accum_stage_idx].arrive(0u);
                         break;
                     }
 
                     #pragma unroll
-                    for (uint32_t i = 0; i < STORE_BLOCK_M / ATOM_M; ++ i) {
+                    for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
                         // Load from TMEM using .16x256b shape to satisfy STSM layout requirements
                         // Start from lane index 0 and 16
-                        uint32_t tmem_addr = accum_stage_idx * UMMA_N + epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M + i * ATOM_M;
+                        uint32_t tmem_addr = accum_stage_idx * UMMA_N + wg_start_m + s * STORE_BLOCK_M + i * ATOM_M;
                         uint32_t values[ATOM_M];
                         cute::SM100_TMEM_LOAD_16dp256b1x::copy(tmem_addr,
                                                                values[0], values[1], values[2], values[3]);
@@ -972,9 +1002,12 @@ sm100_nvfp4_mega_impl(void* y,
                                                                values[4], values[5], values[6], values[7]);
                         cutlass::arch::fence_view_async_tmem_load();
 
+                        // down = bf16(S2 * row scale): values 2 v hold row x = 2 (lane % 4) of the atom, 2 v + 1 row x + 1
+                        const uint32_t row_x = s * STORE_BLOCK_M + i * ATOM_M + (lane_idx % 4) * 2;
+                        const float rs_x = ptx::exchange(row_rs2, row_x), rs_y = ptx::exchange(row_rs2, row_x + 1);
                         #pragma unroll
                         for (uint32_t v = 0; v < ATOM_M; ++ v)
-                            values[v] = __float_as_uint(__uint_as_float(values[v]) * gemm_alpha);
+                            values[v] = __float_as_uint(__fmul_rn(__uint_as_float(values[v]), (v & 1) ? rs_y : rs_x));
 
                         // Wait shared memory release from the previous store block
                         // NOTES: skip for the first store block since the prior full barrier already ensures completion
@@ -982,7 +1015,7 @@ sm100_nvfp4_mega_impl(void* y,
                             ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
 
                         // Signal tensor memory consumed
-                        if (s == WG_BLOCK_M / STORE_BLOCK_M - 1 and i == STORE_BLOCK_M / ATOM_M - 1) {
+                        if (s == WG_BLOCK_M / STORE_BLOCK_M - 1 and i == kNumAtomsPerStore - 1) {
                             ptx::tcgen05_before_thread_sync();
                             shared_storage.tmem_empty_barriers[accum_stage_idx].arrive(0u);
                         }
@@ -991,7 +1024,7 @@ sm100_nvfp4_mega_impl(void* y,
                         // NOTES: each lane provides its own address for stmatrix; 2 warps share a BF16 swizzle atom
                         uint32_t row = lane_idx % 8;
                         uint32_t col = (epilogue_warp_idx % 2) * 4 + lane_idx / 8;
-                        const auto smem_ptr = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l2[epilogue_wg_idx]) +
+                        const auto smem_ptr = reinterpret_cast<uint8_t*>(shared_storage.smem_d[epilogue_wg_idx]) +
                             (warp_idx_in_wg / 2) * STORE_BLOCK_M * kSwizzleCDMode +
                             i * ATOM_M * kSwizzleCDMode +
                             row * (kNumBankGroupBytes * 8) +
@@ -1015,14 +1048,14 @@ sm100_nvfp4_mega_impl(void* y,
                     #pragma unroll
                     for (uint32_t j = 0; j < kNumRowsPerWarp; ++ j) {
                         const uint32_t row_in_store = j * 8 + warp_idx_in_wg * 2 + lane_idx / 16;
-                        const uint32_t m_idx_in_block = epilogue_wg_idx * WG_BLOCK_M + s * STORE_BLOCK_M + row_in_store;
+                        const uint32_t m_idx_in_block = wg_start_m + s * STORE_BLOCK_M + row_in_store;
 
                         // Skip padding rows beyond the tile's rows
                         if (m_idx_in_block >= valid_m)
                             break;
 
                         // Read from shared memory
-                        const auto smem_ptr = reinterpret_cast<uint8_t*>(shared_storage.smem_d.l2[epilogue_wg_idx]) +
+                        const auto smem_ptr = reinterpret_cast<uint8_t*>(shared_storage.smem_d[epilogue_wg_idx]) +
                             (lane_idx % 16 / 8) * STORE_BLOCK_M * kSwizzleCDMode +
                             row_in_store * kSwizzleCDMode +
                             (bank_group_idx ^ row_in_atom) * kNumBankGroupBytes;
@@ -1037,160 +1070,90 @@ sm100_nvfp4_mega_impl(void* y,
                     }
                 }
 
-                // Ensure the next epilogue safe to use shared memory, then count this block of the tile as done
-                ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
-                if (epilogue_warp_idx == 0 and cute::elect_one_sync())
-                    red_add_rel_u64(args.tile_ready + tile_idx, 1ull << kL2DoneShift);
+                // Ensure the next epilogue safe to use shared memory, then mark this block of the tile as done
+                bar_sync(kEpilogueFullBarrierIdx, kNumEpilogueThreads);
+                if (epilogue_warp_idx == 0 and lane_idx == 0)
+                    red_or_release_gpu(l1_word + 1, 1ull << n_block_idx);
                 __syncwarp();
             }
         }
 
         INK2_MEGA_STAMP(7, epilogue_warp_idx == 0 and lane_idx == 0);
 
+        // This CTA has no GEMM work left: the kernel after the MoE may launch now (it waits for this one's completion
+        // before it reads anything)
+        cudaTriggerProgrammaticLaunchCompletion();
+
         // Deallocate tensor memory
         // NOTES: must be called by the same logical warp ID on both CTAs
         if (epilogue_warp_idx == 0)
             Allocator().free(0, kNumTmemCols);
 
-        // Combine: the weighted sum of each token's rows in slot order, one rounding
-        // NOTES: reuse shared memory from start up to the barriers
-        constexpr uint32_t kNumHiddenBytes = kHidden * sizeof(nv_bfloat16);
-        constexpr uint32_t kNumElemsPerUint4 = sizeof(uint4) / sizeof(nv_bfloat162);
+        // Combine: per (token, 256 columns), the rows of the token's slots in slot order summed in fp32, another tier's
+        // partial added, one rounding to bf16. Units are claimed in token order by warps without GEMM work
+        constexpr uint32_t kNumCombineChunks = Config::kNumCombineChunks;
+        const uint32_t num_units = args.num_tokens * kNumCombineChunks;
+        uint32_t* unit_counter = args.task_counts + 64;
+        while (true) {
+            uint32_t unit = num_units;
+            if (lane_idx == 0 and ld_relaxed_gpu(unit_counter) < num_units)
+                unit = ptx::atomic_add(unit_counter, 1u);
+            unit = __shfl_sync(0xffffffff, unit, 0);
+            if (unit >= num_units)
+                break;
+            const uint32_t token_idx = unit / kNumCombineChunks;
+            const uint32_t chunk_idx = unit - token_idx * kNumCombineChunks;
 
-        // 3 slots of chunk is needed: 2 load stages and 1 store
-        constexpr uint32_t kNumChunkSlots = 3;
-        constexpr uint32_t kNumMaxRegistersForBuffer = 128;
-
-        // NOTES: either 1 or 2 chunks for simplicity
-        // NOTES: Restrict on both smem and register
-        constexpr uint32_t kNumChunks =
-            kNumChunkSlots * kNumEpilogueWarps * kNumHiddenBytes <= kNumReusableSmemBytes and kHidden <= 32 * kNumMaxRegistersForBuffer ? 1 : 2;
-        constexpr uint32_t kNumChunkBytes = kNumHiddenBytes / kNumChunks;
-        constexpr uint32_t kNumChunkUint4 = kNumChunkBytes / sizeof(uint4);
-        constexpr uint32_t kNumUint4PerLane = kNumChunkUint4 / 32;
-        DG_STATIC_ASSERT(kHidden % kNumChunks == 0, "Hidden must be divisible by number of chunks");
-        DG_STATIC_ASSERT(kNumChunkSlots * kNumEpilogueWarps * kNumHiddenBytes / kNumChunks <= kNumReusableSmemBytes, "Hidden is too large");
-        DG_STATIC_ASSERT(kNumChunkBytes % 16 == 0, "Combine chunk must be TMA-aligned (16 bytes)");
-        DG_STATIC_ASSERT(kNumChunkUint4 % 32 == 0, "Combine chunk must be a multiple of 32 16-byte elements (one per lane)");
-        DG_STATIC_ASSERT(kNumTopk <= 32u, "Top-k must fit in a single warp");
-
-        // Per-warp buffer: 2 stage load buffers + 1 store buffer
-        const auto combine_load_buffer = utils::PatternVisitor([&](const uint32_t& i) {
-            return math::advance_ptr<uint4>(smem_buffer, (epilogue_warp_idx + i * kNumEpilogueWarps) * kNumChunkBytes);
-        });
-        const auto combine_store_buffer  = math::advance_ptr<uint4>(smem_buffer, (epilogue_warp_idx + kNumEpilogueWarps * 2) * kNumChunkBytes);
-
-        // Per-warp barriers
-        auto combine_load_barriers = utils::PatternVisitor([&](const uint32_t& i) {
-            return &shared_storage.combine_barriers[i + epilogue_warp_idx * 2];
-        });
-
-        uint32_t combine_phase = 0;
-        uint32_t load_stage_idx = 0;
-
-        // The other warps of this CTA have left the shared memory that the combine reuses
-        ptx::sync_aligned(kNumEpilogueThreads, kEpilogueFullBarrierIdx);
-        INK2_MEGA_STAMP(8, epilogue_warp_idx == 0 and lane_idx == 0);
-
-        // Iterate over all token chunks
-        const uint32_t num_tokens = args.num_tokens;
-        for (uint32_t token_chunk_idx = epilogue_warp_idx * kNumSMs + sm_idx; token_chunk_idx < num_tokens * kNumChunks; token_chunk_idx += kNumSMs * kNumEpilogueWarps) {
-            const uint32_t token_idx = token_chunk_idx / kNumChunks;
-            const uint32_t chunk_idx = token_chunk_idx % kNumChunks;
-
-            // Each lane reads one slot's layout row and routing weight
+            // Each lane < top-k holds one slot's layout row; wait until GEMM 2 has written these columns of every row
             const int stored_row = lane_idx < kNumTopk ? args.src2dst[token_idx * kNumTopk + lane_idx] : -1;
-            const bool is_routed = stored_row >= 0;
-            const uint32_t total_mask = __ballot_sync(0xffffffff, is_routed);
-            const float stored_weight = is_routed ? args.gammas[stored_row] : 0.0f;
-
-            // Wait until GEMM 2 has finished every block of the tiles that hold this token's rows
-            const uint64_t* ready_ptr = args.tile_ready + (is_routed ? static_cast<uint32_t>(stored_row) / BLOCK_M : 0u);
+            const uint64_t need = 3ull << (2 * chunk_idx);
+            const uint64_t* l2_word = args.tile_words + 2 * (stored_row >= 0 ? static_cast<uint32_t>(stored_row) / BLOCK_M : 0u) + 1;
             spin_until([&]() {
-                return __all_sync(0xffffffff, not is_routed or (ptx::ld_acq_gpu(ready_ptr) >> kL2DoneShift) == kNumL2BlockNs);
+                return __all_sync(0xffffffff, stored_row < 0 or (ld_acquire_gpu(l2_word) & need) == need);
             });
-
             INK2_MEGA_STAMP(9, epilogue_warp_idx == 0 and lane_idx == 0 and args.stamps[sm_idx * 16 + 9] == 0);
-            const uint32_t chunk_byte_offset = chunk_idx * kNumChunkBytes;
 
-            // Move mask and load
-            uint32_t mask = total_mask;
-            const auto move_mask_and_load = [&](const uint32_t& i, float& weight) {
-                if (mask) {
-                    // Move
-                    const uint32_t slot_idx = __ffs(mask) - 1;
-                    mask ^= 1 << slot_idx;
-                    weight = ptx::exchange(stored_weight, slot_idx);
-                    const uint32_t row = static_cast<uint32_t>(ptx::exchange(stored_row, slot_idx));
-
-                    // Load
-                    if (cute::elect_one_sync()) {
-                        const auto src_ptr = math::advance_ptr<uint8_t>(
-                            args.down, static_cast<uint64_t>(row) * kNumHiddenBytes + chunk_byte_offset);
-                        ptx::tma_load_1d(combine_load_buffer[i], src_ptr, combine_load_barriers[i], kNumChunkBytes);
-                        ptx::mbarrier_arrive_and_set_tx(combine_load_barriers[i], kNumChunkBytes);
-                    }
-                    __syncwarp();
-                    return true;
-                }
-                return false;
-            };
-
-            // Load the first selection
-            float weight = 1.0f, next_weight = 1.0f;
-            bool do_reduce = move_mask_and_load(load_stage_idx, weight);
-
-            // Accumulate all weighted top-k contributions for this chunk in float registers
-            float2 reduced[kNumUint4PerLane * kNumElemsPerUint4] = {};
-            while (do_reduce) {
-                // Prefetch next top-k into the buffer while current is being accumulated
-                do_reduce = move_mask_and_load(load_stage_idx ^ 1, next_weight);
-
-                // Accumulate
-                combine_load_barriers[load_stage_idx]->wait(combine_phase);
-                #pragma unroll
-                for (uint32_t j = 0; j < kNumUint4PerLane; ++ j) {
-                    const auto uint4_values = combine_load_buffer[load_stage_idx][j * 32 + lane_idx];
-                    const auto bf16_values = reinterpret_cast<const nv_bfloat162*>(&uint4_values);
-                    #pragma unroll
-                    for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l)
-                        reduced[j * kNumElemsPerUint4 + l] = __ffma2_rn(
-                            __bfloat1622float2(bf16_values[l]), {weight, weight}, reduced[j * kNumElemsPerUint4 + l]);
-                }
-                cutlass::arch::fence_view_async_shared();
-                combine_phase ^= load_stage_idx;
-                load_stage_idx ^= 1;
-                weight = next_weight;
-            }
-
-            // Cast
+            // Eight columns per lane: the rows of all slots in flight at once, then the sum in slot order
+            const uint32_t col = chunk_idx * Config::kCombineCols + lane_idx * 8;
+            uint4 rows[kNumTopk];
             #pragma unroll
-            for (uint32_t j = 0; j < kNumUint4PerLane; ++ j) {
-                uint4 casted;
-                auto casted_bf16 = reinterpret_cast<nv_bfloat162*>(&casted);
-                #pragma unroll
-                for (uint32_t l = 0; l < kNumElemsPerUint4; ++ l)
-                    casted_bf16[l] = __float22bfloat162_rn(reduced[j * kNumElemsPerUint4 + l]);
-
-                // Wait share memory release and write
-                if (j == 0) {
-                    ptx::tma_store_wait<0>();
-                    __syncwarp();
+            for (uint32_t slot = 0; slot < kNumTopk; ++ slot) {
+                const int r = __shfl_sync(0xffffffff, stored_row, slot);
+                if (r >= 0)
+                    rows[slot] = ld_l2(args.down + static_cast<uint64_t>(r) * kHidden + col);
+            }
+            float acc[8];
+            #pragma unroll
+            for (uint32_t v = 0; v < 8; ++ v)
+                acc[v] = 0.0f;
+            #pragma unroll
+            for (uint32_t slot = 0; slot < kNumTopk; ++ slot) {
+                const int r = __shfl_sync(0xffffffff, stored_row, slot);
+                if (r >= 0) {
+                    const uint32_t w[4] = {rows[slot].x, rows[slot].y, rows[slot].z, rows[slot].w};
+                    #pragma unroll
+                    for (uint32_t v = 0; v < 4; ++ v) {
+                        acc[2 * v] = __fadd_rn(acc[2 * v], __uint_as_float(w[v] << 16));
+                        acc[2 * v + 1] = __fadd_rn(acc[2 * v + 1], __uint_as_float(w[v] & 0xffff0000u));
+                    }
                 }
-                ptx::st_shared(combine_store_buffer + j * 32 + lane_idx,
-                               casted.x, casted.y, casted.z, casted.w);
             }
-            __syncwarp();
-
-            // TMA store the token chunk
-            if (cute::elect_one_sync()) {
-                cute::tma_store_fence();
-                ptx::tma_store_1d(
-                    math::advance_ptr(y, static_cast<uint64_t>(token_idx) * kNumHiddenBytes + chunk_byte_offset),
-                    combine_store_buffer, kNumChunkBytes);
-                cute::tma_store_arrive();
+            if (args.extra != nullptr) {
+                const float4* e = reinterpret_cast<const float4*>(args.extra + static_cast<uint64_t>(token_idx) * kHidden + col);
+                const float4 e0 = e[0], e1 = e[1];
+                const float ev[8] = {e0.x, e0.y, e0.z, e0.w, e1.x, e1.y, e1.z, e1.w};
+                #pragma unroll
+                for (uint32_t v = 0; v < 8; ++ v)
+                    acc[v] = __fadd_rn(acc[v], ev[v]);
             }
-            __syncwarp();
+            uint4 out;
+            uint32_t* o = reinterpret_cast<uint32_t*>(&out);
+            #pragma unroll
+            for (uint32_t v = 0; v < 4; ++ v) {
+                const __nv_bfloat162 pair = __floats2bfloat162_rn(acc[2 * v], acc[2 * v + 1]);
+                o[v] = *reinterpret_cast<const uint32_t*>(&pair);
+            }
+            *reinterpret_cast<uint4*>(static_cast<nv_bfloat16*>(y) + static_cast<uint64_t>(token_idx) * kHidden + col) = out;
         }
         INK2_MEGA_STAMP(10, epilogue_warp_idx == 0 and lane_idx == 0);
     }

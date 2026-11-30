@@ -30,6 +30,8 @@ include/ink2_mega/sm100_nvfp4_mega.cuh is derived from DeepGEMM, which is distri
     names sgl-project/DeepGEMM as their origin), with the tensor-map shapes of its host code in megamoe.py.
 Changes: the multi-rank dispatch (per-expert counts, count exchange, token pulls, workspace cleaning, grid and
 cross-rank barriers) and the shared-expert paths are removed; the kernel reads a task table and expert-sorted rows
-that a routing kernel wrote, expert weights in the TRT-LLM layout, and writes each row's result to a row-indexed
-buffer for a combine that waits per tile. The header's first comment lists the changes in detail.
+that a routing kernel wrote and expert weights in the TRT-LLM layout; the SwiGLU epilogue, the static activation
+scale and the weighted combine are replaced by Inkling 2 Small's activation, its NVFP4 quantization stage and a
+combine in slot order (include/ink2_mega/exact.cuh, not derived from DeepGEMM). The header's first comment lists the
+changes in detail.
 The kernel is built against the DeepGEMM, CUTLASS and CuTe headers of the serving image; none of them is copied here.
