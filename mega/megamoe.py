@@ -126,7 +126,6 @@ def kernel_params(fmt="nvfp4", hidden=4608, inter=2304, topk=8, block_m=16, max_
     its reads at the link's rate), and for the others 6 with 16-row tiles (a release waits for the SM's loads in
     flight: fewer stages hand a tile over sooner, and the stream holds its rate), 9 with 32-row tiles (calls of 17-32
     rows read more experts). MXFP8: a stage holds twice the bytes, and 6 stages fill an SM's shared memory"""
-    store_block_m = 8 if block_m <= 16 else 16
     if fmt == "nvfp4":
         stages = stages or 9
         hbm_stages = hbm_stages or min(stages, 6 if block_m <= 16 else 9)
@@ -136,7 +135,7 @@ def kernel_params(fmt="nvfp4", hidden=4608, inter=2304, topk=8, block_m=16, max_
         stages = stages or 12 // tiles_per_stage
         hbm_stages = hbm_stages or stages
         extra = tiles_per_stage
-    params = (f"{hidden}, {inter}, {topk}, {block_m}, 128, 128, {store_block_m}, {max_tiles}, {stages}, {sms}, {extra}, "
+    params = (f"{hidden}, {inter}, {topk}, {block_m}, 128, 128, {max_tiles}, {stages}, {sms}, {extra}, "
               f"{'true' if static_first_wave else 'false'}, {hbm_stages}")
     return params, stages, hbm_stages
 
@@ -222,7 +221,6 @@ class Kernel:
         # inputs per request of the weights' loads: a pipeline stage's 256 as 128 bytes per row (NVFP4;
         # -DINK2_MEGA_NARROW_WEIGHTS: the trunk's 128 inputs, 64 bytes per row, for measurements); MXFP8: 128 inputs
         self.weight_k = 256 if (fmt == "nvfp4" and "-DINK2_MEGA_NARROW_WEIGHTS" not in extra) else 128
-        self.store_block_m = 8 if block_m <= 16 else 16
         self.act_fma_cols = act_fma_cols
         with torch.cuda.device(self.device):
             torch.zeros(1, device=self.device)                       # the device's context is current on this thread
@@ -338,20 +336,16 @@ class Weights:
         assert w2_den.dtype == torch.float32 and w2_den.numel() >= 1
         wk = k.weight_k                   # inputs per request: 128 (64 bytes per row) or 256 (128 bytes per row)
         with torch.cuda.device(k.device):
-            # gate / up rows as stored: tiles of 128 rows
+            # both projections' rows as stored (the epilogues undo the shuffle): tiles of 128 rows
             m_w13 = _tensor_map(_FP4, _dense(w13, (E, 2 * I, H // 2)), (H, E * 2 * I), (H // 2,), (wk, k.block_n),
                                 _SW[wk // 2], promotion)
-            # block scales [row block][K chunk][128 words]
+            m_w2 = _tensor_map(_FP4, _dense(w2, (E, H, I // 2)), (I, E * H), (I // 2,), (wk, k.block_n),
+                               _SW[wk // 2], promotion)
+            # their block scales [row block][K chunk][128 words]
             m_s13 = _tensor_map(_U32, _dense(s13, (E, 2 * I, H // 16)), (128, H // 64, E * 2 * I // 128),
                                 (512, H // 64 * 512), (128, wk // 64, 1), _SW[0], promotion)
-            # down rows: each block of 32 stored rows is walked in the original row order (stored row 8 b + a holds
-            # row 4 a + b: dimension 1 is b with a stride of 8 rows, dimension 2 is a with a stride of one row)
-            kb = I // 2
-            m_w2 = _tensor_map(_U8, _dense(w2, (E, H, kb)), (kb, 4, 8, E * H // 32), (8 * kb, kb, 32 * kb),
-                               (wk // 2, 4, 8, 4), _SW[wk // 2], promotion)
-            # their scales: word (32-row group d0, b, a) of a 128-row atom -> the atom in original row order
-            m_s2 = _tensor_map(_U32, _dense(s2, (E, H, I // 16)), (4, 4, 8, I // 64, E * H // 128),
-                               (128, 16, 512, I // 64 * 512), (4, 4, 8, wk // 64, 1), _SW[0], promotion)
+            m_s2 = _tensor_map(_U32, _dense(s2, (E, H, I // 16)), (128, I // 64, E * H // 128),
+                               (512, I // 64 * 512), (128, wk // 64, 1), _SW[0], promotion)
         return m_w13, m_s13, m_w2, m_s2
 
     @staticmethod
@@ -362,12 +356,11 @@ class Weights:
         with torch.cuda.device(k.device):
             m_w13 = _tensor_map(_U8, _dense(w13, (E, 2 * I, H)), (H, E * 2 * I), (H,), (k.block_k, k.block_n),
                                 _SW[128], promotion)
+            m_w2 = _tensor_map(_U8, _dense(w2, (E, H, I)), (I, E * H), (I,), (k.block_k, k.block_n), _SW[128], promotion)
             m_s13 = _tensor_map(_U32, _dense(s13, (E, 2 * I, H // 32)), (128, H // 128, E * 2 * I // 128),
                                 (512, H // 128 * 512), (128, 1, 1), _SW[0], promotion)
-            m_w2 = _tensor_map(_U8, _dense(w2, (E, H, I)), (I, 4, 8, E * H // 32), (8 * I, I, 32 * I),
-                               (k.block_k, 4, 8, 4), _SW[128], promotion)
-            m_s2 = _tensor_map(_U32, _dense(s2, (E, H, I // 32)), (4, 4, 8, I // 128, E * H // 128),
-                               (128, 16, 512, I // 128 * 512), (4, 4, 8, 1, 1), _SW[0], promotion)
+            m_s2 = _tensor_map(_U32, _dense(s2, (E, H, I // 32)), (128, I // 128, E * H // 128),
+                               (512, I // 128 * 512), (128, 1, 1), _SW[0], promotion)
         return m_w13, m_s13, m_w2, m_s2
 
 

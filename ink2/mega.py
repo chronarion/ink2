@@ -11,10 +11,11 @@ GEMMs, the image's activation and its quantization, combine2).
 
 The RTX band runs as before, on its own stream behind an event, and writes its partial into the layer's pinned slot;
 after its last kernel the RTX stream sets the slot's done word (a stream memory operation, which first makes every
-earlier write of the stream visible to the whole system). route5 zeroes the word before the band can start; the
-megakernel's combine waits for it with a bound (a word that never comes is a fault, never a silent drop) and only
-then reads the partial. The GB300's stream joins the RTX stream after the megakernel, as the CUDA graphs need, so
-nothing on the GB300 waits for the RTX in stream order.
+earlier write of the stream visible to the whole system). route5 zeroes the word before the band can start; a few
+idle warps of the megakernel watch it and pass it on in GPU memory (warps that keep asking a word in host memory slow
+the reads of the Grace tail), the combine waits for that with a bound (a word that never comes is a fault, never a
+silent drop) and only then reads the partial. The GB300's stream joins the RTX stream after the megakernel, as the
+CUDA graphs need, so nothing on the GB300 waits for the RTX in stream order.
 
 The standard profile without a band takes the same path: route5 with an empty band slot, then the megakernel with
 the GPU part and the Grace part (no partial). Calls of more than 32 rows keep their paths.
