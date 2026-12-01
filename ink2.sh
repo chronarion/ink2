@@ -103,18 +103,30 @@ export INK2_DRAFT_FP8=${INK2_DRAFT_FP8:-0}
 # and greedy texts identical) and gives about +6% decode steps at 1 request, +3% at 8, +2% at 16; the kernel is built by
 # the image's nvcc at the first start (a few seconds, cached in the state directory). 0: route3.
 export INK2_ROUTE5=${INK2_ROUTE5:-1}
-# INK2_MEGA=1 (default 0; needs INK2_ROUTE5=1): decode steps in two launches per layer, route5 in megakernel mode and
+# INK2_MEGA (default 1; needs INK2_ROUTE5=1): decode steps in two launches per layer, route5 in megakernel mode and
 # one exact megakernel of the layer's format (NVFP4, or MXFP8 for layers 40-47 of the official checkpoint; ink2/mega.py,
 # mega/), instead of the hot experts' and the Grace tail's GEMM chains and the combine; the Grace tail runs on a lane
 # of its own, so it no longer holds up the experts in GPU memory, and the RTX band's partial is taken through a done
-# word instead of a wait between the GPUs. The same bits; built by the image's nvcc at the first start (cached in the
-# state directory). INK2_MEGA_MXFP8=0: the layers with MXFP8 experts keep their GEMM chains
-export INK2_MEGA=${INK2_MEGA:-0}
-# INK2_BAND_PEER=1 (default 0; needs INK2_MEGA=1 and an RTX band: the fast profile or BAND4=1): the RTX band as one
-# kernel per decode step that takes each layer's call by itself from a mailbox the routing kernel writes, instead of
-# five launches per layer behind an event of the serving GPU (ink2/peer.py, rtx/peer.cuh). The same bits; nothing
-# runs on the RTX between two steps
-export INK2_BAND_PEER=${INK2_BAND_PEER:-0}
+# word instead of a wait between the GPUs. The same bits (prompt log-probabilities and greedy texts identical); with
+# the NVFP4 layers alone about +4 / +3 / +1% decode steps at 1 / 8 / 16 requests in the fast profile, +5 / +9 / +12%
+# with BAND4=1 and +5 / +9 / +11% in the standard profile, and a slightly larger KV cache. Built by the image's nvcc at
+# the first start (cached in the state directory). 0: the GEMM chains. It does not run with the experimental
+# INK2_GRACE or INK2_BAND_EARLY, nor without route5: the default is 0 then.
+# INK2_MEGA_MXFP8 (default 1): the layers with MXFP8 experts take their megakernel too; 0 keeps their GEMM chains.
+if [ "$INK2_ROUTE5" = 1 ] && [ "${INK2_ROUTE3:-1}" = 1 ] && [ -z "${INK2_GRACE:-}" ] && [ "${INK2_BAND_EARLY:-0}" != 1 ]; then
+  export INK2_MEGA=${INK2_MEGA:-1}
+else
+  export INK2_MEGA=${INK2_MEGA:-0}
+fi
+export INK2_MEGA_MXFP8=${INK2_MEGA_MXFP8:-1}
+# INK2_BAND_PEER (default: as INK2_MEGA, which it needs; profiles with an RTX band: fast, BAND4=1): the RTX band as
+# one kernel per decode step that takes each layer's call by itself from a mailbox the routing kernel writes, instead
+# of five launches per layer behind an event of the serving GPU (ink2/peer.py, rtx/peer.cuh). The same bits (prompt
+# log-probabilities and greedy texts identical); about +7% decode steps at 1 request and +4% at 8 and 16 in the fast
+# profile, +3 / +1 / +1% with BAND4=1. Nothing runs on the RTX between two steps; during a step it polls, which
+# costs about 12 W there. Steps that vLLM captures in pieces (mixed batches) keep the launches per layer. 0: the
+# launches per layer everywhere. INK2_BAND_PEER_MXFP8=0 keeps them for the exact band's MXFP8 layers only.
+export INK2_BAND_PEER=${INK2_BAND_PEER:-$INK2_MEGA}
 STATE=${STATE:-$E/state}
 log() { echo "[ink2 $(date +%T)] $*"; }
 
