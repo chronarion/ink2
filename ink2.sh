@@ -2,10 +2,14 @@
 # ink2: Inkling 2 Small on one DGX Station GB300 (vLLM's Inkling 2 model; routed experts split between GPU memory and
 # Grace memory, ink2/split.py).
 #   ink2.sh up | down | status | logs
-#   PROFILE=fast ink2.sh up: also the RTX PRO 6000 (3-bit copies of the warm experts), GPTQ NVFP4 layers 40-47 and a
-#   larger hot set, from FAST_DIR (the "fast" folder of huggingface.co/chronarion/Inkling-2-Small-ink2)
-#   BAND4=1 ink2.sh up (standard profile, needs the RTX PRO 6000): the next most used experts of every layer also go to
-#   the RTX as their official bytes and are computed there with the GB300's numerics (ink2/band4.py, rtx4/)
+#   PROFILE=gb300 (default): the official weights on the GB300 alone
+#   PROFILE=rtx: the same, and the next most used experts of every layer also go to the RTX PRO 6000 as their official
+#     bytes and are computed there with the GB300's numerics (ink2/band4.py, rtx4/); DSpark drafting
+#   PROFILE=rtx-fast: the RTX PRO 6000 holds 3-bit copies of the warm experts; GPTQ NVFP4 layers 40-47 and a larger
+#     hot set, from FAST_DIR (the "fast" folder of huggingface.co/chronarion/Inkling-2-Small-ink2); DSpark drafting
+#   PROFILE=long-rtx-fast: rtx-fast with a KV cache of 2M tokens (16 requests of 128K each), paid for with experts
+#     in GPU memory
+#   The names of 1.4 still work: PROFILE=standard (gb300), BAND4=1 (rtx), PROFILE=fast (rtx-fast).
 #   ENTRY / ENTRY_ARGS (development): another entrypoint wrapping vllm, e.g. ENTRY=/nsys/bin/nsys
 #   ENTRY_ARGS="profile ... -o /prof/run vllm" with DOCKER_EXTRA mounting /opt/nvidia/nsight-systems at /nsys
 set -euo pipefail
@@ -16,11 +20,31 @@ IMG=${IMG:-vllm/vllm-openai:inkling-2-small-arm64}
 MODEL=${MODEL:-$(ls -d /data/hf/hub/models--thinkingmachines--Inkling-2-Small/snapshots/*/ 2>/dev/null | head -1)}
 GB=${GB:-GPU-73779fc7-ce41-b87b-5239-16e36ce490fe}
 RTX=${RTX:-GPU-84b21d5a-e28c-3068-93f1-5ca038d90ded}
-PROFILE=${PROFILE:-standard}
+# The profile's name -> the script's own switches: PROFILE (standard | fast), BAND4, KV_STREAMS. PROFILE_NAME is what
+# the logs say.
+PROFILE_ASKED=${PROFILE:-}
+case "${PROFILE:-}:${BAND4:-0}" in :1) PROFILE_ASKED="BAND4=1" ;; standard:1) PROFILE_ASKED="standard BAND4=1" ;; esac
+case "${PROFILE:-}" in
+  ""|standard)   if [ "${BAND4:-0}" = 1 ]; then PROFILE_NAME=rtx; else PROFILE_NAME=gb300; fi ;;
+  gb300)         if [ "${BAND4:-0}" = 1 ]; then echo "PROFILE=gb300 does not use the RTX; the profile with BAND4=1 is PROFILE=rtx"; exit 2; fi
+                 PROFILE_NAME=gb300 ;;
+  rtx)           PROFILE_NAME=rtx ;;
+  fast|rtx-fast) PROFILE_NAME=rtx-fast ;;
+  long-rtx-fast) PROFILE_NAME=long-rtx-fast ;;
+  *) echo "PROFILE is gb300 (default), rtx, rtx-fast or long-rtx-fast"; exit 2 ;;
+esac
+case $PROFILE_NAME in
+  gb300)         PROFILE=standard; BAND4=0 ;;
+  rtx)           PROFILE=standard; BAND4=1 ;;
+  rtx-fast)      if [ "${BAND4:-0}" = 1 ]; then echo "BAND4=1 belongs to PROFILE=rtx (rtx-fast has its own RTX band)"; exit 2; fi; PROFILE=fast ;;
+  long-rtx-fast) if [ "${BAND4:-0}" = 1 ]; then echo "BAND4=1 belongs to PROFILE=rtx (rtx-fast has its own RTX band)"; exit 2; fi; PROFILE=fast
+                 # 2.06 requests of 1M tokens = 2,160,066 tokens: 16 requests of 128K each need 2,129,920
+                 KV_STREAMS=${KV_STREAMS:-2.06} ;;
+esac
 if [ "$PROFILE" = fast ]; then
   FAST_DIR=${FAST_DIR:-$(ls -d /data/hf/hub/models--chronarion--Inkling-2-Small-ink2/snapshots/*/fast 2>/dev/null | head -1)}
   if [ ! -d "${FAST_DIR:-}/band" ] || [ ! -d "$FAST_DIR/gptq40" ] || [ ! -f "$FAST_DIR/placement.json" ]; then
-    echo "PROFILE=fast needs FAST_DIR with band/, gptq40/ and placement.json (got '${FAST_DIR:-}'; see README)"; exit 2
+    echo "PROFILE=$PROFILE_NAME needs FAST_DIR with band/, gptq40/ and placement.json (got '${FAST_DIR:-}'; see README)"; exit 2
   fi
   FAST_DIR=$(cd "$FAST_DIR" && pwd)
   DOCKER_EXTRA="${DOCKER_EXTRA:-} -v $FAST_DIR:$FAST_DIR:ro"
@@ -39,8 +63,6 @@ if [ "$PROFILE" = fast ]; then
   # with drafting the placement is picked by the free GPU memory (place_pick below; the files in placement/ keep
   # fewer experts in GPU memory and the band as it is, for a larger KV cache)
   if [ -z "$SPEC" ]; then export INK2_PLACEMENT=${INK2_PLACEMENT:-$FAST_DIR/$FAST_PLACEMENT}; fi
-elif [ "$PROFILE" != standard ]; then
-  echo "PROFILE is standard (default) or fast"; exit 2
 fi
 # BAND4=1 (standard profile): the exact RTX band. The official weights stay as they are: the experts in GPU memory and
 # the KV cache do not change; the next most used experts of every layer (placement "warm" counts, tools/mkplace4.py)
@@ -57,7 +79,6 @@ fi
 # costs next to a row read from Grace memory (ink2/follow.py); 0 keeps the band's experts where they are (quick cells,
 # 11-28: +2.6 / +4.3 / +4.7% at 1 / 8 / 16 requests with it). INK2_BAND_MIN_T=2: one-row calls skip the RTX.
 if [ "${BAND4:-0}" = 1 ]; then
-  if [ "$PROFILE" != standard ]; then echo "BAND4=1 is for the standard profile (the fast profile has its own RTX band)"; exit 2; fi
   SPEC=${SPEC-'{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic","num_speculative_tokens_per_batch_size":[[1,1,3],[2,16,1],[17,32,0]]}'}
   case "${BAND4_RULE:-all}" in nv|all) ;; *) echo "BAND4_RULE is all (default: every layer) or nv (NVFP4 layers only)"; exit 2 ;; esac
   if [ "${1:-}" = up ] && command -v nvidia-smi >/dev/null 2>&1; then
@@ -91,9 +112,6 @@ MAXLEN=${MAXLEN:-1048576}
 # 21.4-22.0K) and takes about 7.5 GiB more (buffers 5 GiB, and one full-length request needs 2.5 GiB more KV cache);
 # MAXBT=8192 gives that memory back to the experts (place_pick below then picks a larger set).
 MAXBT=${MAXBT:-16384}
-# KV_STREAMS: how many requests of MAXLEN tokens the KV cache must hold (default 1.06). KV=2M is short for
-# KV_STREAMS=2.06: room for 16 requests of 128K tokens each (2,129,920 tokens), paid for with experts in GPU memory.
-case "${KV:-}" in "") ;; 2M|2m) KV_STREAMS=${KV_STREAMS:-2.06} ;; *) echo "KV is 2M (or unset); for other sizes set KV_STREAMS"; exit 2 ;; esac
 # share of the GB300's memory vLLM may use. 0.98 (1.4: 0.94): vLLM keeps its own margin on top of what it measures
 # (0.75 x its warm-up peak), and with 0.98 the stress panel's least free memory was 3.2-5.9 GiB in every profile.
 # The standard profile on the GB300 alone takes 0.975 with chunks above 8,192 tokens: its long prompts then need about
@@ -239,7 +257,8 @@ kv_check() {    # after a start: the cache's size against KV_STREAMS requests of
 up() {
   down
   mkdir -p $STATE/vllm $STATE/triton $STATE/flashinfer
-  log "starting: profile $PROFILE${SPEC:+ + speculative decoding}, port $PORT, max model length $MAXLEN, placement ${INK2_PLACEMENT:-none (INK2_HOT ${INK2_HOT:-192})}"
+  if [ -n "$PROFILE_ASKED" ] && [ "$PROFILE_ASKED" != "$PROFILE_NAME" ]; then log "profile: $PROFILE_ASKED is $PROFILE_NAME (the 1.4 names still work)"; fi
+  log "starting: profile $PROFILE_NAME${SPEC:+ + speculative decoding}, port $PORT, max model length $MAXLEN, placement ${INK2_PLACEMENT:-none (INK2_HOT ${INK2_HOT:-192})}"
   # every INK2_* variable of this shell goes into the container (below): all of them on one line, so a leftover one shows
   log "INK2 variables: $(env | grep "^INK2_[A-Z0-9_]*=" | sort | tr '\n' ' ')"
   docker run -d --name $NAME --restart no $GPUS --ipc host --network host \
