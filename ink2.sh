@@ -149,7 +149,7 @@ place_pick() {
 }
 if [ -z "${INK2_PLACEMENT:-}" ] && [ "$PROFILE" = standard ]; then
   if [ "${BAND4:-0}" = 1 ]; then
-    INK2_PLACEMENT=/ink2engine/placement/$(place_pick 29.50 34.47 3.12 5.73 2.25 16 "171.8:band4-all-92-count172-dspark.json 164.4:band4-all-92-count164-dspark.json 153.8:band4-all-86-dspark.json")
+    INK2_PLACEMENT=/ink2engine/placement/$(place_pick 29.50 35.90 3.12 5.73 2.25 16 "171.8:band4-all-92-count172-dspark.json 163.9:band4-all-92-count164-dspark.json 153.8:band4-all-86-dspark.json")
   else
     INK2_PLACEMENT=/ink2engine/placement/$(place_pick 22.70 27.67 2.62 5.23 2.00 13 "183.9:gen-count184-s16.json 176.9:gen-count177-s16.json 166.1:gen-count167-s64.json 158.9:gen-count159-s64.json 153.8:gen-count154-s64.json")
   fi
