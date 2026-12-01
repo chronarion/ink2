@@ -135,6 +135,24 @@ def _override_file(layer):
     return path, fmt
 
 
+_QC = []        # the checkpoint's quantization config (install() keeps it: which layers hold MXFP8 experts)
+
+
+def _sf6_max(pl, E, H):
+    """the largest hot set among the placement's NVFP4 layers (the size of the scale bytes they share, ink2/sf6.py)"""
+    if "sf6_max" not in pl:
+        qc = _QC[0] if _QC else None
+
+        def nvfp4(layer):
+            ovr = _override_file(layer)
+            if ovr is not None:
+                return ovr[1] == "nvfp4"
+            return qc is None or not qc.is_mxfp8_layer(layer)
+        hs = [int(h) for l, h in pl["hot"].items() if nvfp4(int(l)) and 0 < int(h) < E]
+        pl["sf6_max"] = max(hs + [H])
+    return max(pl["sf6_max"], H)
+
+
 def _host_tensor(shape, dtype, device):
     """a tensor in registered (pinned) host memory, returned as a device view the kernels can read in place"""
     from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
@@ -366,7 +384,7 @@ class SplitExperts(nn.Module):
         args = (self.nvfp4, shapes, config.num_experts_per_tok, config.mlp_gate_softcap, config.mlp_up_softcap)
         # 6-bit scale codes for the part in GPU memory (NVFP4 layers; ink2/sf6.py): the shared scale bytes are sized
         # for the largest hot set of the placement
-        sf6_max = max(int(h) for h in (list(pl["hot"].values()) or [H])) if (_SF6 and self.nvfp4 and 0 < H < E) else 0
+        sf6_max = _sf6_max(pl, E, H) if (_SF6 and self.nvfp4 and 0 < H < E) else 0
         self.hot = _Part(H, 0, *args, host=False, sf6_max=sf6_max)
         self.cold = _Part(E - H, H, *args, host=True)
         from ink2 import debug as _dbg
@@ -688,13 +706,22 @@ class SplitMoE(nn.Module):
         ex, st, T = self.experts, self.experts.stage, x.shape[0]
         from ink2 import debug as _dbg
         _dbg.sync(f"before layer {ex.layer_id} T={T} (staged)")
-        ex.hot.expand()
+        # 6-bit scale codes (ink2/sf6.py): the hot part's scale bytes are unpacked on the side stream while the first
+        # two parts run (they read the staging buffer and Grace memory); the hot part waits for them
+        unpacking = any(ex.hot.sf6.values())
+        if unpacking:
+            main, side = torch.cuda.current_stream(), _side_stream()
+            side.wait_stream(main)
+            with torch.cuda.stream(side):
+                ex.hot.expand()
         st.ready(cap)
         gate = self.gate
         buf, g, mem = st.workspace(T, x.shape[1])
         partials = k_group_partials(x, gate.weight)     # the router GEMV, once for the three parts
         src = []
         for part in st.parts:                           # staged, rest, hot
+            if unpacking and part is st.hot:
+                main.wait_stream(side)
             plan = st.plan(T, part)
             (src2dst, gammas, rows, tiles), quantized = _stage.route_into(mem, partials, x, gate, part, plan, is_padding)
             _stage.bmm_into(buf, quantized, part.w13_weight, part.w13_weight_scale, part.ones, tiles, plan, 0)
@@ -814,6 +841,8 @@ def install():
     orig_init = _model.Inkling2DecoderLayer.__init__
 
     def __init__(self, config, layer_id, quant_config, prefix):
+        if quant_config is not None and not _QC:
+            _QC.append(quant_config)
         orig_moe = _model.Inkling2MoE
         _model.Inkling2MoE = lambda cfg, fmt: SplitMoE(cfg, fmt, layer_id)
         try:
