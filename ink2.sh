@@ -65,7 +65,10 @@ if [ "${BAND4:-0}" = 1 ]; then
     esac
   fi
   export INK2_BAND=official INK2_BAND_MAX=${INK2_BAND_MAX:-32} INK2_FOLLOW_BAND=${INK2_FOLLOW_BAND:-0.25}
-  export INK2_PLACEMENT=${INK2_PLACEMENT:-/ink2engine/placement/band4-${BAND4_RULE:-all}-86${SPEC:+-dspark}.json}
+  # the default rule with drafting picks its placement by the free GPU memory (place_pick below); the others keep 1.4's
+  if [ "${BAND4_RULE:-all}" != all ] || [ -z "$SPEC" ]; then
+    export INK2_PLACEMENT=${INK2_PLACEMENT:-/ink2engine/placement/band4-${BAND4_RULE:-all}-86${SPEC:+-dspark}.json}
+  fi
   RTX_SRC=${RTX_SRC:-$E/rtx4}
 fi
 # INK2_BAND (dir of TR3 band weights, ink2/band.py; "official": ink2/band4.py): the RTX joins the container as cuda:1
@@ -81,10 +84,14 @@ if [ -n "${INK2_BAND:-}" ]; then
   GPUS="$GPUS --device nvidia.com/gpu=$RTX -e CUDA_VISIBLE_DEVICES=$GB,$RTX -v $(cd $RTX_SRC && pwd):/ink2rtx:ro -e CPATH=/ink2engine/inc"
 fi
 MAXLEN=${MAXLEN:-1048576}
-# prompt tokens per step: a prompt is read in chunks of this many tokens
-MAXBT=${MAXBT:-8192}
-# expert placement (engine/placement/*.json, built by tools/mkplace.py from decode routing counts)
-export INK2_PLACEMENT=${INK2_PLACEMENT:-/ink2engine/placement/gen-count167-s64.json}
+# prompt tokens per step: a prompt is read in chunks of this many tokens. 16,384 with a 3 GB staging buffer reads
+# prompts 40-55% faster than 8,192 with 1.5 GB (12-01: standard 12.6K -> 17.7-18.5K tokens per second, fast 14.5K ->
+# 21.4-22.0K) and takes about 7.5 GiB more (buffers 5 GiB, and one full-length request needs 2.5 GiB more KV cache);
+# MAXBT=8192 gives that memory back to the experts (place_pick below then picks a larger set).
+MAXBT=${MAXBT:-16384}
+# share of the GB300's memory vLLM may use. 0.98 (1.4: 0.94): vLLM keeps its own margin on top of what it measures
+# (0.75 x its warm-up peak), and with 0.98 the stress panel's least free memory was 3.2-5.9 GiB in every profile.
+GPU_MEM_UTIL=${GPU_MEM_UTIL:-0.98}
 # routing counts the placement was built from: the promotion's prior (ink2/follow.py)
 export INK2_FOLLOW_PRIOR=${INK2_FOLLOW_PRIOR:-/ink2engine/placement/counts-gen.json}
 # INK2_FOLLOW_SWAPS: experts the promotion may trade per tick of 8 steps (ink2/follow.py: 4). The standard profile on
@@ -107,8 +114,47 @@ export INK2_CONVSTATE=${INK2_CONVSTATE:-1}
 # at 8,192 tokens, 1.2 GB at 16,384), and the first half of a layer's copy must fit below them: a buffer sized for
 # 8,192-token chunks leaves that half little room at 16,384 (standard) or cannot hold the rows at all (fast: they
 # then take 1.2 GB of their own, which the KV cache loses). The outputs do not depend on the buffer's size.
-stage_gb() { if [ "$MAXBT" -gt 8192 ]; then awk -v b="$1" -v m="$MAXBT" 'BEGIN { printf "%g", b * m / 8192 }'; else echo "$1"; fi; }
-if [ "$PROFILE" = fast ]; then export INK2_STAGE_GB=${INK2_STAGE_GB:-$(stage_gb 1.0)}; else export INK2_STAGE_GB=${INK2_STAGE_GB:-$(stage_gb 1.5)}; fi
+stage_gb() { if [ "$MAXBT" -gt 8192 ]; then awk -v m="$MAXBT" 'BEGIN { printf "%g", 1.5 * m / 8192 }'; else echo "$1"; fi; }
+if [ "$PROFILE" = fast ]; then STAGE_DEF=$(stage_gb 1.0); else STAGE_DEF=$(stage_gb 1.5); fi
+export INK2_STAGE_GB=${INK2_STAGE_GB:-$STAGE_DEF}
+# Expert placement (placement/*.json: tools/mkplace.py, tools/mkplace4.py from decode routing counts). The more experts
+# stay in GPU memory, the fewer rows are read from Grace memory (the slowest part of a decode step at 8-16 requests),
+# and the less is left for the KV cache. Rule: the KV cache holds KV_STREAMS (1.06) requests of MAXLEN tokens, the rest
+# goes to the experts. place_pick takes the largest shipped placement that leaves that much:
+#     KV = min(GPU_MEM_UTIL x total, free - vLLM's margin) - FIXED - experts in GPU memory
+# with FIXED (the other weights, prompt buffers, CUDA graphs, vLLM's warm-up peak) as measured per profile at 8,192 and
+# 16,384-token chunks on a DGX Station GB300 (12-01) and the free memory nvidia-smi reports now, so a machine with
+# less free memory gets a smaller expert set, not a smaller KV cache. The placements differ only in where an expert's
+# bytes lie: the outputs are the same. INK2_PLACEMENT=<file> skips the rule; `up` checks the result either way.
+# place_pick FIXED8 FIXED16 PEAK8 PEAK16 BLOCK_MiB DRAFT_BLOCKS "GiB:file ..." (largest first; the last is the fallback)
+place_pick() {
+  local f8=$1 f16=$2 p8=$3 p16=$4 blk=$5 db=$6 list=$7 mem last
+  last=${list##* }; last=${last#*:}
+  mem=$(nvidia-smi --query-gpu=memory.free,memory.total --format=csv,noheader,nounits -i "$GB" 2>/dev/null | head -1 | tr -d ' ' || true)
+  case "$mem" in [0-9]*,[0-9]*) ;; *) echo "$last"; return 0 ;; esac
+  awk -v free="${mem%,*}" -v total="${mem#*,}" -v util="$GPU_MEM_UTIL" -v bt="$MAXBT" -v len="$MAXLEN" \
+      -v f8="$f8" -v f16="$f16" -v p8="$p8" -v p16="$p16" -v blk="$blk" -v db="$db" -v ks="${KV_STREAMS:-1.06}" \
+      -v sg="$INK2_STAGE_GB" -v sd="$STAGE_DEF" -v list="$list" 'BEGIN {
+    x = (bt > 8192) ? (bt - 8192) / 8192 : 0                    # between the two measured chunk sizes
+    fixed = f8 + (f16 - f8) * x + (sg - sd) * 0.9313; peak = p8 + (p16 - p8) * x
+    t = total / 1024 - 0.83; f = free / 1024 - 0.87             # what the server sees of nvidia-smi total and free (GiB)
+    margin = 0.75 * peak; if (margin < 1) margin = 1
+    allow = util * t; if (f - margin < allow) allow = f - margin
+    c = (1023 + 2 * bt) / 64; if (c > int(c)) c = int(c) + 1    # one request of MAXLEN tokens: KV blocks
+    n = len / 64; if (n > int(n)) n = int(n) + 1
+    need = ks * (n + 5 * (c + 1) + 6 * db) * blk / 1024
+    k = split(list, a, " ")
+    for (i = 1; i <= k; i++) { split(a[i], q, ":"); if (allow - fixed - q[1] - 0.3 >= need || i == k) { print q[2]; exit } }
+  }'
+}
+if [ -z "${INK2_PLACEMENT:-}" ] && [ "$PROFILE" = standard ]; then
+  if [ "${BAND4:-0}" = 1 ]; then
+    INK2_PLACEMENT=/ink2engine/placement/$(place_pick 29.50 34.47 3.12 5.73 2.25 16 "171.8:band4-all-92-count172-dspark.json 164.4:band4-all-92-count164-dspark.json 153.8:band4-all-86-dspark.json")
+  else
+    INK2_PLACEMENT=/ink2engine/placement/$(place_pick 22.70 27.67 2.62 5.23 2.00 13 "183.9:gen-count184-s16.json 176.9:gen-count177-s16.json 166.1:gen-count167-s64.json 158.9:gen-count159-s64.json 153.8:gen-count154-s64.json")
+  fi
+fi
+export INK2_PLACEMENT
 # the image's fused short convolution + AttnRes mix at one GPU (ink2/convmix.py): two kernels per layer instead of four,
 # but it adds in another order than the separate kernels and its result for a row depends on the batch (the standard
 # profile's request-order check: 92/96 and 169/192 with it, 96/96 and 189/192 without): fast profile only
@@ -194,7 +240,7 @@ up() {
     -e HF_HUB_OFFLINE=1 -e VLLM_LOGGING_LEVEL=INFO \
     --entrypoint ${ENTRY:-vllm} $IMG ${ENTRY_ARGS:-} serve $MODEL --served-model-name inkling-2-small Inkling-2-Small inkling2 \
     --tensor-parallel-size 1 --max-model-len $MAXLEN --max-num-seqs ${MAXSEQS:-32} --max-num-batched-tokens $MAXBT \
-    --gpu-memory-utilization ${GPU_MEM_UTIL:-0.94} \
+    --gpu-memory-utilization $GPU_MEM_UTIL \
     --reasoning-parser inkling --tool-call-parser inkling --enable-auto-tool-choice \
     ${SPEC:+--speculative-config "$SPEC"} ${EXTRA_ARGS:-} \
     --host 0.0.0.0 --port $PORT >/dev/null

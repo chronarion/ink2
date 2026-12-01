@@ -6,6 +6,8 @@ Blocks keep the number of distinct hot counts small: vLLM's route kernel compile
    python3 mkplace.py COUNTS.json HBM_GiB OUT.json [STEP=64]
    LAYOUT=native (default: NVFP4 layers 0-39, MXFP8 layers 40-47, as the official checkpoint) | nvfp4 | mxfp8
    (the bytes per expert of every layer, e.g. when an INK2_EXPERT_OVERRIDE serves layers 40-47 as NVFP4)
+   MX_MIN=OTHER.json: layers 40-47 keep at least OTHER's experts in GPU memory (for BAND4=1, where an MXFP8 expert
+   that moves to the RTX is summed in another order: a new placement then moves none there, see mkplace4.py MX_KEEP)
 
 COUNTS.json: {"<layer>": [rows per checkpoint expert id]}, as INK2_COUNT writes (placement/counts-gen.json: 267K
 generated tokens of a general corpus)."""
@@ -27,6 +29,11 @@ for l in range(L):
         blocks.append((sum(C[str(l)][e] for e in order[l][s:s + step]) / step, l, s))
 hot = [0] * L
 used = 0.0
+if os.environ.get("MX_MIN"):          # layers 40-47 keep at least this placement's experts in GPU memory
+    M = json.load(open(os.environ["MX_MIN"]))["hot"]
+    for l in range(40, L):
+        hot[l] = int(M[str(l)]) // step * step
+        used += b[l] * hot[l]
 for v, l, s in sorted(blocks, key=lambda t: -t[0]):
     if hot[l] == s and used + b[l] * step <= budget:
         hot[l] += step

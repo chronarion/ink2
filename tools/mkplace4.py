@@ -12,6 +12,10 @@ experts are taken in that order while the RTX budget lasts, each costing its own
 A read saved is worth bytes / C2C rate and costs the same bytes of RTX memory, so the count alone ranks them, whatever
 the format ("all"). "nv" keeps layers 40-47 (MXFP8 in the official checkpoint) off the RTX. At most 256 per layer
 (rtx4/moe4i.cu). STEP rounds every W down to a multiple (the band's routing needs no compile key per W).
+MX_KEEP=OTHER.json: in layers 40-47 the band takes only experts that OTHER (an earlier band placement) has on the
+RTX. An MXFP8 expert's sums are rounded in another order on the RTX than on the GB300, so with this (and a BASE built
+with mkplace.py's MX_MIN=OTHER) no MXFP8 expert is computed on the RTX that was not before; NVFP4 experts give the same
+bits on either GPU.
 
 With numpy it then prints a timing MODEL of the MoE's critical path per layer and step for the standard profile (hot +
 C2C) and for the band, rows of a step picking experts independently with the counts' frequencies (unrelated
@@ -52,7 +56,12 @@ def load(counts, base):
 
 
 def fill(H, p, budget, rule, step=1):
-    cand = sorted(((p[l][i], l, i) for l in range(L) for i in range(H[l], E) if rule == "all" or l < 40), key=lambda t: (-t[0], t[1], t[2]))
+    top = [E] * L
+    if os.environ.get("MX_KEEP"):     # layers 40-47: only experts that this placement already has on the RTX
+        K = json.load(open(os.environ["MX_KEEP"]))
+        for l in range(40, L):
+            top[l] = int(K["hot"][str(l)]) + int(K.get("warm", {}).get(str(l), 0))
+    cand = sorted(((p[l][i], l, i) for l in range(L) for i in range(H[l], top[l]) if rule == "all" or l < 40), key=lambda t: (-t[0], t[1], t[2]))
     W, used = [0] * L, 0.0
     for q, l, i in cand:
         if i != H[l] + W[l] or W[l] >= min(NBMAX, E - H[l] - 1):
