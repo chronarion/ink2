@@ -134,6 +134,33 @@ down() { docker rm -f $NAME >/dev/null 2>&1 || true
   for i in $(seq 1 60); do docker inspect $NAME >/dev/null 2>&1 || break; sleep 1; done   # removal can lag behind rm -f
   log down; }
 
+# The KV cache must hold at least one request of MAXLEN tokens: vLLM does not start otherwise, and kv_note says so in
+# plain words. KV_STREAMS (default 1.06): how many such requests the cache should hold. Below it `up` says so (with
+# KV_STRICT=1 it stops the server): a machine with less free GPU memory than the placement assumes is then noticed
+# at the start, not at the first long prompt.
+KV_STREAMS=${KV_STREAMS:-1.06}
+kv_note() {     # after a failed start: was it the KV cache?
+  local l n
+  l=$(docker logs $NAME 2>&1 | grep -E "To serve at least one request with the model's max seq len|No available memory for the cache blocks" | tail -1 || true)
+  if [ -n "$l" ]; then
+    log "the GPU has too little free memory for one request of $MAXLEN tokens: the experts kept in GPU memory, the prompt buffers and the KV cache of one full-length request do not fit together"
+    n=$(echo "$l" | grep -oE 'estimated maximum model length is [0-9]+' | tr -dc 0-9 || true)
+    if [ -n "$n" ]; then log "as it is, the longest request that fits has about $n tokens (MAXLEN=$n)"; fi
+    log "check that nothing else uses the GB300 (nvidia-smi), or start with a smaller MAXLEN, a smaller MAXBT, or a placement that keeps fewer experts in GPU memory (INK2_PLACEMENT)"
+  fi
+}
+kv_check() {    # after a start: the cache's size against KV_STREAMS requests of MAXLEN tokens
+  local tok
+  tok=$(docker logs $NAME 2>&1 | grep -oE 'KV cache size: [0-9,]+ tokens' | tail -1 | tr -dc 0-9 || true)
+  if [ -z "$tok" ]; then log "KV cache size not found in the server's log: not checked"; return 0; fi
+  log "KV cache: $tok tokens = $(awk -v t="$tok" -v m="$MAXLEN" 'BEGIN { printf "%.3f", t / m }') requests of $MAXLEN tokens"
+  if awk -v t="$tok" -v m="$MAXLEN" -v k="$KV_STREAMS" 'BEGIN { exit !(t < k * m) }'; then
+    log "note: that is below KV_STREAMS=$KV_STREAMS. The GPU has less free memory than this placement assumes (another process on the GB300? nvidia-smi shows it), or MAXBT, INK2_STAGE_GB or the placement take more than the defaults"
+    if [ "${KV_STRICT:-0}" = 1 ]; then log "KV_STRICT=1: stopping the server"; down; return 1; fi
+  fi
+  return 0
+}
+
 up() {
   down
   mkdir -p $STATE/vllm $STATE/triton $STATE/flashinfer
@@ -154,9 +181,9 @@ up() {
     --host 0.0.0.0 --port $PORT >/dev/null
   for i in $(seq 1 240); do
     st=$(docker inspect -f '{{.State.Status}}' $NAME 2>/dev/null || echo missing)
-    [ "$st" != running ] && { log "container $st"; docker logs --tail 40 $NAME 2>&1; return 1; }
+    [ "$st" != running ] && { log "container $st"; docker logs --tail 40 $NAME 2>&1; kv_note; return 1; }
     if [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:$PORT/health)" = 200 ]; then
-      log "ready on :$PORT after $((i*15)) s"; return 0
+      log "ready on :$PORT after $((i*15)) s"; kv_check; return $?
     fi
     sleep 15
   done

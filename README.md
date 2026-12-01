@@ -355,6 +355,7 @@ counts; `bench/` holds the checks and benchmarks. The fast profile's weights and
 | `MAXLEN` | 1048576 | maximum context length |
 | `MAXSEQS` | 32 | maximum requests decoded together |
 | `MAXBT` | 8192 | prompt tokens per step (more reads prompts faster and needs more KV room) |
+| `KV_STREAMS` | 1.06 | how many requests of `MAXLEN` tokens the KV cache should hold: `up` prints what it holds and says so if that is less (`KV_STRICT=1`: it then stops the server). Below one request vLLM does not start at all |
 | `GPU_MEM_UTIL` | 0.94 | share of GPU memory vLLM may use |
 | `SPEC` | fast and `BAND4=1`: DSpark (3 / 1 / 0 drafts for 1 / 2-16 / 17+ requests); standard: off | vLLM `--speculative-config` JSON; empty turns drafting off |
 | `EXTRA_ARGS` | | more `vllm serve` arguments |
