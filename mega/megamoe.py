@@ -1,4 +1,4 @@
-"""The NVFP4 MoE megakernel (include/ink2_mega/sm100_nvfp4_mega.cuh): build, tensor maps, launch.
+"""The MoE megakernels (include/ink2_mega/sm100_nvfp4_mega.cuh, sm100_mxfp8_mega.cuh): build, tensor maps, launch.
 
     import megamoe
     k = megamoe.Kernel(device, block_m=16)                      # nvcc build (cached), module load, launch sizes
@@ -31,9 +31,15 @@ A call's layout (the routing kernel's outputs; `Layout` allocates them, a routin
     tile_expert, tile_end                        int32 [tiles]: expert (within its part) and end row (tile * BLOCK_M +
                                                  rows) per tile
     num_tiles   int32 [2]                        tiles of the GPU part, tiles of the host part
-    task_counts uint32 [160], tile_words uint64 [2 tiles]   zero before every launch
+    task_counts uint32 [160], tile_words uint64 [2 tiles]   zero before every launch (the kernel's claim counters in
+                                                 words 0, 32, 64, 96, 128 and its seen word, 144; two words per tile)
 
-The kernel is built by nvcc from this directory's headers and the DeepGEMM headers of the serving image
+fmt="mxfp8" (Kernel): the kernel for layers with MXFP8 experts (e4m3 values, one power-of-two scale per 32 on both
+operands): w13 e4m3 [E, 2 I, H], s13 uint8 [E, 2 I, H / 32], w2 e4m3 [E, H, I], s2 uint8 [E, H, I / 32] in the same
+TRT-LLM layout, no amax and no denominator; values uint8 [tiles * BLOCK_M, H], scales uint8 [tiles, H / 128, 512]
+(exponent bytes), no row_scale: gate / up = bf16(S1), a quantized to MXFP8 per 32 columns, down = bf16(S2).
+
+The kernels are built by nvcc from this directory's headers and the DeepGEMM headers of the serving image
 (vllm/third_party/deep_gemm/include: CUTLASS, CuTe and DeepGEMM's small PTX helpers)."""
 import ctypes
 import hashlib
@@ -52,12 +58,18 @@ NVCC_FLAGS = ["--cubin", "--gpu-architecture=sm_103f", "-O3", "--compiler-option
 # Columns of an activation row whose quantization error term is fused (the image's activation kernel for calls of up
 # to 2,048 tokens; see exact.cuh)
 ACT_FMA_COLS = 2048
+# Stages of 128 inputs per pipeline stage of the MXFP8 kernel (2: 32 KB of weights per stage and CTA, as the TRT-LLM
+# MXFP8 kernels read)
+MX8_TILES_PER_STAGE = 2
+# per format: the header, its configuration template and its kernel
+FORMATS = {"nvfp4": ("sm100_nvfp4_mega.cuh", "MegaConfig", "sm100_nvfp4_mega_impl"),
+           "mxfp8": ("sm100_mxfp8_mega.cuh", "Mx8Config", "sm100_mxfp8_mega_impl")}
 SOURCE = """
-#include <ink2_mega/sm100_nvfp4_mega.cuh>
+#include <ink2_mega/{header}>
 
 using namespace ink2_mega;
 
-using Config = MegaConfig<{cfg_params}>;
+using Config = {config}<{cfg_params}>;
 
 __global__ void ink2_mega_info(uint32_t* out) {{
     if (blockIdx.x == 0 and threadIdx.x == 0) {{
@@ -70,7 +82,7 @@ __global__ void ink2_mega_info(uint32_t* out) {{
 }}
 
 static void __instantiate_kernel() {{
-    auto ptr = reinterpret_cast<void*>(&sm100_nvfp4_mega_impl<{params}>);
+    auto ptr = reinterpret_cast<void*>(&{impl}<{params}>);
 }};
 """
 
@@ -107,11 +119,33 @@ def _headers():
     return [os.path.join(d, n) for n in sorted(os.listdir(d)) if n.endswith(".cuh")]
 
 
-def build(params, build_dir, include=None, nvcc="/usr/local/cuda/bin/nvcc", extra=(), keep=False):
+def kernel_params(fmt="nvfp4", hidden=4608, inter=2304, topk=8, block_m=16, max_tiles=256, stages=None, hbm_stages=None,
+                  sms=152, act_fma_cols=ACT_FMA_COLS, tiles_per_stage=MX8_TILES_PER_STAGE, static_first_wave=True):
+    """(the kernel's template parameters, pipeline stages of the lane's CTAs, of the others).
+    NVFP4: 9 stages for the lane's CTAs in a call with host tiles (host memory is far away: more bytes in flight keep
+    its reads at the link's rate), and for the others 6 with 16-row tiles (a release waits for the SM's loads in
+    flight: fewer stages hand a tile over sooner, and the stream holds its rate), 9 with 32-row tiles (calls of 17-32
+    rows read more experts). MXFP8: a stage holds twice the bytes, and 6 stages fill an SM's shared memory"""
+    if fmt == "nvfp4":
+        stages = stages or 9
+        hbm_stages = hbm_stages or min(stages, 6 if block_m <= 16 else 9)
+        extra = act_fma_cols
+    else:
+        assert fmt == "mxfp8" and block_m == 16
+        stages = stages or 12 // tiles_per_stage
+        hbm_stages = hbm_stages or stages
+        extra = tiles_per_stage
+    params = (f"{hidden}, {inter}, {topk}, {block_m}, 128, 128, {max_tiles}, {stages}, {sms}, {extra}, "
+              f"{'true' if static_first_wave else 'false'}, {hbm_stages}")
+    return params, stages, hbm_stages
+
+
+def build(params, build_dir, include=None, nvcc="/usr/local/cuda/bin/nvcc", extra=(), keep=False, fmt="nvfp4"):
     """the cubin of one instantiation (cached by the hash of its sources and flags); keep: also the PTX and SASS"""
     include = include or deep_gemm_include()
-    # (the kernel takes one parameter more than MegaConfig: the pipeline depth of the CTAs outside the lane)
-    src = SOURCE.format(params=params, cfg_params=params.rsplit(",", 1)[0])
+    header, config, impl = FORMATS[fmt]
+    # (the kernel takes one parameter more than its configuration: the pipeline depth of the CTAs outside the lane)
+    src = SOURCE.format(params=params, cfg_params=params.rsplit(",", 1)[0], header=header, config=config, impl=impl)
     key = hashlib.sha256()
     for part in [src, *(open(h).read() for h in _headers()), " ".join(NVCC_FLAGS), " ".join(extra), include]:
         key.update(part.encode())
@@ -132,6 +166,11 @@ def build(params, build_dir, include=None, nvcc="/usr/local/cuda/bin/nvcc", extr
     return cubin
 
 
+def build_fmt(fmt, build_dir, extra=(), **kw):
+    """the cubin of a format's kernel with kernel_params' defaults"""
+    return build(kernel_params(fmt, **kw)[0], build_dir, extra=extra, fmt=fmt)
+
+
 _PROMOTION = {0: cu.CUtensorMapL2promotion.CU_TENSOR_MAP_L2_PROMOTION_NONE,
               64: cu.CUtensorMapL2promotion.CU_TENSOR_MAP_L2_PROMOTION_L2_64B,
               128: cu.CUtensorMapL2promotion.CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
@@ -150,7 +189,11 @@ _FP4 = cu.CUtensorMapDataType.CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN8B
 _U8 = cu.CUtensorMapDataType.CU_TENSOR_MAP_DATA_TYPE_UINT8
 _U32 = cu.CUtensorMapDataType.CU_TENSOR_MAP_DATA_TYPE_UINT32
 _SW = {0: cu.CUtensorMapSwizzle.CU_TENSOR_MAP_SWIZZLE_NONE, 32: cu.CUtensorMapSwizzle.CU_TENSOR_MAP_SWIZZLE_32B,
-       64: cu.CUtensorMapSwizzle.CU_TENSOR_MAP_SWIZZLE_64B}
+       64: cu.CUtensorMapSwizzle.CU_TENSOR_MAP_SWIZZLE_64B, 128: cu.CUtensorMapSwizzle.CU_TENSOR_MAP_SWIZZLE_128B}
+
+
+def _ptr(t):
+    return None if t is None else t.data_ptr()
 
 
 def _dense(t, shape, itemsize=1):
@@ -161,40 +204,37 @@ def _dense(t, shape, itemsize=1):
 
 class Kernel:
     """one compiled instantiation, loaded into the current CUDA context of `device`.
-    act_fma_cols: columns of an activation row quantized with the fused error term (2048: the serving image; other
-    values only for the tests' control builds); stages: pipeline depth (default by tile, see below); max_tokens: the
-    largest call (the dense buffers hold max_tokens * topk picks)"""
+    fmt: "nvfp4" or "mxfp8" (the experts' format); act_fma_cols (NVFP4): columns of an activation row quantized with
+    the fused error term (2048: the serving image; other values only for the tests' control builds); stages,
+    hbm_stages: pipeline depth of the lane's CTAs and of the others (defaults: kernel_params); tiles_per_stage (MXFP8):
+    128-input tiles per pipeline stage; max_tokens: the largest call (the dense buffers hold max_tokens * topk picks)"""
 
     def __init__(self, device, hidden=4608, inter=2304, topk=8, block_m=16, max_tiles=256, max_tokens=32, stages=None,
                  hbm_stages=None, sms=None, act_fma_cols=ACT_FMA_COLS, static_first_wave=True, build_dir=None,
-                 include=None, extra=(), keep=False):
+                 include=None, extra=(), keep=False, fmt="nvfp4", tiles_per_stage=MX8_TILES_PER_STAGE):
         self.device = torch.device(device)
-        # pipeline stages: 9 for the lane's CTAs in a call with host tiles (host memory is far away: more bytes in
-        # flight keep its reads at the link's rate), and for the others 6 with 16-row tiles (a release waits for the
-        # SM's loads in flight: fewer stages hand a tile over sooner, and the stream holds its rate), 9 with 32-row
-        # tiles (calls of 17-32 rows read more experts)
-        stages = stages or 9
-        hbm_stages = hbm_stages or min(stages, 6 if block_m <= 16 else 9)
-        self.stages, self.hbm_stages = stages, hbm_stages
+        self.fmt, self.nvfp4 = fmt, fmt == "nvfp4"
         self.H, self.I, self.topk, self.block_m, self.max_tiles = hidden, inter, topk, block_m, max_tiles
         self.max_tokens = max_tokens
         assert max_tiles * block_m >= max_tokens * topk, "every pick must fit a tile"
         self.block_k, self.block_n = 128, 128
-        self.store_block_m = 8 if block_m <= 16 else 16
+        # inputs per request of the weights' loads: a pipeline stage's 256 as 128 bytes per row (NVFP4;
+        # -DINK2_MEGA_NARROW_WEIGHTS: the trunk's 128 inputs, 64 bytes per row, for measurements); MXFP8: 128 inputs
+        self.weight_k = 256 if (fmt == "nvfp4" and "-DINK2_MEGA_NARROW_WEIGHTS" not in extra) else 128
         self.act_fma_cols = act_fma_cols
         with torch.cuda.device(self.device):
             torch.zeros(1, device=self.device)                       # the device's context is current on this thread
             self.sms = sms or torch.cuda.get_device_properties(self.device).multi_processor_count
-            params = (f"{hidden}, {inter}, {topk}, {block_m}, {self.block_n}, {self.block_k}, {self.store_block_m}, "
-                      f"{max_tiles}, {stages}, {self.sms}, {act_fma_cols}, {'true' if static_first_wave else 'false'}, "
-                      f"{hbm_stages}")
-            self.cubin = build(params, build_dir or os.path.join(HERE, "build"), include, extra=extra, keep=keep)
+            params, self.stages, self.hbm_stages = kernel_params(
+                fmt, hidden, inter, topk, block_m, max_tiles, stages, hbm_stages, self.sms, act_fma_cols, tiles_per_stage,
+                static_first_wave)
+            self.cubin = build(params, build_dir or os.path.join(HERE, "build"), include, extra=extra, keep=keep, fmt=fmt)
             with open(self.cubin, "rb") as f:
                 self.module = _ok(cu.cuModuleLoadData(f.read()))
             n = _ok(cu.cuModuleGetFunctionCount(self.module))
             funcs = {_ok(cu.cuFuncGetName(f)).decode(): f for f in _ok(cu.cuModuleEnumerateFunctions(n, self.module))}
             self.f_info = next(f for name, f in funcs.items() if "ink2_mega_info" in name)
-            self.f = next(f for name, f in funcs.items() if "sm100_nvfp4_mega_impl" in name)
+            self.f = next(f for name, f in funcs.items() if FORMATS[fmt][2] in name)
             info = torch.zeros(8, dtype=torch.int32, device=self.device)
             ptr = ctypes.c_void_p(info.data_ptr())
             params_ = (ctypes.c_void_p * 1)(ctypes.addressof(ptr))
@@ -228,11 +268,11 @@ class Kernel:
         args = MegaArgs(
             tile_expert=layout.tile_expert.data_ptr(), tile_end=layout.tile_end.data_ptr(),
             num_tiles=layout.num_tiles.data_ptr(), task_counts=layout.task_counts.data_ptr(),
-            tile_words=layout.tile_words.data_ptr(), row_scale=layout.row_scale.data_ptr(),
+            tile_words=layout.tile_words.data_ptr(), row_scale=_ptr(layout.row_scale),
             gammas=layout.gammas.data_ptr(), row_pick=layout.row_pick.data_ptr(), src2dst=layout.src2dst.data_ptr(),
-            w2_amax=weights.w2_amax.data_ptr(), w2_amax_host=weights.w2_amax_host.data_ptr(),
-            w2_den=weights.w2_den.data_ptr(), w2_den_host=weights.w2_den_host.data_ptr(), act=ws.act.data_ptr(),
-            act_bmax=ws.act_bmax.data_ptr(), row_scale2=ws.row_scale2.data_ptr(), l2_acts=ws.l2_acts.data_ptr(),
+            w2_amax=_ptr(weights.w2_amax), w2_amax_host=_ptr(weights.w2_amax_host),
+            w2_den=_ptr(weights.w2_den), w2_den_host=_ptr(weights.w2_den_host), act=_ptr(ws.act),
+            act_bmax=_ptr(ws.act_bmax), row_scale2=_ptr(ws.row_scale2), l2_acts=ws.l2_acts.data_ptr(),
             l2_sf=ws.l2_sf.data_ptr(), down=ws.down.data_ptr(), extra=None if extra is None else extra.data_ptr(),
             extra_done=None if extra_done is None else extra_done.data_ptr(), num_tokens=tokens, lane_clusters=lane,
             flags=STEAL if steal else 0, reserved=0, stamps=None if stamps is None else stamps.data_ptr(),
@@ -266,9 +306,10 @@ class Kernel:
 class Weights:
     """tensor maps over a part's expert tensors (TRT-LLM layout), read in place, and the down projection's scales; with
     `host`, the same for the part in host memory (device views of registered host memory: w13, s13, w2, s2, w2_amax,
-    w2_den). Without it, the host maps repeat the GPU part's (a call then has no host tiles)."""
+    w2_den). Without it, the host maps repeat the GPU part's (a call then has no host tiles). MXFP8: the scale
+    tensors hold exponent bytes, w2_amax and w2_den are None"""
 
-    def __init__(self, k, w13, s13, w2, s2, w2_amax, w2_den, host=None, host_promotion=256):
+    def __init__(self, k, w13, s13, w2, s2, w2_amax=None, w2_den=None, host=None, host_promotion=256):
         self.n = w13.shape[0]
         self.map_w13, self.map_s13, self.map_w2, self.map_s2 = self._maps(k, w13, s13, w2, s2, w2_amax, w2_den)
         self.w2_amax, self.w2_den = w2_amax, w2_den
@@ -289,23 +330,37 @@ class Weights:
     @staticmethod
     def _maps(k, w13, s13, w2, s2, w2_amax, w2_den, promotion=256):
         H, I, E = k.H, k.I, w13.shape[0]
+        if not k.nvfp4:
+            return Weights._maps_mx8(k, w13, s13, w2, s2, promotion)
         assert w2_amax.dtype == torch.float32 and w2_amax.is_contiguous() and w2_amax.numel() >= E
         assert w2_den.dtype == torch.float32 and w2_den.numel() >= 1
+        wk = k.weight_k                   # inputs per request: 128 (64 bytes per row) or 256 (128 bytes per row)
         with torch.cuda.device(k.device):
-            # gate / up rows as stored: 64-byte tiles of 128 rows
-            m_w13 = _tensor_map(_FP4, _dense(w13, (E, 2 * I, H // 2)), (H, E * 2 * I), (H // 2,), (k.block_k, k.block_n),
-                                _SW[64], promotion)
-            # block scales [row block][K chunk][128 words]
+            # both projections' rows as stored (the epilogues undo the shuffle): tiles of 128 rows
+            m_w13 = _tensor_map(_FP4, _dense(w13, (E, 2 * I, H // 2)), (H, E * 2 * I), (H // 2,), (wk, k.block_n),
+                                _SW[wk // 2], promotion)
+            m_w2 = _tensor_map(_FP4, _dense(w2, (E, H, I // 2)), (I, E * H), (I // 2,), (wk, k.block_n),
+                               _SW[wk // 2], promotion)
+            # their block scales [row block][K chunk][128 words]
             m_s13 = _tensor_map(_U32, _dense(s13, (E, 2 * I, H // 16)), (128, H // 64, E * 2 * I // 128),
-                                (512, H // 64 * 512), (128, k.block_k // 64, 1), _SW[0], promotion)
-            # down rows: each block of 32 stored rows is walked in the original row order (stored row 8 b + a holds
-            # row 4 a + b: dimension 1 is b with a stride of 8 rows, dimension 2 is a with a stride of one row)
-            kb = I // 2
-            m_w2 = _tensor_map(_U8, _dense(w2, (E, H, kb)), (kb, 4, 8, E * H // 32), (8 * kb, kb, 32 * kb),
-                               (k.block_k // 2, 4, 8, 4), _SW[64], promotion)
-            # their scales: word (32-row group d0, b, a) of a 128-row atom -> the atom in original row order
-            m_s2 = _tensor_map(_U32, _dense(s2, (E, H, I // 16)), (4, 4, 8, I // 64, E * H // 128),
-                               (128, 16, 512, I // 64 * 512), (4, 4, 8, k.block_k // 64, 1), _SW[0], promotion)
+                                (512, H // 64 * 512), (128, wk // 64, 1), _SW[0], promotion)
+            m_s2 = _tensor_map(_U32, _dense(s2, (E, H, I // 16)), (128, I // 64, E * H // 128),
+                               (512, I // 64 * 512), (128, wk // 64, 1), _SW[0], promotion)
+        return m_w13, m_s13, m_w2, m_s2
+
+    @staticmethod
+    def _maps_mx8(k, w13, s13, w2, s2, promotion=256):
+        """MXFP8: a byte per value, 128-byte tiles of 128 rows; one scale word per (row, 128 inputs), so a 128-row atom
+        per K chunk of 128 inputs"""
+        H, I, E = k.H, k.I, w13.shape[0]
+        with torch.cuda.device(k.device):
+            m_w13 = _tensor_map(_U8, _dense(w13, (E, 2 * I, H)), (H, E * 2 * I), (H,), (k.block_k, k.block_n),
+                                _SW[128], promotion)
+            m_w2 = _tensor_map(_U8, _dense(w2, (E, H, I)), (I, E * H), (I,), (k.block_k, k.block_n), _SW[128], promotion)
+            m_s13 = _tensor_map(_U32, _dense(s13, (E, 2 * I, H // 32)), (128, H // 128, E * 2 * I // 128),
+                                (512, H // 128 * 512), (128, 1, 1), _SW[0], promotion)
+            m_s2 = _tensor_map(_U32, _dense(s2, (E, H, I // 32)), (128, I // 128, E * H // 128),
+                               (512, I // 128 * 512), (128, 1, 1), _SW[0], promotion)
         return m_w13, m_s13, m_w2, m_s2
 
 
@@ -341,9 +396,10 @@ class Layout:
         bm, mt, H = k.block_m, k.max_tiles, k.H
         self.k = k
         z = carve or Carver(k.device)
-        self.values = z((mt * bm, H // 2), torch.uint8)
-        self.scales = z((mt, H // 64, 512), torch.uint8)
-        self.row_scale = z((mt * bm,), torch.float32)
+        vb, chunk = (H // 2, 64) if k.nvfp4 else (H, 128)       # bytes of a quantized row; inputs per scale word
+        self.values = z((mt * bm, vb), torch.uint8)
+        self.scales = z((mt, H // chunk, 512), torch.uint8)
+        self.row_scale = z((mt * bm,), torch.float32) if k.nvfp4 else None
         self.gammas = z((mt * bm,), torch.float32)
         self.row_pick = z((mt * bm,), torch.int32)
         self.src2dst = z((k.max_tokens * k.topk,), torch.int32)
@@ -353,15 +409,20 @@ class Layout:
         self.task_counts = z((160,), torch.int32)
         self.tile_words = z((2 * mt,), torch.int64)
         with torch.cuda.device(k.device):
-            self.map_values = _tensor_map(_FP4, _dense(self.values, (mt * bm, H // 2)), (H, mt * bm), (H // 2,),
-                                          (k.block_k, bm // 2), _SW[64])
-            self.map_scales = _tensor_map(_U32, _dense(self.scales, (mt, H // 64, 512)), (128, H // 64, mt),
-                                          (512, H // 64 * 512), (128, k.block_k // 64, 1), _SW[0])
+            if k.nvfp4:
+                self.map_values = _tensor_map(_FP4, _dense(self.values, (mt * bm, vb)), (H, mt * bm), (vb,),
+                                              (k.block_k, bm // 2), _SW[64])
+            else:
+                self.map_values = _tensor_map(_U8, _dense(self.values, (mt * bm, vb)), (H, mt * bm), (vb,),
+                                              (k.block_k, bm // 2), _SW[128])
+            self.map_scales = _tensor_map(_U32, _dense(self.scales, (mt, H // chunk, 512)), (128, H // chunk, mt),
+                                          (512, H // chunk * 512), (128, k.block_k // chunk, 1), _SW[0])
 
     @staticmethod
     def nbytes(k):
         bm, mt, H = k.block_m, k.max_tiles, k.H
-        return Carver.size([mt * bm * H // 2, mt * H // 64 * 512, 3 * 4 * mt * bm, 4 * k.max_tokens * k.topk, 4 * mt,
+        vb, chunk = (H // 2, 64) if k.nvfp4 else (H, 128)
+        return Carver.size([mt * bm * vb, mt * H // chunk * 512, 3 * 4 * mt * bm, 4 * k.max_tokens * k.topk, 4 * mt,
                             4 * mt, 8, 4 * 160, 8 * 2 * mt]) + 1024 * 4
 
     def reset(self):
@@ -371,7 +432,8 @@ class Layout:
 
     def fill(self, xq, xs, row_scale, ids, gam, host_from=None):
         """xq uint8 [T, H / 2], xs uint8 [T, H / 16] (row-major block scales), row_scale fp32 [T, topk] (per pick),
-        ids int [T, topk] (expert position or -1), gam fp32 [T, topk] -> the layout (host loop; not timed). Experts at
+        ids int [T, topk] (expert position or -1), gam fp32 [T, topk] -> the layout (host loop; not timed). MXFP8: xq
+        [T, H] e4m3 bytes, xs [T, H / 32] exponent bytes, row_scale None. Experts at
         positions >= host_from are the host part's (expert host_from is its first). Rows of an expert are its picks in
         (token, slot) order, in tiles of BLOCK_M rows; tiles in expert order, the GPU part's first (the routing
         kernel's rule)"""
@@ -413,19 +475,22 @@ class Layout:
         dev = k.device
         self.values.zero_()
         self.scales.zero_()
-        self.row_scale.zero_()
+        if self.row_scale is not None:
+            self.row_scale.zero_()
         self.gammas.zero_()
         self.row_pick.zero_()
         if dst:
             tok_t, dst_t = torch.tensor(tok, device=dev), torch.tensor(dst, device=dev)
             slot_t = torch.tensor(slot, device=dev)
-            self.values[dst_t] = xq[tok_t]
+            self.values[dst_t] = xq.view(torch.uint8)[tok_t]
             # scale (row r of tile, block c) at [tile, c // 4, 16 r + c % 4]
-            c = torch.arange(k.H // 16, device=dev)
+            nsc = xs.shape[1]                                    # block scales per row
+            c = torch.arange(nsc, device=dev)
             r = (dst_t % bm)[:, None]
-            off = ((dst_t // bm)[:, None] * (k.H // 64) + c[None, :] // 4) * 512 + 16 * r + c[None, :] % 4
+            off = ((dst_t // bm)[:, None] * (nsc // 4) + c[None, :] // 4) * 512 + 16 * r + c[None, :] % 4
             self.scales.view(-1)[off.reshape(-1)] = xs.view(torch.uint8)[tok_t].reshape(-1)
-            self.row_scale[dst_t] = row_scale.reshape(-1)[slot_t]
+            if self.row_scale is not None:
+                self.row_scale[dst_t] = row_scale.reshape(-1)[slot_t]
             self.gammas[dst_t] = gam.reshape(-1)[slot_t]
             self.row_pick[dst_t] = slot_t.to(torch.int32)
         self.src2dst.fill_(-1)
@@ -442,36 +507,45 @@ class Layout:
 
 class Workspace:
     """the kernel's own buffers: the bf16 activation with its block maxima and each pick's output (dense: one row per
-    pick), the quantized activation with its block scales and the output scale of GEMM 2 (by layout row)"""
+    pick), the quantized activation with its block scales and the output scale of GEMM 2 (by layout row). MXFP8: the
+    quantized activation, its block scales and each pick's output only"""
 
     def __init__(self, k, carve=None):
         bm, mt, H, I = k.block_m, k.max_tiles, k.H, k.I
         rows, picks = mt * bm, k.max_tokens * k.topk
         z = carve or Carver(k.device)
-        self.act = z((picks, I), torch.bfloat16)
-        self.act_bmax = z((picks, I // 16), torch.float32)
-        self.row_scale2 = z((rows,), torch.float32)
-        self.l2_acts = z((rows, I // 2), torch.uint8)
-        self.l2_sf = z((I // 64, mt * 128), torch.int32)
+        vb, chunk = (I // 2, 64) if k.nvfp4 else (I, 128)       # bytes of a quantized row; inputs per scale word
+        self.act = z((picks, I), torch.bfloat16) if k.nvfp4 else None
+        self.act_bmax = z((picks, I // 16), torch.float32) if k.nvfp4 else None
+        self.row_scale2 = z((rows,), torch.float32) if k.nvfp4 else None
+        self.l2_acts = z((rows, vb), torch.uint8)
+        self.l2_sf = z((I // chunk, mt * 128), torch.int32)
         self.down = z((picks, H), torch.bfloat16)
         self.block_m = bm
         with torch.cuda.device(k.device):
-            self.map_l2_acts = _tensor_map(_FP4, _dense(self.l2_acts, (rows, I // 2)), (I, rows), (I // 2,),
-                                           (k.block_k, bm // 2), _SW[64])
-            self.map_l2_sf = _tensor_map(_U32, _dense(self.l2_sf, (I // 64, mt * 128), 4), (mt * 128, I // 64),
-                                         (mt * 128 * 4,), (128, k.block_k // 64), _SW[0])
+            if k.nvfp4:
+                self.map_l2_acts = _tensor_map(_FP4, _dense(self.l2_acts, (rows, vb)), (I, rows), (vb,),
+                                               (k.block_k, bm // 2), _SW[64])
+            else:
+                self.map_l2_acts = _tensor_map(_U8, _dense(self.l2_acts, (rows, vb)), (I, rows), (vb,),
+                                               (k.block_k, bm // 2), _SW[128])
+            self.map_l2_sf = _tensor_map(_U32, _dense(self.l2_sf, (I // chunk, mt * 128), 4), (mt * 128, I // chunk),
+                                         (mt * 128 * 4,), (128, k.block_k // chunk), _SW[0])
 
     @staticmethod
     def nbytes(k):
         bm, mt, H, I = k.block_m, k.max_tiles, k.H, k.I
         rows, picks = mt * bm, k.max_tokens * k.topk
+        if not k.nvfp4:
+            return Carver.size([rows * I, I // 128 * mt * 128 * 4, picks * H * 2]) + 1024
         return Carver.size([picks * I * 2, picks * I // 16 * 4, rows * 4, rows * I // 2, I // 64 * mt * 128 * 4,
                             picks * H * 2]) + 1024
 
     def scales_rowmajor(self, rows_idx):
-        """the activation block scales of layout rows `rows_idx` as uint8 [n, I / 16] (row-major), for tests"""
+        """the activation block scales of layout rows `rows_idx` as uint8 [n, I / 16] (row-major; MXFP8: [n, I / 32]),
+        for tests"""
         k_chunks = self.l2_sf.shape[0]
         bm = self.block_m
         t, r = rows_idx // bm, rows_idx % bm
-        words = self.l2_sf[:, (t * 128 + 4 * r)].T.contiguous()          # [n, I / 64] int32
+        words = self.l2_sf[:, (t * 128 + 4 * r)].T.contiguous()          # [n, K chunks] int32
         return words.view(torch.uint8).reshape(rows_idx.numel(), k_chunks * 4)

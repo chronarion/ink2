@@ -1,31 +1,34 @@
-"""INK2_MEGA=1: decode-sized MoE calls (up to 32 rows) of the NVFP4 layers in two launches: route5 in megakernel mode
-(mega/route5.cu), then the exact NVFP4 megakernel (mega/megamoe.py, mega/include/ink2_mega/), instead of route5, the
-hot part's and the Grace tail's GEMM chains on two streams and the combine.
+"""INK2_MEGA=1: decode-sized MoE calls (up to 32 rows) in two launches: route5 in megakernel mode (mega/route5.cu),
+then the exact megakernel of the layer's format (NVFP4, or MXFP8 for layers 40-47 of the official checkpoint;
+mega/megamoe.py, mega/include/ink2_mega/), instead of route5, the hot part's and the Grace tail's GEMM chains on two
+streams and the combine.
 
 The megakernel computes every expert the GB300 serves in one persistent launch: the experts in GPU memory on most of
 the GPU, the Grace-resident tail on a lane of INK2_MEGA_LANE clusters (4) that read it in place over NVLink-C2C, so the
 tail no longer holds up the experts in GPU memory. Each token's rows are added in fp32 in selection order, then the
 RTX band's fp32 partial, and rounded once: the bits of the chain it replaces (route5's quantized rows, the TRT-LLM
-GEMMs, the image's activation and its NVFP4 quantization, combine2).
+GEMMs, the image's activation and its quantization, combine2).
 
 The RTX band runs as before, on its own stream behind an event, and writes its partial into the layer's pinned slot;
 after its last kernel the RTX stream sets the slot's done word (a stream memory operation, which first makes every
-earlier write of the stream visible to the whole system). route5 zeroes the word before the band can start; the
-megakernel's combine waits for it with a bound (a word that never comes is a fault, never a silent drop) and only
-then reads the partial. The GB300's stream joins the RTX stream after the megakernel, as the CUDA graphs need, so
-nothing on the GB300 waits for the RTX in stream order.
+earlier write of the stream visible to the whole system). route5 zeroes the word before the band can start; a few
+idle warps of the megakernel watch it and pass it on in GPU memory (warps that keep asking a word in host memory slow
+the reads of the Grace tail), the combine waits for that with a bound (a word that never comes is a fault, never a
+silent drop) and only then reads the partial. The GB300's stream joins the RTX stream after the megakernel, as the
+CUDA graphs need, so nothing on the GB300 waits for the RTX in stream order.
 
-The standard profile without a band takes the same path for its NVFP4 layers: route5 with an empty band slot, then
-the megakernel with the GPU part and the Grace part (no partial). MXFP8 layers (40-47 of the standard profile) and
-calls of more than 32 rows keep their paths.
+The standard profile without a band takes the same path: route5 with an empty band slot, then the megakernel with
+the GPU part and the Grace part (no partial). Calls of more than 32 rows keep their paths.
 
-Memory: the megakernel's kernel is built at load (nvcc of the image, cached by hash in INK2_MEGA_BUILD, the state
-directory) and one set of buffers serves all layers (about 32 MB: the layout route5 writes, the activation, each
-pick's output). With prompt staging (INK2_STAGE_GB, ink2/stage.py) they lie in the staging path's GEMM workspace,
-which prompt chunks use and decode steps never do (both run on the forward's stream, one after the other), so the KV
-cache does not change; without staging they are allocated at vLLM's first forward.
+Memory: the megakernels are built at load (nvcc of the image, cached by hash in INK2_MEGA_BUILD, the state
+directory) and one block of memory holds the buffers of all layers (about 32 MB: the layout route5 writes, the
+activation, each pick's output; the two formats' buffers share it, a layer's call ends before the next one's begins).
+With prompt staging (INK2_STAGE_GB, ink2/stage.py) they lie in the staging path's GEMM workspace, which prompt chunks
+use and decode steps never do (both run on the forward's stream, one after the other), so the KV cache does not
+change; without staging they are allocated at vLLM's first forward.
 
   INK2_MEGA (0)           1: on (needs INK2_ROUTE5=1)
+  INK2_MEGA_MXFP8 (1)     0: layers with MXFP8 experts keep today's path
   INK2_MEGA_LANE (4)      clusters that read the Grace tail
   INK2_MEGA_STEAL (0)     1: the other clusters help with the Grace tail once they have nothing else to do
   INK2_MEGA_BUILD         where the kernel is cached (/root/.cache/vllm/mega)
@@ -37,6 +40,8 @@ import sys
 import torch
 
 ENABLE = os.environ.get("INK2_MEGA", "0") == "1"
+# INK2_MEGA_MXFP8=0: only the NVFP4 layers take the megakernel
+MXFP8 = os.environ.get("INK2_MEGA_MXFP8", "1") == "1"
 LANE = int(os.environ.get("INK2_MEGA_LANE", "4"))
 # INK2_MEGA_STEAL=1: clusters with no GPU-memory work left help with the call's host tiles once their own tasks are done
 STEAL = os.environ.get("INK2_MEGA_STEAL", "0") == "1"
@@ -57,18 +62,19 @@ def megamoe():
     return _STATE["mod"]
 
 
-def kernel(device):
-    """the megakernel on `device`: built (or taken from the cache) and loaded once, when the layers are built
-    (nothing may be built or loaded while vLLM captures a CUDA graph)"""
+def kernel(device, nvfp4=True):
+    """the megakernel of a format on `device`: built (or taken from the cache) and loaded once, when the layers are
+    built (nothing may be built or loaded while vLLM captures a CUDA graph)"""
     device = torch.device(device)
-    key = ("k", device)
+    key = ("k", device, bool(nvfp4))
     if key not in _STATE:
         import time
         t0 = time.time()
         mm = megamoe()
-        k = mm.Kernel(device, block_m=16, max_tiles=256, max_tokens=MAX_TOKENS, build_dir=BUILD)
+        k = mm.Kernel(device, block_m=16, max_tiles=256, max_tokens=MAX_TOKENS, build_dir=BUILD,
+                      fmt="nvfp4" if nvfp4 else "mxfp8")
         _STATE[key] = k
-        _LOG(f"megakernel loaded on {torch.cuda.get_device_name(device)} ({device}) in {time.time() - t0:.1f} s: "
+        _LOG(f"{k.fmt} megakernel loaded on {torch.cuda.get_device_name(device)} ({device}) in {time.time() - t0:.1f} s: "
              f"{k.smem} B shared memory, {k.threads} threads per CTA, {k.sms} CTAs, lane of {LANE} clusters")
     return _STATE[key]
 
@@ -78,16 +84,18 @@ def nbytes(k):
     return mm.Layout.nbytes(k) + mm.Workspace.nbytes(k)
 
 
-def buffers(device):
-    """(layout, workspace) of `device`, set up at the end of vLLM's first forward: carved from the staging path's GEMM
-    workspace when there is one (ink2/stage.py), else allocated"""
+def buffers(device, nvfp4=True):
+    """(layout, workspace) of a format on `device`. All formats' buffers are set up at the end of vLLM's first forward,
+    over one block of memory (a call's buffers are dead when the next layer's call begins): carved from the staging
+    path's GEMM workspace when there is one (ink2/stage.py), else allocated"""
     device = torch.device(device)
     key = ("buf", device)
     if key not in _STATE:
         assert not torch.cuda.is_current_stream_capturing(), "INK2_MEGA: buffers set up inside a CUDA graph capture"
         from ink2 import stage as _stage
-        mm, k = megamoe(), kernel(device)
-        need = nbytes(k)
+        mm = megamoe()
+        ks = {f: _STATE[("k", device, f)] for f in (True, False) if ("k", device, f) in _STATE}
+        need = max(nbytes(k) for k in ks.values())
         ws = _stage._S.get("ws")
         mem, where = None, "allocated"
         if ws is not None:
@@ -96,10 +104,14 @@ def buffers(device):
                 mem, where = gemm[:need], "in the staging path's GEMM workspace (prompt chunks only)"
         if mem is None:
             mem = torch.empty(need, dtype=torch.uint8, device=device)
-        carve = mm.Carver(device, mem)
-        _STATE[key] = (mm.Layout(k, carve), mm.Workspace(k, carve))
-        _LOG(f"buffers: {need / 2 ** 20:.1f} MiB {where}")
-    return _STATE[key]
+        bufs = {}
+        for f, k in ks.items():
+            carve = mm.Carver(device, mem)
+            bufs[f] = (mm.Layout(k, carve), mm.Workspace(k, carve))
+        _STATE[key] = bufs
+        _LOG(f"buffers: {need / 2 ** 20:.1f} MiB {where}" + (", shared by the NVFP4 and the MXFP8 kernel" if len(ks) > 1
+                                                             else ""))
+    return _STATE[key][bool(nvfp4)]
 
 
 def ready(device):
@@ -107,22 +119,24 @@ def ready(device):
 
 
 class LayerMega:
-    """one NVFP4 layer's tensor maps: the hot part (GPU memory) and the part the lane reads (host memory: the tail
-    beside a band, the whole Grace part without one); the tensors are read where they are"""
+    """one layer's tensor maps: the hot part (GPU memory) and the part the lane reads (host memory: the tail beside a
+    band, the whole Grace part without one); the tensors are read where they are"""
 
     def __init__(self, hot, host, device):
         mm = megamoe()
-        self.k = kernel(device)
-        hw = None
-        if host is not None and host.n > 0:
-            hw = (host.w13_weight, host.w13_weight_scale.view(torch.uint8), host.w2_weight,
-                  host.w2_weight_scale.view(torch.uint8), host.w2_weight_amax, host.w2_weight_outer_scale_denominator)
-        self.w = mm.Weights(self.k, hot.w13_weight, hot.w13_weight_scale.view(torch.uint8), hot.w2_weight,
-                            hot.w2_weight_scale.view(torch.uint8), hot.w2_weight_amax,
-                            hot.w2_weight_outer_scale_denominator, host=hw)
+        self.nvfp4 = bool(hot.nvfp4)
+        self.k = kernel(device, self.nvfp4)
+
+        def tensors(part):
+            t = (part.w13_weight.view(torch.uint8), part.w13_weight_scale.view(torch.uint8),
+                 part.w2_weight.view(torch.uint8), part.w2_weight_scale.view(torch.uint8))
+            return t + ((part.w2_weight_amax, part.w2_weight_outer_scale_denominator) if self.nvfp4 else (None, None))
+
+        hw = tensors(host) if (host is not None and host.n > 0) else None
+        self.w = mm.Weights(self.k, *tensors(hot), host=hw)
 
     def launch(self, y, tokens, extra=None, extra_done=None):
-        lay, ws = buffers(y.device)
+        lay, ws = buffers(y.device, self.nvfp4)
         self.k.launch(self.w, lay, ws, y, tokens, extra=extra, extra_done=extra_done, lane=LANE, steal=STEAL)
 
 

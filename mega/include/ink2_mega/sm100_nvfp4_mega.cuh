@@ -21,18 +21,24 @@
 //   - the rows are read where the routing kernel put them: quantized values [rows][K / 2 bytes] in tiles of BLOCK_M rows
 //     sorted by expert, one fp32 output scale per row, block scales in the R128c4 layout with one 128-row atom per tile;
 //     the activation and each row's output live in dense buffers with one row per (token, slot) pick;
-//   - expert weights are read in the TRT-LLM layout the serving engine keeps them in (no second copy);
+//   - expert weights are read in the TRT-LLM layout the serving engine keeps them in (no second copy), a pipeline
+//     stage's 256 inputs in one request of 128 bytes per row (two cache lines: requests of one line per row read host
+//     memory a fifth more slowly, and ever more slowly the more CTAs read it);
 //   - the epilogues and the combine are Inkling's (exact.cuh):
 //       GEMM 1:   gate / up = bf16(S1 * row scale); a = bf16(((softcap(g, 4) sigmoid(g)) softcap(u, 25)) gamma), stored
 //                 as bf16 rows with the max |a| of each 16-block;
 //       finalize: when all 36 blocks of a tile are done, the CTA whose block was counted last quantizes the tile's
 //                 rows (row amax, the two-candidate NVFP4 rule with the image's fused error terms) into GEMM 2's
 //                 operand buffers and stores each row's output scale (amax * w2_amax) * rcp(1536 * den2);
-//       GEMM 2:   down = bf16(S2 * row scale), one row per (token, slot) in a row-indexed buffer;
+//       GEMM 2:   down = bf16(S2 * row scale), one row per (token, slot) in a row-indexed buffer. Its weights are
+//                 read as stored too (rows shuffled in blocks of 32), which leaves four consecutive output columns
+//                 in every lane: the epilogue stores them straight from the registers;
 //       combine:  per token, the rows of its slots in slot order summed in fp32, then another tier's fp32 partial (the
 //                 RTX band) if given, one rounding to bf16; claimed per (token, 256 columns) by warps that have no GEMM
 //                 work left, each waiting only for the GEMM 2 blocks of those columns, and for the partial's done
-//                 word (set by the other device once the partial is in host memory) before it reads the partial.
+//                 word (set by the other device once the partial is in host memory) before it reads the partial. The
+//                 word is in host memory, and warps that keep asking for it slow every read of host memory; so a
+//                 few idle warps watch it and pass it on in a word in GPU memory, which the combine waits for.
 // Hand-overs between CTAs are bits of two words per tile, published with asynchronous release reductions (a fenced
 // release waits for all the SM's loads in flight) and read with acquire loads.
 // The MMA sequence of the trunk is unchanged (same instruction, same K order, one accumulator).
@@ -73,7 +79,8 @@ struct MegaArgs {
     const int32_t* tile_end;
     const int32_t* num_tiles;
     // Zeroed by the routing kernel for every call: five claim counters 32 words apart (GEMM 1 tasks, GEMM 2 tasks,
-    // combine units, host GEMM 1 tasks, host GEMM 2 tasks) and two words per tile: [2 t] bits 0..35 finished GEMM 1
+    // combine units, host GEMM 1 tasks, host GEMM 2 tasks), word 144 of the same buffer (the other tier's done word as
+    // the watchers saw it) and two words per tile: [2 t] bits 0..35 finished GEMM 1
     // blocks, bit 36 the tile's activation quantized; [2 t + 1] bits 0..35 finished GEMM 2 blocks, bits 48..63 the
     // count of GEMM 1 blocks that have ended (which CTA quantizes the tile)
     uint32_t* task_counts;
@@ -166,6 +173,12 @@ CUTLASS_DEVICE float ld_relaxed_gpu(const float* ptr) {
     return __uint_as_float(ld_relaxed_gpu(reinterpret_cast<const uint32_t*>(ptr)));
 }
 
+CUTLASS_DEVICE uint32_t ld_acquire_gpu(const uint32_t* ptr) {
+    uint32_t ret;
+    asm volatile("ld.acquire.gpu.global.u32 %0, [%1];" : "=r"(ret) : "l"(ptr) : "memory");
+    return ret;
+}
+
 // A word another device sets (in host memory): acquire at system scope
 CUTLASS_DEVICE uint32_t ld_acquire_sys(const uint32_t* ptr) {
     uint32_t ret;
@@ -227,6 +240,41 @@ CUTLASS_DEVICE void spin_until(const pred_t& pred) {
     }
 }
 
+// The other tier's done word as this kernel's warps see it: word kSeenWord of the claim counters' buffer (GPU memory,
+// zeroed by the routing kernel). The done word itself is in host memory, and a warp that keeps asking for it at
+// system scope costs the link: measured with CTAs that only load, a polling warp in each of 144 CTAs takes 19-27% off
+// the rate at which 8 others read host memory (two polling warps per CTA: two thirds), while 16 polling CTAs take
+// nothing. So the combine's warps do not ask the host word. In each of the first kNumDoneWatchClusters clusters, the
+// two warps of the second CTA that have no other work (MMA issue and scheduling are the leader's) ask, one thread
+// each; the first to see the word set publishes it in the seen word, which the combine's warps wait for (an acquire
+// at GPU scope: free). A waiting call also sees the word sooner than one poll takes: eight polls are in flight
+// (-DINK2_MEGA_DIRECT_DONE: every waiting warp asks the host word, for measurements)
+constexpr uint32_t kSeenWord = 144;
+#ifndef INK2_MEGA_WATCH_CLUSTERS
+#define INK2_MEGA_WATCH_CLUSTERS 4
+#endif
+constexpr uint32_t kNumDoneWatchClusters = INK2_MEGA_WATCH_CLUSTERS;
+
+CUTLASS_DEVICE void watch_done_word(const MegaArgs& args, const uint32_t& lane_idx) {
+#ifndef INK2_MEGA_DIRECT_DONE
+    if (lane_idx == 0) {
+        uint32_t* seen = args.task_counts + kSeenWord;
+        // (a wait that never ends is a fault, as every wait here; the second test: another watcher was first)
+        spin_until([&]() { return ld_acquire_sys(args.extra_done) != 0u or ld_relaxed_gpu(seen) != 0u; });
+        asm volatile("red.release.gpu.global.or.b32 [%0], 1;" :: "l"(seen) : "memory");
+    }
+#endif
+}
+
+// Whether the other tier's partial may be read (one look)
+CUTLASS_DEVICE bool done_word_seen(const MegaArgs& args) {
+#ifndef INK2_MEGA_DIRECT_DONE
+    return ld_acquire_gpu(args.task_counts + kSeenWord) != 0u;
+#else
+    return ld_acquire_sys(args.extra_done) != 0u;
+#endif
+}
+
 // The two-stage task queue between the scheduling warp of the leader CTA and every other warp of the cluster
 // (DeepGEMM's MegaMoEScheduler without the routing state)
 struct TaskQueue {
@@ -283,7 +331,6 @@ template <
     uint32_t kHidden, uint32_t kIntermediateHidden,
     uint32_t kNumTopk,
     uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
-    uint32_t STORE_BLOCK_M,
     uint32_t kNumMaxTiles,
     uint32_t kNumPipelineStages,
     uint32_t kNumSMs,
@@ -311,7 +358,6 @@ struct MegaConfig {
     static constexpr uint32_t LOAD_BLOCK_N = BLOCK_N;
     static constexpr uint32_t kNumRoutedTilesPerStage = 2;      // two BLOCK_K tiles per pipeline stage
     static constexpr uint32_t ROUTED_STAGE_K = BLOCK_K * kNumRoutedTilesPerStage;
-    static constexpr uint32_t kSwizzleCDMode = 128;
     static constexpr uint32_t kNumEpilogueStages = 2;
     static constexpr uint32_t kSharedMemoryAlignment = 1024;
     static constexpr uint32_t kNumScheduleStages = 2;
@@ -336,8 +382,6 @@ struct MegaConfig {
     static constexpr uint32_t kRoutedSFABytes = SF_BLOCK_M * (BLOCK_K / 64) * 4, kRoutedSFBBytes = SF_BLOCK_N * (BLOCK_K / 64) * 4;
 
     struct SharedStorage {
-        // GEMM 2's epilogue: a store block of bf16 rows, transposed through shared memory
-        alignas(kSharedMemoryAlignment) nv_bfloat16 smem_d[kNumEpilogueWarpgroups][STORE_BLOCK_M * BLOCK_N];
         alignas(kSharedMemoryAlignment) uint8_t smem_a[kNumPipelineStages][kRoutedABytes * kNumRoutedTilesPerStage];
         alignas(kSharedMemoryAlignment) uint8_t smem_b[kNumPipelineStages][kRoutedBBytes * kNumRoutedTilesPerStage];
         uint32_t smem_sfa[kNumPipelineStages][SF_BLOCK_M * (ROUTED_STAGE_K / 64)];
@@ -489,7 +533,6 @@ template <
     uint32_t kHidden, uint32_t kIntermediateHidden,
     uint32_t kNumTopk,
     uint32_t BLOCK_M, uint32_t BLOCK_N, uint32_t BLOCK_K,
-    uint32_t STORE_BLOCK_M,
     uint32_t kNumMaxTiles,
     uint32_t kNumPipelineStages,
     uint32_t kNumSMs,
@@ -523,7 +566,7 @@ sm100_nvfp4_mega_impl(void* y,
                       const __grid_constant__ cute::TmaDescriptor tensor_map_l2_weights_host,
                       const __grid_constant__ cute::TmaDescriptor tensor_map_l2_weights_sf_host) {
 #if (defined(__CUDA_ARCH__) and (__CUDA_ARCH__ >= 1000))
-    using Config = MegaConfig<kHidden, kIntermediateHidden, kNumTopk, BLOCK_M, BLOCK_N, BLOCK_K, STORE_BLOCK_M,
+    using Config = MegaConfig<kHidden, kIntermediateHidden, kNumTopk, BLOCK_M, BLOCK_N, BLOCK_K,
                               kNumMaxTiles, kNumPipelineStages, kNumSMs, kActFmaCols, kStaticFirstWave>;
     using Barrier = cutlass::arch::ClusterTransactionBarrier;
     using Allocator = cute::TMEM::Allocator2Sm;
@@ -535,7 +578,8 @@ sm100_nvfp4_mega_impl(void* y,
     DG_STATIC_ASSERT(kNumEpilogueThreads == 256, "Two epilogue warpgroups");
     DG_STATIC_ASSERT(BLOCK_M % 16 == 0 and BLOCK_M <= 32, "One 128-row scale atom per tile holds up to 32 rows");
     DG_STATIC_ASSERT(BLOCK_N == 128 and SF_BLOCK_M == 128 and SF_BLOCK_N == 128, "Invalid block N");
-    DG_STATIC_ASSERT(BLOCK_K == 128, "The TRT-LLM layout loads below move 64-byte rows");
+    DG_STATIC_ASSERT(BLOCK_K == 128 and Config::kNumRoutedTilesPerStage == 2, "The loads below move 64-byte rows of the "
+                     "call's rows and 128-byte rows of the weights");
     DG_STATIC_ASSERT(kHidden % 256 == 0 and kIntermediateHidden % 256 == 0, "Invalid hidden sizes");
     DG_STATIC_ASSERT(kNumSMs % 2 == 0, "Number of SMs must be even for 2-CTA clusters");
     DG_STATIC_ASSERT(Config::kNumL1BlockNs <= Config::kActReadyBit and Config::kNumL2BlockNs <= 64, "Tile words too small");
@@ -551,7 +595,6 @@ sm100_nvfp4_mega_impl(void* y,
     constexpr uint32_t LOAD_BLOCK_N = Config::LOAD_BLOCK_N;
     constexpr uint32_t kNumRoutedTilesPerStage = Config::kNumRoutedTilesPerStage;
     constexpr uint32_t ROUTED_STAGE_K = Config::ROUTED_STAGE_K;
-    constexpr uint32_t kSwizzleCDMode = Config::kSwizzleCDMode;
     constexpr uint32_t kNumEpilogueStages = Config::kNumEpilogueStages;
     constexpr uint32_t kNumScheduleStages = Config::kNumScheduleStages;
     constexpr uint32_t kNumScheduleConsumerThreads = Config::kNumScheduleConsumerThreads;
@@ -661,7 +704,6 @@ sm100_nvfp4_mega_impl(void* y,
 
     // Intra-SM Barrier indices
     constexpr uint32_t kEpilogueFullBarrierIdx = 1;
-    constexpr uint32_t kEpilogueWGBarrierStartIdx = 2;
 
     // Adjust registers
     constexpr uint32_t kNumNonEpilogueRegisters = 40;
@@ -736,8 +778,8 @@ sm100_nvfp4_mega_impl(void* y,
     } else if (warp_idx == 1) {
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
 
-        // TMA load warp for the weights with their block scales, in the TRT-LLM layout. It never waits for the other
-        // tiles: a GEMM 2 task's weights stream into the pipeline while its activation is still being quantized.
+        // TMA load warp for the weights with their block scales, in the TRT-LLM layout as stored. It never waits for
+        // the other tiles: a GEMM 2 task's weights stream into the pipeline while its activation is still being quantized.
         // Every routed weight tile is read once per launch: its L2 cache lines are marked evict-first
         // (INK2_MEGA_WEIGHTS_EVICT_NORMAL: the default policy, for measurements)
 #ifdef INK2_MEGA_WEIGHTS_EVICT_NORMAL
@@ -762,10 +804,10 @@ sm100_nvfp4_mega_impl(void* y,
             auto* full = reinterpret_cast<uint64_t*>(&shared_storage.full_barriers[stage_idx]);
             // The part's tensor maps: GPU memory, or host memory read in place (the lane's tiles)
             const bool is_host = task_info.is_host != 0;
-            const auto* map_w13 = is_host ? &tensor_map_l1_weights_host : &tensor_map_l1_weights;
-            const auto* map_s13 = is_host ? &tensor_map_l1_weights_sf_host : &tensor_map_l1_weights_sf;
-            const auto* map_w2 = is_host ? &tensor_map_l2_weights_host : &tensor_map_l2_weights;
-            const auto* map_s2 = is_host ? &tensor_map_l2_weights_sf_host : &tensor_map_l2_weights_sf;
+            const auto* map_w = is_l1 ? (is_host ? &tensor_map_l1_weights_host : &tensor_map_l1_weights)
+                                      : (is_host ? &tensor_map_l2_weights_host : &tensor_map_l2_weights);
+            const auto* map_s = is_l1 ? (is_host ? &tensor_map_l1_weights_sf_host : &tensor_map_l1_weights_sf)
+                                      : (is_host ? &tensor_map_l2_weights_sf_host : &tensor_map_l2_weights_sf);
 
             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
                 // Wait consumer release
@@ -773,36 +815,47 @@ sm100_nvfp4_mega_impl(void* y,
                 full = reinterpret_cast<uint64_t*>(&shared_storage.full_barriers[stage_idx]);
 
                 if (cute::elect_one_sync()) {
+                    // Both projections' rows as stored (shuffled in blocks of 32: the epilogues undo the order), with
+                    // their scale words (R128c4: an atom of 128 rows per 64 inputs, in the same row order)
+                    const uint32_t sf_row_block = n_idx / 128;
+                    const uint64_t hint = is_host ? kHostWeightCacheHint : kWeightCacheHint;
+#ifndef INK2_MEGA_NARROW_WEIGHTS
+                    // The stage's 256 inputs in one request per operand: 128 bytes per weight row (a 128-byte swizzle
+                    // atom), and the four scale words per row that go with them
+                    {
+                        const uint32_t k_idx = k_block_idx * ROUTED_STAGE_K;
+                        auto* b_dst = shared_storage.smem_b[stage_idx];
+                        if (is_host and kHostWeightCacheHint != kWeightCacheHint) {
+                            tma::copy<ROUTED_STAGE_K, LOAD_BLOCK_N, ROUTED_STAGE_K / 2, routed_dtype_t, false, kHostWeightCacheHint>(
+                                map_w, &shared_storage.full_barriers[stage_idx],
+                                reinterpret_cast<routed_dtype_t*>(b_dst), k_idx, n_idx, 2);
+                        } else {
+                            tma::copy<ROUTED_STAGE_K, LOAD_BLOCK_N, ROUTED_STAGE_K / 2, routed_dtype_t, false, kWeightCacheHint>(
+                                map_w, &shared_storage.full_barriers[stage_idx],
+                                reinterpret_cast<routed_dtype_t*>(b_dst), k_idx, n_idx, 2);
+                        }
+                        cute::SM100_TMA_2SM_LOAD_3D::copy(
+                            map_s, full, hint, shared_storage.smem_sfb[stage_idx], 0, k_idx / 64, sf_row_block);
+                    }
+#else
+                    // (measurement switch: two requests of 64 bytes per row, as the trunk loads them)
                     #pragma unroll
                     for (uint32_t r = 0; r < kNumRoutedTilesPerStage; ++ r) {
                         const uint32_t k_idx = k_block_idx * ROUTED_STAGE_K + r * BLOCK_K;
                         auto* b_dst = shared_storage.smem_b[stage_idx] + r * kRoutedBBytes;
                         auto* sf_dst = shared_storage.smem_sfb[stage_idx] + r * SF_BLOCK_N * (BLOCK_K / 64);
-                        const uint32_t sf_k_chunk = k_idx / 64;
-                        const uint32_t sf_row_block = n_idx / 128;
-                        const uint64_t hint = is_host ? kHostWeightCacheHint : kWeightCacheHint;
-                        if (is_l1) {
-                            // Gate / up rows as stored (shuffled in blocks of 32): the epilogue undoes the order
-                            if (is_host and kHostWeightCacheHint != kWeightCacheHint) {
-                                tma::copy<BLOCK_K, LOAD_BLOCK_N, BLOCK_K / 2, routed_dtype_t, false, kHostWeightCacheHint>(
-                                    map_w13, &shared_storage.full_barriers[stage_idx],
-                                    reinterpret_cast<routed_dtype_t*>(b_dst), k_idx, n_idx, 2);
-                            } else {
-                                tma::copy<BLOCK_K, LOAD_BLOCK_N, BLOCK_K / 2, routed_dtype_t, false, kWeightCacheHint>(
-                                    map_w13, &shared_storage.full_barriers[stage_idx],
-                                    reinterpret_cast<routed_dtype_t*>(b_dst), k_idx, n_idx, 2);
-                            }
-                            cute::SM100_TMA_2SM_LOAD_3D::copy(
-                                map_s13, full, hint, sf_dst, 0, sf_k_chunk, sf_row_block);
+                        if (is_host and kHostWeightCacheHint != kWeightCacheHint) {
+                            tma::copy<BLOCK_K, LOAD_BLOCK_N, BLOCK_K / 2, routed_dtype_t, false, kHostWeightCacheHint>(
+                                map_w, &shared_storage.full_barriers[stage_idx],
+                                reinterpret_cast<routed_dtype_t*>(b_dst), k_idx, n_idx, 2);
                         } else {
-                            // Down rows: the 4-D map walks each block of 32 stored rows in the original row order
-                            // (stored row 8 b + a holds row 4 a + b), and the 5-D map does the same for the scales
-                            cute::SM100_TMA_2SM_LOAD_4D::copy(
-                                map_w2, full, hint, b_dst, k_idx / 2, 0, 0, n_idx / 32);
-                            cute::SM100_TMA_2SM_LOAD_5D::copy(
-                                map_s2, full, hint, sf_dst, 0, 0, 0, sf_k_chunk, sf_row_block);
+                            tma::copy<BLOCK_K, LOAD_BLOCK_N, BLOCK_K / 2, routed_dtype_t, false, kWeightCacheHint>(
+                                map_w, &shared_storage.full_barriers[stage_idx],
+                                reinterpret_cast<routed_dtype_t*>(b_dst), k_idx, n_idx, 2);
                         }
+                        cute::SM100_TMA_2SM_LOAD_3D::copy(map_s, full, hint, sf_dst, 0, k_idx / 64, sf_row_block);
                     }
+#endif
                     if (is_leader_cta) {
                         shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(
                             (kRoutedBBytes + kRoutedSFBBytes) * 2 * kNumRoutedTilesPerStage);
@@ -829,8 +882,14 @@ sm100_nvfp4_mega_impl(void* y,
 
             auto routed_a_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_M, BLOCK_K, BLOCK_K / 2>(
                 reinterpret_cast<routed_dtype_t*>(shared_storage.smem_a[0]), 0, 0);
+#ifndef INK2_MEGA_NARROW_WEIGHTS
+            // (the weights of a stage: one tile of 128 rows x 128 bytes under a 128-byte swizzle)
+            auto routed_b_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_N, ROUTED_STAGE_K, ROUTED_STAGE_K / 2>(
+                reinterpret_cast<routed_dtype_t*>(shared_storage.smem_b[0]), 0, 0);
+#else
             auto routed_b_desc = mma::sm100::make_umma_desc<cute::UMMA::Major::K, LOAD_BLOCK_N, BLOCK_K, BLOCK_K / 2>(
                 reinterpret_cast<routed_dtype_t*>(shared_storage.smem_b[0]), 0, 0);
+#endif
             const uint32_t routed_a_desc_lo = routed_a_desc.lo;
             const uint32_t routed_b_desc_lo = routed_b_desc.lo;
 
@@ -898,8 +957,12 @@ sm100_nvfp4_mega_impl(void* y,
                             }
                             routed_a_desc.lo = routed_a_desc_lo + stage_idx * sizeof(SharedStorage::smem_a[0]) / 16 +
                                 (k / kNumKPerTile) * (kRoutedABytes / 16) + (k % kNumKPerTile) * 2;
+#ifndef INK2_MEGA_NARROW_WEIGHTS
+                            routed_b_desc.lo = routed_b_desc_lo + stage_idx * sizeof(SharedStorage::smem_b[0]) / 16 + k * 2;
+#else
                             routed_b_desc.lo = routed_b_desc_lo + stage_idx * sizeof(SharedStorage::smem_b[0]) / 16 +
                                 (k / kNumKPerTile) * (kRoutedBBytes / 16) + (k % kNumKPerTile) * 2;
+#endif
                             ptx::SM100_MMA_NVF4_2x1SM_SS::fma(
                                 routed_b_desc, routed_a_desc, accum_stage_idx * UMMA_N,
                                 k_block_idx > 0 or k > 0,
@@ -921,6 +984,8 @@ sm100_nvfp4_mega_impl(void* y,
                 const auto accum_phase_idx = ((current_iter_idx - 1) / kNumEpilogueStages) & 1;
                 shared_storage.tmem_empty_barriers[(current_iter_idx - 1) % kNumEpilogueStages].wait(accum_phase_idx);
             }
+        } else if (args.extra_done != nullptr and sm_idx / 2 < kNumDoneWatchClusters) {
+            watch_done_word(args, lane_idx);
         }
     } else if (warp_idx == 3) {
         cutlass::arch::warpgroup_reg_dealloc<kNumNonEpilogueRegisters>();
@@ -1020,6 +1085,8 @@ sm100_nvfp4_mega_impl(void* y,
             none.expert_idx = none.n_cluster_idx = none.tile_idx = none.valid_m = none.shape_n = none.shape_k = none.is_host = 0;
             queue.publish(none, lane_idx);
             INK2_MEGA_STAMP(12, lane_idx == 0);
+        } else if (args.extra_done != nullptr and sm_idx / 2 < kNumDoneWatchClusters) {
+            watch_done_word(args, lane_idx);
         }
     } else {
         cutlass::arch::warpgroup_reg_alloc<kNumEpilogueRegisters>();
@@ -1040,12 +1107,9 @@ sm100_nvfp4_mega_impl(void* y,
         //  - a warpgroup's rows are taken in atoms of 8: a lane holds rows 2 (lane % 4) and 2 (lane % 4) + 1 of an atom
         constexpr uint32_t WG_BLOCK_M = BLOCK_M / kNumEpilogueWarpgroups;
         constexpr uint32_t ATOM_M = 8;
-        constexpr uint32_t kNumBankGroupBytes = 16u;
         constexpr uint32_t kNumAtoms = WG_BLOCK_M / ATOM_M;
-        constexpr uint32_t kNumAtomsPerStore = STORE_BLOCK_M / ATOM_M;
         DG_STATIC_ASSERT(BLOCK_M % kNumEpilogueWarpgroups == 0, "Invalid block M");
-        DG_STATIC_ASSERT(WG_BLOCK_M % STORE_BLOCK_M == 0 and WG_BLOCK_M <= 32, "Invalid warpgroup block M");
-        DG_STATIC_ASSERT(STORE_BLOCK_M % ATOM_M == 0, "Invalid store block M");
+        DG_STATIC_ASSERT(WG_BLOCK_M % ATOM_M == 0 and WG_BLOCK_M <= 32, "Invalid warpgroup block M");
 
         // Persistently schedule over blocks
         uint32_t current_iter_idx = 0;
@@ -1212,108 +1276,52 @@ sm100_nvfp4_mega_impl(void* y,
                     INK2_MEGA_STAMP(15, epilogue_warp_idx == 0 and lane_idx == 0 and INK2_MEGA_FIRST(15));
                 }
             } else {
-                DG_STATIC_ASSERT(STORE_BLOCK_M % 8 == 0, "Invalid store M");
-                constexpr uint32_t kNumRowsPerWarp = STORE_BLOCK_M / 8;
-
                 // The rows' output scales (read above, after the tile's activation bit)
                 const float row_rs2 = row_scale_v;
 
-                // L2 BF16 epilogue: every row's output block goes to its pick's row of the buffer the combine reads
+                // TMEM -> registers. The weights' rows are in the stored (shuffled) order, so a lane holds four
+                // consecutive output columns, 4 g .. 4 g + 3 of the warp's 32 (g = lane / 4), of rows 2 (lane % 4) and
+                // 2 (lane % 4) + 1 of an atom: raw[2 b] and raw[2 b + 1] are column 4 g + b of the two rows
+                uint32_t raw[kNumAtoms][8];
                 #pragma unroll
-                for (uint32_t s = 0; s < WG_BLOCK_M / STORE_BLOCK_M; ++ s) {
-                    // Early break if the entire store block is beyond the valid row range
-                    if (wg_start_m + s * STORE_BLOCK_M >= valid_m) {
-                        ptx::tcgen05_before_thread_sync();
-                        shared_storage.tmem_empty_barriers[accum_stage_idx].arrive(0u);
-                        break;
-                    }
-
-                    #pragma unroll
-                    for (uint32_t i = 0; i < kNumAtomsPerStore; ++ i) {
-                        // Load from TMEM using .16x256b shape to satisfy STSM layout requirements
-                        // Start from lane index 0 and 16
-                        uint32_t tmem_addr = accum_stage_idx * UMMA_N + wg_start_m + s * STORE_BLOCK_M + i * ATOM_M;
-                        uint32_t values[ATOM_M];
+                for (uint32_t j = 0; j < kNumAtoms; ++ j) {
+                    if (wg_start_m + j * ATOM_M < valid_m) {
+                        const uint32_t tmem_addr = accum_stage_idx * UMMA_N + wg_start_m + j * ATOM_M;
                         cute::SM100_TMEM_LOAD_16dp256b1x::copy(tmem_addr,
-                                                               values[0], values[1], values[2], values[3]);
+                                                               raw[j][0], raw[j][1], raw[j][2], raw[j][3]);
                         cute::SM100_TMEM_LOAD_16dp256b1x::copy(tmem_addr | 0x00100000,
-                                                               values[4], values[5], values[6], values[7]);
-                        cutlass::arch::fence_view_async_tmem_load();
-
-                        // down = bf16(S2 * row scale): values 2 v hold row x = 2 (lane % 4) of the atom, 2 v + 1 row x + 1
-                        const uint32_t row_x = s * STORE_BLOCK_M + i * ATOM_M + (lane_idx % 4) * 2;
-                        const float rs_x = ptx::exchange(row_rs2, row_x), rs_y = ptx::exchange(row_rs2, row_x + 1);
-                        #pragma unroll
-                        for (uint32_t v = 0; v < ATOM_M; ++ v)
-                            values[v] = __float_as_uint(__fmul_rn(__uint_as_float(values[v]), (v & 1) ? rs_y : rs_x));
-
-                        // Wait shared memory release from the previous store block
-                        // NOTES: skip for the first store block since the prior full barrier already ensures completion
-                        if (i == 0 and s > 0)
-                            ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
-
-                        // Signal tensor memory consumed
-                        if (s == WG_BLOCK_M / STORE_BLOCK_M - 1 and i == kNumAtomsPerStore - 1) {
-                            ptx::tcgen05_before_thread_sync();
-                            shared_storage.tmem_empty_barriers[accum_stage_idx].arrive(0u);
-                        }
-
-                        // Store into shared memory
-                        // NOTES: each lane provides its own address for stmatrix; 2 warps share a BF16 swizzle atom
-                        uint32_t row = lane_idx % 8;
-                        uint32_t col = (epilogue_warp_idx % 2) * 4 + lane_idx / 8;
-                        const auto smem_ptr = reinterpret_cast<uint8_t*>(shared_storage.smem_d[epilogue_wg_idx]) +
-                            (warp_idx_in_wg / 2) * STORE_BLOCK_M * kSwizzleCDMode +
-                            i * ATOM_M * kSwizzleCDMode +
-                            row * (kNumBankGroupBytes * 8) +
-                            (col ^ row) * kNumBankGroupBytes;
-                        ptx::SM90_U32x4_STSM_T<uint32_t>::copy(
-                            math::cast_into_bf16_and_pack(values[0], values[1]),
-                            math::cast_into_bf16_and_pack(values[2], values[3]),
-                            math::cast_into_bf16_and_pack(values[4], values[5]),
-                            math::cast_into_bf16_and_pack(values[6], values[7]),
-                            smem_ptr
-                        );
-                    }
-
-                    // Wait shared memory ready
-                    ptx::sync_aligned(128, kEpilogueWGBarrierStartIdx + epilogue_wg_idx);
-
-                    // Each warp writes 2 rows (lane_idx / 16 splits the warp into two halves, one per row)
-                    const uint32_t row_in_atom = (warp_idx_in_wg * 2 + lane_idx / 16) % ATOM_M;
-                    const uint32_t bank_group_idx = lane_idx % 8;
-                    // The rows' picks (their rows in the dense output buffer), exchanged before any lane leaves
-                    uint32_t store_picks[kNumRowsPerWarp];
-                    #pragma unroll
-                    for (uint32_t j = 0; j < kNumRowsPerWarp; ++ j)
-                        store_picks[j] = __shfl_sync(0xffffffff, row_pick_v, s * STORE_BLOCK_M + j * 8 + warp_idx_in_wg * 2 + lane_idx / 16);
-
-                    #pragma unroll
-                    for (uint32_t j = 0; j < kNumRowsPerWarp; ++ j) {
-                        const uint32_t row_in_store = j * 8 + warp_idx_in_wg * 2 + lane_idx / 16;
-                        const uint32_t m_idx_in_block = wg_start_m + s * STORE_BLOCK_M + row_in_store;
-
-                        // Skip padding rows beyond the tile's rows
-                        if (m_idx_in_block >= valid_m)
-                            break;
-
-                        // Read from shared memory
-                        const auto smem_ptr = reinterpret_cast<uint8_t*>(shared_storage.smem_d[epilogue_wg_idx]) +
-                            (lane_idx % 16 / 8) * STORE_BLOCK_M * kSwizzleCDMode +
-                            row_in_store * kSwizzleCDMode +
-                            (bank_group_idx ^ row_in_atom) * kNumBankGroupBytes;
-                        const auto packed = ptx::ld_shared(reinterpret_cast<float4*>(smem_ptr));
-
-                        // Write the row's block
-                        const auto dst_ptr = math::advance_ptr<float4>(
-                            args.down,
-                            static_cast<uint64_t>(store_picks[j]) * (kHidden * sizeof(nv_bfloat16)) +
-                            n_idx * static_cast<uint32_t>(sizeof(nv_bfloat16)) + (lane_idx % 16) * static_cast<uint32_t>(sizeof(float4)));
-                        *dst_ptr = packed;
+                                                               raw[j][4], raw[j][5], raw[j][6], raw[j][7]);
                     }
                 }
+                cutlass::arch::fence_view_async_tmem_load();
+                ptx::tcgen05_before_thread_sync();
+                shared_storage.tmem_empty_barriers[accum_stage_idx].arrive(0u);
 
-                // Ensure the next epilogue safe to use shared memory, then mark this block of the tile as done
+                // down = bf16(S2 * row scale): each row's four columns go to its pick's row of the buffer the combine
+                // reads (eight bytes per lane and row)
+                const uint32_t col = n_idx + warp_idx_in_wg * 32 + (lane_idx / 4) * 4;
+                #pragma unroll
+                for (uint32_t j = 0; j < kNumAtoms; ++ j) {
+                    if (wg_start_m + j * ATOM_M >= valid_m)
+                        break;
+                    const uint32_t row_x = j * ATOM_M + (lane_idx % 4) * 2;
+                    const float rs_x = ptx::exchange(row_rs2, row_x), rs_y = ptx::exchange(row_rs2, row_x + 1);
+                    const uint32_t pick_x = ptx::exchange(row_pick_v, row_x), pick_y = ptx::exchange(row_pick_v, row_x + 1);
+                    float v[8];
+                    #pragma unroll
+                    for (uint32_t i = 0; i < 8; ++ i)
+                        v[i] = __fmul_rn(__uint_as_float(raw[j][i]), (i & 1) ? rs_y : rs_x);
+                    const __nv_bfloat162 x_lo = __floats2bfloat162_rn(v[0], v[2]), x_hi = __floats2bfloat162_rn(v[4], v[6]);
+                    const __nv_bfloat162 y_lo = __floats2bfloat162_rn(v[1], v[3]), y_hi = __floats2bfloat162_rn(v[5], v[7]);
+                    if (wg_start_m + row_x < valid_m)
+                        *reinterpret_cast<uint2*>(args.down + static_cast<uint64_t>(pick_x) * kHidden + col) =
+                            make_uint2(*reinterpret_cast<const uint32_t*>(&x_lo), *reinterpret_cast<const uint32_t*>(&x_hi));
+                    if (wg_start_m + row_x + 1 < valid_m)
+                        *reinterpret_cast<uint2*>(args.down + static_cast<uint64_t>(pick_y) * kHidden + col) =
+                            make_uint2(*reinterpret_cast<const uint32_t*>(&y_lo), *reinterpret_cast<const uint32_t*>(&y_hi));
+                }
+
+                // Every warp's stores are issued: mark this block of the tile as done
                 bar_sync(kEpilogueFullBarrierIdx, kNumEpilogueThreads);
                 if (epilogue_warp_idx == 0 and lane_idx == 0)
                     publish_bit(l1_word + 1, 1ull << n_block_idx);
@@ -1351,9 +1359,9 @@ sm100_nvfp4_mega_impl(void* y,
 
             // What the GEMMs do not write is read at once: each lane < top-k holds one slot's layout row, every lane
             // its eight columns of the partial if it is there already. A partial written by another device is read
-            // only once its done word is seen set (then at system scope); if it is not set yet, the slots are summed
-            // first and the warp waits for the word afterwards, so only the partial's add and the store remain
-            // behind the other device
+            // only once its done word is seen set (as the watchers pass it on; then at system scope); if it is not set
+            // yet, the slots are summed first and the warp waits for the word afterwards, so only the partial's add and
+            // the store remain behind the other device
             const int stored_row = lane_idx < kNumTopk ? args.src2dst[token_idx * kNumTopk + lane_idx] : -1;
             const auto load_extra = [&](float* ev) {
                 const float* extra_src = args.extra + static_cast<uint64_t>(token_idx) * kHidden + col;
@@ -1371,7 +1379,7 @@ sm100_nvfp4_mega_impl(void* y,
             bool have_extra = false;
             if (args.extra != nullptr) {
                 if (not extra_ready)        // one look at the word (it is usually set already when the GPU is last)
-                    extra_ready = __all_sync(0xffffffff, ld_acquire_sys(args.extra_done) != 0u);
+                    extra_ready = __all_sync(0xffffffff, done_word_seen(args));
                 if (extra_ready) {
                     load_extra(ev);
                     have_extra = true;
@@ -1415,7 +1423,7 @@ sm100_nvfp4_mega_impl(void* y,
                 if (not have_extra) {
                     // The other device's done word (a bounded wait: a partial that never arrives is a fault, never a
                     // silent drop)
-                    spin_until([&]() { return __all_sync(0xffffffff, ld_acquire_sys(args.extra_done) != 0u); });
+                    spin_until([&]() { return __all_sync(0xffffffff, done_word_seen(args)); });
                     extra_ready = true;
                     load_extra(ev);
                 }

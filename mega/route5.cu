@@ -28,14 +28,14 @@
 // out): a block reads the word before the previous kernel ends and waits for it to move. Nothing is reset, and no
 // state of the image's own routing kernels (their counters and masks) is touched. A wait that does not end traps.
 //
-// Megakernel mode (F_MEGA, NVFP4 rows; mega/megamoe.py): the same routing, weights and quantized rows, and the band
-// slot as above, but the two GPU parts' rows go into one layout for the megakernel instead of the parts' own: tiles of
-// 16 rows (an expert with more rows takes the next tile too), the hot part's tiles first, then the tail's; block
-// scales in R128c4 with one 128-row atom per tile; per layout row its output scale, routing weight and pick; per pick
-// its layout row. The first row block also writes the tile counts and zeroes the megakernel's claim counters, the
-// call's tile words and the band's done word, and every block lets the megakernel launch at once (it reads nothing
-// of the call before its dependency wait). The rows per position of both parts are counted here (combine2 counts
-// them otherwise).
+// Megakernel mode (F_MEGA; mega/megamoe.py): the same routing, weights and quantized rows, and the band slot as above,
+// but the two GPU parts' rows go into one layout for the megakernel instead of the parts' own: tiles of 16 rows (an
+// expert with more rows takes the next tile too), the hot part's tiles first, then the tail's; block scales in R128c4
+// with one 128-row atom per tile (NVFP4: a word per 64 inputs, MXFP8: per 128); per layout row its routing weight, its
+// pick and (NVFP4) its output scale; per pick its layout row. The first row block also writes the tile counts and
+// zeroes the megakernel's claim counters, the call's tile words and the band's done word, and every block lets the
+// megakernel launch at once (it reads nothing of the call before its dependency wait). The rows per position of both
+// parts are counted here (combine2 counts them otherwise).
 //
 // Mailbox (F_PEER; ink2/peer.py, rtx/peer.cuh): the second GPU runs a persistent kernel that takes each call by itself
 // instead of being launched per call behind an event. A row block then writes its routing weights and ids into one
@@ -103,18 +103,19 @@ struct Part                      // one GPU part's outputs and state, as route3 
     int32_t lo, hi, mc, unused;  // positions [lo, hi); tiles in the table
 };
 
-struct Mega                      // F_MEGA (NVFP4): the megakernel's layout instead of the parts' (mega/megamoe.py Layout)
+struct Mega                      // F_MEGA: the megakernel's layout instead of the parts' (mega/megamoe.py Layout)
 {
-    uint8_t* qval;               // [tiles * 16][H / 2] quantized rows: the hot part's tiles, then the tail's
-    uint8_t* qsca;               // [tiles][H / 64][512] block scales, R128c4 with one 128-row atom per tile
-    float* qrow;                 // [tiles * 16] output scale of the gate / up product per layout row
+    uint8_t* qval;               // [tiles * 16][H / 2 | H] quantized rows: the hot part's tiles, then the tail's
+    uint8_t* qsca;               // [tiles][H / 64 | H / 128][512] block scales, R128c4 with one 128-row atom per tile
+    float* qrow;                 // [tiles * 16] output scale of the gate / up product per layout row (NVFP4)
     float* gammas;               // [tiles * 16] routing weight per layout row
     int32_t* row_pick;           // [tiles * 16] each layout row's pick (row * 8 + slot)
     int32_t* src2dst;            // [T * 8] layout row of each pick in the hot part or the tail, -1 elsewhere
     int32_t* tile_expert;        // [tiles] expert of each tile, numbered within its part
     int32_t* tile_end;           // [tiles] end row of each tile
     int32_t* num_tiles;          // [2] tiles of the hot part, of the tail
-    uint32_t* task_counts;       // [160] the megakernel's claim counters (words 0, 32, 64, 96, 128): zeroed
+    uint32_t* task_counts;       // [160] the megakernel's claim counters (words 0, 32, 64, 96, 128) and its seen
+                                 // word (144): zeroed
     uint64_t* tile_words;        // [2 * tiles] the call's tile words: zeroed
     long long* acc;              // [E] rows per position of the hot part's and the tail's picks, or null
     uint32_t* done;              // the band's done word (host memory), zeroed; or null
@@ -577,12 +578,16 @@ __device__ __forceinline__ void token(const Args& a, char* sm)
         if (scale_thread) qs[sca_off(row, scol, SC)] = (uint8_t) sb;
     };
     // F_MEGA: one row into the megakernel's layout, block scales R128c4 with one 128-row atom per tile of 16 rows
-    const bool mega = F == NVFP4 && (a.flags & F_MEGA);
+    const bool mega = (a.flags & F_MEGA) != 0;
     auto store_mega = [&](int row)
     {
         if (act)
         {
-            *(uint2*) (a.m.qval + (size_t) row * QB + VB * t) = make_uint2(q[0], q[1]);
+            if constexpr (F == NVFP4) *(uint2*) (a.m.qval + (size_t) row * QB + VB * t) = make_uint2(q[0], q[1]);
+            else *(uint4*) (a.m.qval + (size_t) row * QB + VB * t) = make_uint4(q[0], q[1], q[2], q[3]);
+        }
+        if (scale_thread)
+        {
             const int tile = row / MT, r = row % MT;
             a.m.qsca[(size_t) (tile * (SC / 4) + (scol >> 2)) * 512 + 16 * r + (scol & 3)] = (uint8_t) sb;
         }
@@ -795,7 +800,7 @@ __device__ __forceinline__ void token(const Args& a, char* sm)
                     a.m.tile_end[tile] = tile * MT + min(MT, __popc(mm) - rank);
                 }
                 a.m.gammas[d] = wgt;
-                a.m.qrow[d] = __fmul_rn(__fmul_rn(amax, wam), rcp[pi]);
+                if constexpr (F == NVFP4) a.m.qrow[d] = __fmul_rn(__fmul_rn(amax, wam), rcp[pi]);
                 a.m.row_pick[d] = tok * TOPK + t;
                 if (a.m.acc != nullptr) atomicAdd((unsigned long long*) (a.m.acc + pos), 1ull);
             }
@@ -834,6 +839,7 @@ __device__ __forceinline__ void token(const Args& a, char* sm)
                 if (a.m.done != nullptr && !peer) *(volatile uint32_t*) a.m.done = 0u;
             }
             if (t < 5) a.m.task_counts[32 * t] = 0u;
+            if (t == 5) a.m.task_counts[144] = 0u;            // (the done word as the megakernel's watchers see it)
             for (int i = t; i < 2 * (nh + nt); i += THREADS) a.m.tile_words[i] = 0ull;
         }
     }
@@ -873,7 +879,7 @@ __global__ void __launch_bounds__(THREADS) route5_kernel(const Args a)
     extern __shared__ __align__(16) char sm[];
     const int b = blockIdx.x;
     // the megakernel may launch at once: it reads nothing of this call before its dependency wait
-    if (F == NVFP4 && (a.flags & F_MEGA)) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    if (a.flags & F_MEGA) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
     if (b < NR) router(a, sm);
     else token<F>(a, sm);
 }
