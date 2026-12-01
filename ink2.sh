@@ -107,6 +107,13 @@ if [ "$PROFILE" = standard ] && [ "${BAND4:-0}" != 1 ]; then export INK2_FOLLOW_
 # the short-convolution state keeps pages only where something reads it again (ink2/convstate.py): +35% KV at the
 # same memory, and 8,192-token prompt chunks at the full 1M context; 0 keeps vLLM's page per token
 export INK2_CONVSTATE=${INK2_CONVSTATE:-1}
+# INK2_EMBED_HOST=1: the input embedding table (1.73 GiB) lies in Grace memory and is read in place (ink2/embed.py):
+# a decode step gathers a row of 9 KB per request, a 16,384-token prompt chunk 151 MB. The same rows bit for bit; the
+# room in GPU memory goes to the experts. 0 keeps the table in GPU memory.
+export INK2_EMBED_HOST=${INK2_EMBED_HOST:-0}
+# ALLOC_CONF: PyTorch's CUDA allocator options for the server (PYTORCH_CUDA_ALLOC_CONF), e.g. expandable_segments:True;
+# empty: PyTorch's defaults
+ALLOC_CONF=${ALLOC_CONF-}
 # prompt staging (ink2/stage.py): while a layer's attention and its experts in GPU memory run, the copy engines move
 # the next layer's most used Grace-resident experts into a staging buffer in GPU memory, and prompt chunks compute
 # those from there: the link to Grace memory, the slowest part of reading a prompt, no longer idles. Outputs are the
@@ -240,7 +247,7 @@ up() {
     -v /data/hf:/data/hf:ro -v $E:/ink2engine:ro -e PYTHONPATH=/ink2engine ${DOCKER_EXTRA:-} \
     -v $STATE/vllm:/root/.cache/vllm -v $STATE/triton:/root/.triton -v $STATE/flashinfer:/root/.cache/flashinfer \
     $(env | grep -o "^INK2_[A-Z0-9_]*" | sed "s/^/-e /" | tr "\n" " ") \
-    -e HF_HUB_OFFLINE=1 -e VLLM_LOGGING_LEVEL=INFO \
+    -e HF_HUB_OFFLINE=1 -e VLLM_LOGGING_LEVEL=INFO ${ALLOC_CONF:+-e PYTORCH_CUDA_ALLOC_CONF=$ALLOC_CONF} \
     --entrypoint ${ENTRY:-vllm} $IMG ${ENTRY_ARGS:-} serve $MODEL --served-model-name inkling-2-small Inkling-2-Small inkling2 \
     --tensor-parallel-size 1 --max-model-len $MAXLEN --max-num-seqs ${MAXSEQS:-32} --max-num-batched-tokens $MAXBT \
     --gpu-memory-utilization $GPU_MEM_UTIL \

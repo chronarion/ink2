@@ -729,8 +729,9 @@ def install():
             _peer.end()
             return out
         _model.Inkling2Model.forward = forward_peer
-    from ink2 import attn, convmix, convstate, debug, draft8, follow, graceband, pdl, qkvr8
+    from ink2 import attn, convmix, convstate, debug, draft8, embed, follow, graceband, pdl, qkvr8
     _stage.install()
+    embed.install()
     convmix.install()
     draft8.install()
     convstate.install()                  # before pdl.install() (ink2/convstate.py)
