@@ -6,6 +6,9 @@ Blocks keep the number of distinct hot counts small: vLLM's route kernel compile
    python3 mkplace.py COUNTS.json HBM_GiB OUT.json [STEP=64]
    LAYOUT=native (default: NVFP4 layers 0-39, MXFP8 layers 40-47, as the official checkpoint) | nvfp4 | mxfp8
    (the bytes per expert of every layer, e.g. when an INK2_EXPERT_OVERRIDE serves layers 40-47 as NVFP4)
+   SF6=1: the budget as INK2_SF6=1 spends it (ink2/sf6.py): an NVFP4 expert takes 17,418,240 bytes (6-bit scale
+   codes) and the NVFP4 layers share scale bytes for their largest hot set (SF6_MAX experts, default 288, taken off the
+   budget; tools/plsize.py prints what a placement really takes)
    MX_MIN=OTHER.json: layers 40-47 keep at least OTHER's experts in GPU memory (for BAND4=1, where an MXFP8 expert
    that moves to the RTX is summed in another order: a new placement then moves none there, see mkplace4.py MX_KEEP)
 
@@ -20,6 +23,9 @@ budget = float(sys.argv[2]) * 2 ** 30
 step = int(sys.argv[4]) if len(sys.argv) > 4 else 64
 L, E = 48, 384
 NV, MX = 17915904, 32845824          # bytes per expert: NVFP4, MXFP8
+if os.environ.get("SF6", "0") == "1":
+    NV = 17418240
+    budget -= int(os.environ.get("SF6_MAX", "288")) * 1990656
 LAYOUT = os.environ.get("LAYOUT", "native")
 b = {"native": [NV if l < 40 else MX for l in range(L)], "nvfp4": [NV] * L, "mxfp8": [MX] * L}[LAYOUT]
 order = {l: sorted(range(E), key=lambda e: (-C[str(l)][e], e)) for l in range(L)}
