@@ -30,6 +30,10 @@ if [ "$PROFILE" = fast ]; then
   # DSpark (the draft model in the checkpoint) is on: 3 drafts at 1 request, 1 at 2-16, none above (quick lil cells, 11-14:
   # 197 / 723 / 995 vs 181 / 619 / 945 with 2 / 1 (2-4) / 0); its placement leaves GPU memory for the drafter.
   # SPEC= (empty) turns it off; while it is on, vLLM refuses min_p and logit_bias.
+  # The drafts are checked one by one (vLLM's default). Checking them as one block ("rejection_sample_method":"block";
+  # Sun et al. 2024) samples the same distribution on this image, but accepts only 0.9% more tokens per step at 1
+  # request, here and with BAND4=1 (12-01, one boot each: lil -0.7 / +1.2%, unrelated conversations +1.7 / +0.7%;
+  # with one draft, 2-16 requests, the two rules are the same): not the default.
   SPEC=${SPEC-'{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic","num_speculative_tokens_per_batch_size":[[1,1,3],[2,16,1],[17,32,0]]}'}
   if [ -n "$SPEC" ]; then FAST_PLACEMENT=placement-dspark.json; else FAST_PLACEMENT=placement.json; fi
   export INK2_PLACEMENT=${INK2_PLACEMENT:-$FAST_DIR/$FAST_PLACEMENT}
@@ -83,6 +87,13 @@ MAXBT=${MAXBT:-8192}
 export INK2_PLACEMENT=${INK2_PLACEMENT:-/ink2engine/placement/gen-count167-s64.json}
 # routing counts the placement was built from: the promotion's prior (ink2/follow.py)
 export INK2_FOLLOW_PRIOR=${INK2_FOLLOW_PRIOR:-/ink2engine/placement/counts-gen.json}
+# INK2_FOLLOW_SWAPS: experts the promotion may trade per tick of 8 steps (ink2/follow.py: 4). The standard profile on
+# the GB300 alone takes 16: on unrelated conversations 4 per tick are used up every tick and the set barely beats the
+# boot placement (rows read from Grace memory at 8 conversations 0.14, the boot placement's 0.15; 0.13 with 16).
+# 12-01, two boots each: mixed_bench 8 conversations 285.5 -> 305.8 tok/s (+7.1%), 16 +14.4%, 1 -0.6%; quick lil cells
+# 1 / 8 / 16 requests -0.6 / +0.9 / -0.2% (about -1% at 8 and 16 once the set has settled); greedy texts identical
+# (swaps are exact). BAND4=1 and the fast profile keep 4 (not measured there).
+if [ "$PROFILE" = standard ] && [ "${BAND4:-0}" != 1 ]; then export INK2_FOLLOW_SWAPS=${INK2_FOLLOW_SWAPS:-16}; fi
 # the short-convolution state keeps pages only where something reads it again (ink2/convstate.py): +35% KV at the
 # same memory, and 8,192-token prompt chunks at the full 1M context; 0 keeps vLLM's page per token
 export INK2_CONVSTATE=${INK2_CONVSTATE:-1}
