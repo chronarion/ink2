@@ -91,6 +91,9 @@ MAXLEN=${MAXLEN:-1048576}
 MAXBT=${MAXBT:-16384}
 # share of the GB300's memory vLLM may use. 0.98 (1.4: 0.94): vLLM keeps its own margin on top of what it measures
 # (0.75 x its warm-up peak), and with 0.98 the stress panel's least free memory was 3.2-5.9 GiB in every profile.
+# The standard profile on the GB300 alone takes 0.975 with chunks above 8,192 tokens: its long prompts then need about
+# 1.4 GiB more than vLLM measures at the start (least free memory 1.8 GiB with 0.98, 12-01).
+if [ "$PROFILE" = standard ] && [ "${BAND4:-0}" != 1 ] && [ "$MAXBT" -gt 8192 ]; then GPU_MEM_UTIL=${GPU_MEM_UTIL:-0.975}; fi
 GPU_MEM_UTIL=${GPU_MEM_UTIL:-0.98}
 # routing counts the placement was built from: the promotion's prior (ink2/follow.py)
 export INK2_FOLLOW_PRIOR=${INK2_FOLLOW_PRIOR:-/ink2engine/placement/counts-gen.json}
@@ -151,7 +154,7 @@ if [ -z "${INK2_PLACEMENT:-}" ] && [ "$PROFILE" = standard ]; then
   if [ "${BAND4:-0}" = 1 ]; then
     INK2_PLACEMENT=/ink2engine/placement/$(place_pick 29.50 35.90 3.12 5.73 2.25 16 "171.8:band4-all-92-count172-dspark.json 163.9:band4-all-92-count164-dspark.json 153.8:band4-all-86-dspark.json")
   else
-    INK2_PLACEMENT=/ink2engine/placement/$(place_pick 22.70 27.67 2.62 5.23 2.00 13 "183.9:gen-count184-s16.json 176.9:gen-count177-s16.json 166.1:gen-count167-s64.json 158.9:gen-count159-s64.json 153.8:gen-count154-s64.json")
+    INK2_PLACEMENT=/ink2engine/placement/$(place_pick 22.70 27.67 2.62 5.23 2.00 13 "183.9:gen-count184-s16.json 175.8:gen-count176-s16.json 166.1:gen-count167-s64.json 158.9:gen-count159-s64.json 153.8:gen-count154-s64.json")
   fi
 fi
 export INK2_PLACEMENT

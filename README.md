@@ -357,10 +357,10 @@ counts; `bench/` holds the checks and benchmarks. The fast profile's weights and
 | `MAXSEQS` | 32 | maximum requests decoded together |
 | `MAXBT` | 16384 | prompt tokens per step. More reads prompts faster and needs more memory: 16384 with its 3 GB staging buffer takes about 7.5 GiB more than 8192; with `MAXBT=8192` that memory goes to the experts instead (faster at 8-16 requests, prompts read about 30% slower) |
 | `KV_STREAMS` | 1.06 | how many requests of `MAXLEN` tokens the KV cache should hold: `up` prints what it holds and says so if that is less (`KV_STRICT=1`: it then stops the server). Below one request vLLM does not start at all |
-| `GPU_MEM_UTIL` | 0.98 | share of GPU memory vLLM may use (it keeps its own margin for peaks on top of what it measures at the start) |
+| `GPU_MEM_UTIL` | 0.98 (standard profile without the RTX at `MAXBT` above 8192: 0.975) | share of GPU memory vLLM may use (it keeps its own margin for peaks on top of what it measures at the start) |
 | `SPEC` | fast and `BAND4=1`: DSpark (3 / 1 / 0 drafts for 1 / 2-16 / 17+ requests); standard: off | vLLM `--speculative-config` JSON; empty turns drafting off |
 | `EXTRA_ARGS` | | more `vllm serve` arguments |
-| `INK2_PLACEMENT` | standard and `BAND4=1`: the largest file in `placement/` that leaves the KV cache `KV_STREAMS` requests of `MAXLEN` tokens, by the GPU's free memory at the start (on an idle DGX Station GB300: `gen-count177-s16.json`, `BAND4=1`: `band4-all-92-count164-dspark.json`; with `MAXBT=8192` the 184 and 172 GiB files); fast: `placement-dspark.json` in `FAST_DIR` | which experts stay in GPU memory and on the RTX (JSON: per layer the experts most used first, how many stay in GPU memory and how many go to the RTX). The files differ only in where an expert's bytes lie. Setting it skips the rule |
+| `INK2_PLACEMENT` | standard and `BAND4=1`: the largest file in `placement/` that leaves the KV cache `KV_STREAMS` requests of `MAXLEN` tokens, by the GPU's free memory at the start (on an idle DGX Station GB300: `gen-count176-s16.json`, `BAND4=1`: `band4-all-92-count164-dspark.json`; with `MAXBT=8192` the 184 and 172 GiB files); fast: `placement-dspark.json` in `FAST_DIR` | which experts stay in GPU memory and on the RTX (JSON: per layer the experts most used first, how many stay in GPU memory and how many go to the RTX). The files differ only in where an expert's bytes lie. Setting it skips the rule |
 | `INK2_BAND` | (fast: `band/` in `FAST_DIR`) | the RTX's 3-bit expert files |
 | `INK2_BAND_MAX`, `INK2_BAND_MIN_T` | 64 (`BAND4=1`: 32), 1 | calls of this many tokens use the RTX (longer ones read the Grace-resident copies) |
 | `INK2_EXPERT_OVERRIDE` | (fast: `gptq40/` in `FAST_DIR`) | per-layer expert weights that replace the checkpoint's (layers 40-47) |
@@ -415,7 +415,7 @@ counts; `bench/` holds the checks and benchmarks. The fast profile's weights and
 | `rtx/moe3i.py`, `rtx/moe3i.cu` | the RTX's 3-bit trellis expert kernel (built at the first start) |
 | `inc/` | links to CUDA headers inside the image that its default include path lacks (for the kernel builds) |
 | `tools/mkplace.py` | a placement from routing counts and a GPU memory budget |
-| `placement/gen-count177-s16.json`, `gen-count184-s16.json` | the standard profile's placements: 177 GiB of experts in GPU memory (the default with 16,384-token prompt chunks) and 184 GiB (with `MAXBT=8192`) |
+| `placement/gen-count176-s16.json`, `gen-count184-s16.json` | the standard profile's placements: 176 GiB of experts in GPU memory (the default with 16,384-token prompt chunks) and 184 GiB (with `MAXBT=8192`) |
 | `placement/gen-count167-s64.json`, `gen-count159-s64.json`, `gen-count154-s64.json` | smaller ones, taken when the GPU has less free memory or `KV_STREAMS` asks for a larger KV cache (167 GiB was 1.4's default) |
 | `placement/band4-all-92-count164-dspark.json`, `band4-all-92-count172-dspark.json`, `band4-*-86*.json` | the same for `BAND4=1`: experts in GPU memory (164 / 172 GiB, 1.4: 154) and on the RTX (92 GB, 1.4: 86) |
 | `placement/counts-gen.json` | routing counts of 267K generated tokens (a general corpus) |
