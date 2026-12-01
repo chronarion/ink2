@@ -59,6 +59,7 @@
 #include <cstdint>
 #include <vector>
 #define B4_SHARED __shared__
+#include "peer.cuh"
 #endif
 #include <type_traits>
 
@@ -230,6 +231,27 @@ __device__ __forceinline__ float tanh_approx(float x)
 #define B4_DYN_SMEM(name) static uint32_t name[RING_BYTES_MAX / 4]; b4host::S().smem_base = (char*) name
 #endif
 
+// ---- how a kernel reads what changes from call to call ---------------------------------------------------------------------
+// The chain's kernels are launched once per call and start with clean caches. The persistent kernel (at the end of this
+// file) lives across calls: it reads what another block wrote only behind the acquire of the word that hands it over
+// (rtx/peer.cuh), which drops the block's own cached copies, so plain loads are right there too.
+struct ChainLd
+{
+    static __device__ __forceinline__ int id(const int* p) { return *p; }
+    static __device__ __forceinline__ float f(const float* p) { return *p; }
+    static __device__ __forceinline__ uint32_t a32(const uint8_t* p) { return ldg32(p); }
+    static __device__ __forceinline__ uint32_t a8(const uint8_t* p) { return (uint32_t) __ldg(p); }
+};
+#ifndef MOE4I_HOST
+struct PeerLd
+{
+    static __device__ __forceinline__ int id(const int* p) { return *p; }
+    static __device__ __forceinline__ float f(const float* p) { return *p; }
+    static __device__ __forceinline__ uint32_t a32(const uint8_t* p) { return *(const uint32_t*) p; }
+    static __device__ __forceinline__ uint32_t a8(const uint8_t* p) { return (uint32_t) *p; }
+};
+#endif
+
 // ---- fixed-point sums ------------------------------------------------------------------------------------------------------
 template <int F> __device__ __forceinline__ long long f2fx(float v) { return __float2ll_rn(__fmul_rn(v, Fm<F>::FXS)); }
 template <int F> __device__ __forceinline__ float fx2f(acc_t a) { return __fmul_rn(__ll2float_rn((long long) a), Fm<F>::FXI); }
@@ -392,6 +414,7 @@ struct Plan
     short plist[MAXP];
     int wsum[WPB];
 };
+template <typename LD = ChainLd>
 __device__ void make_plan(const int* __restrict__ ids, int R, int nb, Plan& pl)
 {
     const int t = threadIdx.x, lane = t & 31, w = t >> 5, P = R * TOPK;
@@ -399,7 +422,7 @@ __device__ void make_plan(const int* __restrict__ ids, int R, int nb, Plan& pl)
     __syncthreads();
     for (int i = t; i < P; i += NT)
     {
-        const int e = ids[i];
+        const int e = LD::id(ids + i);
         if ((unsigned) e < (unsigned) nb) atomicOr(&pl.rows[e], 1ull << (i / TOPK));
     }
     __syncthreads();
@@ -427,7 +450,7 @@ __device__ void make_plan(const int* __restrict__ ids, int R, int nb, Plan& pl)
     __syncthreads();
     for (int i = t; i < P; i += NT)
     {
-        const int e = ids[i];
+        const int e = LD::id(ids + i);
         if ((unsigned) e < (unsigned) nb)
         {
             const int r = i / TOPK;
@@ -444,7 +467,7 @@ __device__ void make_plan(const int* __restrict__ ids, int R, int nb, Plan& pl)
 template <int F> constexpr bool ISUM = FASTI || (F == NVFP4 && EXACT);
 template <int F> using sum_t = std::conditional_t<ISUM<F>, long long, float>;
 
-template <int F, int NF>
+template <int F, int NF, typename LD = ChainLd>
 __device__ __forceinline__ void unit_mma(const uint32_t* st, const uint8_t* const* q, const uint8_t* const* s,
                                          const bool* live, int kb, int lane, int srow, sum_t<F> (*c)[4][4])
 {
@@ -454,9 +477,9 @@ __device__ __forceinline__ void unit_mma(const uint32_t* st, const uint8_t* cons
         #pragma unroll
         for (int f = 0; f < NF; ++f)
         {
-            b0[f] = live[f] ? ldg32(q[f] + kb * 32) : 0u;
-            b1[f] = live[f] ? ldg32(q[f] + kb * 32 + 16) : 0u;
-            sb[f] = live[f] ? ldg32(s[f] + kb * 4) : 0u;
+            b0[f] = live[f] ? LD::a32(q[f] + kb * 32) : 0u;
+            b1[f] = live[f] ? LD::a32(q[f] + kb * 32 + 16) : 0u;
+            sb[f] = live[f] ? LD::a32(s[f] + kb * 4) : 0u;
         }
         #pragma unroll
         for (int t = 0; t < 4; ++t)
@@ -509,9 +532,9 @@ __device__ __forceinline__ void unit_mma(const uint32_t* st, const uint8_t* cons
             #pragma unroll
             for (int f = 0; f < NF; ++f)
             {
-                b0[f] = live[f] ? ldg32(q[f] + kb * 64 + h * 32) : 0u;
-                b1[f] = live[f] ? ldg32(q[f] + kb * 64 + h * 32 + 16) : 0u;
-                sb[f] = live[f] ? (uint32_t) __ldg(s[f] + kb * 2 + h) : 0u;
+                b0[f] = live[f] ? LD::a32(q[f] + kb * 64 + h * 32) : 0u;
+                b1[f] = live[f] ? LD::a32(q[f] + kb * 64 + h * 32 + 16) : 0u;
+                sb[f] = live[f] ? LD::a8(s[f] + kb * 2 + h) : 0u;
             }
             #pragma unroll
             for (int t = 0; t < 4; ++t)
@@ -551,10 +574,12 @@ template <int F> __device__ __forceinline__ void acc_add(acc_t* p, sum_t<F> v)
 // wtab: per local id the packed matrix (units [gr][kb]); act rows: pick >> rshift (A: x rows, B: per-pick activations).
 // The sums of a (pick, row) meet in 64-bit integers, so the split between warps never changes a result bit in the
 // exact build, and in the fast / MXFP8 builds the result is the exact sum of the warps' fp32 partials.
-template <int F, int KBN, int STAGES>
+// wait: called by every thread once its first weights are on their way; returns when the phase's activations are
+// complete (the chain: the previous launch has ended)
+template <int F, int KBN, int STAGES, typename LD, typename Wait>
 __device__ __forceinline__ void stream(const Plan& pl, const int64_t* __restrict__ wtab, const uint8_t* __restrict__ aq,
                                        const uint8_t* __restrict__ as, int rshift, acc_t* __restrict__ acc, uint32_t* ring,
-                                       int minu)
+                                       int minu, Wait wait)
 {
     constexpr int UB = Fm<F>::UB, UW = UB / 4, DB = Fm<F>::DB, UPE = G * KBN, K = KBN * 64;
     constexpr int QS = Fm<F>::qs(K), SS = Fm<F>::ss(K);
@@ -580,8 +605,7 @@ __device__ __forceinline__ void stream(const Plan& pl, const int64_t* __restrict
     };
     #pragma unroll
     for (int i = 0; i < STAGES - 1; ++i) issue(i);
-    pdl_wait();                                   // the activations of this phase are written
-    pdl_launch();
+    wait();                                       // the activations of this phase are written
     if (n <= 0) { cp_wait<0>(); return; }
     int v = u0 / UPE, w = u0 - v * UPE, gr = w / KBN, kb = w - gr * KBN;
     const int g = lane >> 2, tq = lane & 3, srow = g + 8 * (lane & 1);
@@ -614,8 +638,8 @@ __device__ __forceinline__ void stream(const Plan& pl, const int64_t* __restrict
         cp_wait<STAGES - 1>();
         __syncwarp();
         const uint32_t* st = ring + (i % STAGES) * UW;
-        if (FR > 1 && cnt > 8) unit_mma<F, FR>(st, xq, xs, live, kb, lane, srow, c);
-        else unit_mma<F, 1>(st, xq, xs, live, kb, lane, srow, c);
+        if (FR > 1 && cnt > 8) unit_mma<F, FR, LD>(st, xq, xs, live, kb, lane, srow, c);
+        else unit_mma<F, 1, LD>(st, xq, xs, live, kb, lane, srow, c);
         __syncwarp();                             // ring slot consumed before the next issue overwrites it
         ++kb;
         if (kb == KBN || i == n - 1)
@@ -722,27 +746,35 @@ __global__ void __launch_bounds__(NT, Cfg<F>::C) moe4i_a_kernel(const int* __res
     B4_DYN_SMEM(ring_dyn);
     constexpr int S = Cfg<F>::S;
     make_plan(ids, nrows(rows_dev, rmax), nb, pl);
-    stream<F, KB13, S>(pl, tb.w13, sc.xq, sc.xs, 3, sc.gu, ring_dyn + (threadIdx.x >> 5) * S * (Fm<F>::UB / 4), minu);
+    stream<F, KB13, S, ChainLd>(pl, tb.w13, sc.xq, sc.xs, 3, sc.gu, ring_dyn + (threadIdx.x >> 5) * S * (Fm<F>::UB / 4), minu,
+                                [] { pdl_wait(); pdl_launch(); });
 }
 
 // act: block job = pick: gate / up sums -> bf16 GEMM output -> SiTU (gamma inside) -> bf16 -> NVFP4 (row amax of the
 // pick, fouroversix) or MXFP8; the NVFP4 down row scale. Clears the pick's gate/up sums. 144 threads x 16 activations.
-template <int F>
-__global__ void __launch_bounds__(AT) moe4i_act_kernel(const int* __restrict__ ids, const float* __restrict__ gam,
-    const int* rows_dev, int rmax, int nb, Tabs tb, Scr sc)
+// red: [AT / 32] floats of shared memory. WIDE: the block has more than AT threads (the persistent kernel's blocks):
+// the others stay out of the work and only keep the block's barriers.
+template <int F, typename LD, bool WIDE>
+__device__ __forceinline__ void act_picks(const int* __restrict__ ids, const float* __restrict__ gam, int R, int nb,
+                                          const Tabs& tb, const Scr& sc, float* red)
 {
-    B4_SHARED float red[AT / 32];
-    pdl_wait();
-    pdl_launch();
-    const int R = nrows(rows_dev, rmax), t = threadIdx.x, lane = t & 31, w = t >> 5;
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
     const bool on = t < I / 16;
     for (int i = blockIdx.x; i < R * TOPK; i += gridDim.x)
     {
-        const int e = ids[i];
+        const int e = LD::id(ids + i);
         if ((unsigned) e >= (unsigned) nb) continue;
-        const float gamma = gam[i];
+        if constexpr (WIDE)
+        {
+            if (t >= AT)
+            {
+                if constexpr (F == NVFP4) { __syncthreads(); __syncthreads(); }
+                continue;
+            }
+        }
+        const float gamma = LD::f(gam + i);
         float rs1 = 1.f;
-        if constexpr (F == NVFP4) rs1 = __fmul_rn(__fmul_rn(sc.xa[i / TOPK], tb.a13[e]), tb.rcp13);
+        if constexpr (F == NVFP4) rs1 = __fmul_rn(__fmul_rn(LD::f(sc.xa + i / TOPK), tb.a13[e]), tb.rcp13);
         float a[16];
         float m = 0.f;
         #pragma unroll
@@ -794,6 +826,15 @@ __global__ void __launch_bounds__(AT) moe4i_act_kernel(const int* __restrict__ i
         }
     }
 }
+template <int F>
+__global__ void __launch_bounds__(AT) moe4i_act_kernel(const int* __restrict__ ids, const float* __restrict__ gam,
+    const int* rows_dev, int rmax, int nb, Tabs tb, Scr sc)
+{
+    B4_SHARED float red[AT / 32];
+    pdl_wait();
+    pdl_launch();
+    act_picks<F, ChainLd, false>(ids, gam, nrows(rows_dev, rmax), nb, tb, sc, red);
+}
 
 template <int F>
 __global__ void __launch_bounds__(NT, Cfg<F>::C) moe4i_b_kernel(const int* __restrict__ ids, const int* rows_dev, int rmax,
@@ -803,17 +844,17 @@ __global__ void __launch_bounds__(NT, Cfg<F>::C) moe4i_b_kernel(const int* __res
     B4_DYN_SMEM(ring_dyn);
     constexpr int S = Cfg<F>::S;
     make_plan(ids, nrows(rows_dev, rmax), nb, pl);
-    stream<F, KB2, S>(pl, tb.w2, sc.aq, sc.as, 0, sc.ds, ring_dyn + (threadIdx.x >> 5) * S * (Fm<F>::UB / 4), minu);
+    stream<F, KB2, S, ChainLd>(pl, tb.w2, sc.aq, sc.as, 0, sc.ds, ring_dyn + (threadIdx.x >> 5) * S * (Fm<F>::UB / 4), minu,
+                               [] { pdl_wait(); pdl_launch(); });
 }
 
 // fin: warp job (row, 128 columns): the row's band slots in slot order, each down sum times its row scale (NVFP4),
 // rounded to bf16 (the GEMM's output type on the GB300; round_bf16 = 0 skips it), summed in fp32. Clears the down sums.
-template <int F>
-__global__ void __launch_bounds__(NT) moe4i_fin_kernel(const int* __restrict__ ids, const int* rows_dev, int rmax, int nb,
-    Scr sc, float* __restrict__ out, int round_bf16)
+template <int F, typename LD>
+__device__ __forceinline__ void fin_rows(const int* __restrict__ ids, int R, int nb, const Scr& sc, float* __restrict__ out,
+                                         int round_bf16)
 {
-    pdl_wait();
-    const int R = nrows(rows_dev, rmax), lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     for (int q = blockIdx.x * WPB + w; q < R * HC; q += gridDim.x * WPB)
     {
         const int r = q / HC, col = (q % HC) * 128 + lane * 4;
@@ -822,11 +863,11 @@ __global__ void __launch_bounds__(NT) moe4i_fin_kernel(const int* __restrict__ i
         for (int k = 0; k < TOPK; ++k)
         {
             const int i = r * TOPK + k;
-            if ((unsigned) ids[i] < (unsigned) nb)
+            if ((unsigned) LD::id(ids + i) < (unsigned) nb)
             {
                 acc_t* src = sc.ds + (size_t) i * H + col;
                 float s = 1.f;
-                if constexpr (F == NVFP4) s = sc.rs2[i];
+                if constexpr (F == NVFP4) s = LD::f(sc.rs2 + i);
                 #pragma unroll
                 for (int j = 0; j < 4; ++j)
                 {
@@ -840,6 +881,13 @@ __global__ void __launch_bounds__(NT) moe4i_fin_kernel(const int* __restrict__ i
         }
         *(float4*) (out + (size_t) r * H + col) = make_float4(o[0], o[1], o[2], o[3]);
     }
+}
+template <int F>
+__global__ void __launch_bounds__(NT) moe4i_fin_kernel(const int* __restrict__ ids, const int* rows_dev, int rmax, int nb,
+    Scr sc, float* __restrict__ out, int round_bf16)
+{
+    pdl_wait();
+    fin_rows<F, ChainLd>(ids, nrows(rows_dev, rmax), nb, sc, out, round_bf16);
 }
 
 // probe: one warp, one unit x 8 activation columns of 64 k -> the unit's raw sums as 64-bit fixed point [64][8]
@@ -994,6 +1042,209 @@ void run_chain(cudaStream_t st, int sms, const uint16_t* x, const int* ids, cons
     if (stages & 8) launch(moe4i_b_kernel<F>, g_stream, NT, smem, st, pdl(), ids, rd, R, nb, tb, sc, minu);
     if (stages & 16) launch(moe4i_fin_kernel<F>, g_fin, NT, 0, st, pdl(), ids, rd, R, nb, sc, out, round_bf16);
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The persistent kernel (peer.cuh): one launch on the stream kernels' grid of a format takes call after call from the
+// layers' slots and runs the chain's phases on each (without prep: the serving GPU has quantized the rows), with the
+// chain's arithmetic and the chain's stream-K split, so a call's partial has the bits the chain gives it:
+//   rows     the quantized rows, their block scales (from the serving GPU's tiles of 8 rows x 4 blocks to rows) and
+//            the row amax from the slot into the scratch as soon as the call is known, while block 0 fetches the ids
+//   plan     once per call
+//   A        gate + up: its first weights are on their way while the rows land
+//   act      behind A's last block; B's first weights are on their way meanwhile
+//   B        down
+//   fin      the partial into the slot, then the slot's done word
+// A launch serves the layers of its format (NVFP4: two blocks per SM; MXFP8: one).
+struct PeerLayer             // one layer's slot (host memory through this GPU's mapping) and band
+{
+    const uint8_t* q;        // [rows][H / 2 | H] the call's quantized rows
+    const uint8_t* s;        // their block scales, tiles of 8 rows x 4 blocks
+    const float* a;          // [rows] row amax (NVFP4)
+    float* out;              // [rows][H] the fp32 partial
+    uint32_t* done;          // set to 1 when the partial is complete
+    Tabs tb;
+    int nb, fmt, minu, pad;  // band experts (0: no band on this layer), format, minimum units per warp
+};
+
+template <int F>
+__global__ void __launch_bounds__(NT, Cfg<F>::C) moe4i_peer_kernel(const PeerLayer* __restrict__ layers, peer::Work* W,
+    Scr sc, char* box, unsigned long long idle_ns, unsigned long long wait_ns)
+{
+    __shared__ Plan pl;
+    __shared__ PeerLayer sl;
+    __shared__ uint32_t s_word, s_early;
+    __shared__ float red[AT / 32];
+    extern __shared__ __align__(16) uint32_t ring_dyn[];
+    constexpr int S = Cfg<F>::S, QS = Fm<F>::qs(H), SS = Fm<F>::ss(H);
+    const int t = threadIdx.x;
+    const bool lead = blockIdx.x == 0;
+    const peer::Ctl pc{W, box, wait_ns, gridDim.x};
+    // the blocks that share the rows' jobs: all but block 0, which takes the call and its weights from the mailbox
+    const int gb = (int) blockIdx.x - 1, gn = (int) gridDim.x - 1;
+    uint32_t calls = 0, seq = 0, pre = 0, why = 0;
+    int prev = peer::LAYERS;
+    bool staged = false;                                   // this block has staged the coming call's rows already
+    if ((lead && t < 32) || t == 0) seq = W->seq;
+    if (t == 0) calls = peer::start(pc);
+    for (;;)
+    {
+        // ---- the next call, or its rows ahead of it: block 0 from the mailbox (its warp 0), the others from block 0
+        if (lead)
+        {
+            if (t < 32)
+            {
+                bool early;
+                const uint32_t w = peer::next_call(pc, seq, pre, calls, idle_ns, why, early,
+                    [&](int layer) { return layers[layer].nb > 0 && layers[layer].fmt == F; }, [](int) { return true; });
+                __syncwarp();
+                if (t == 0)
+                {
+                    s_word = w;
+                    s_early = early;
+                    if (peer::call_rows(w)) sl = layers[peer::call_layer(w)];
+                    peer::release(pc, w, early, pre);
+                    if (!early) PEER_STAMP(W, 0, peer::call_count(w), true);
+                }
+            }
+        }
+        else if (t == 0)
+        {
+            bool early;
+            const uint32_t w = peer::next_word(pc, calls, peer::next_seq(seq), staged, early);
+            s_word = w;
+            s_early = early;
+            if (peer::call_rows(w)) sl = layers[peer::call_layer(w)];
+        }
+        __syncthreads();
+        const int R = (int) peer::call_rows(s_word);
+        if (R == 0) break;
+        const uint32_t call = peer::call_count(s_word);
+        const int layer = (int) peer::call_layer(s_word);
+        const Tabs tb = sl.tb;
+        const int nb = sl.nb;
+        // The rows from the slot into the scratch, one piece per thread: 16 bytes of values; a tile of block scales
+        // (8 rows x 4 blocks in the serving GPU's layout: a word of four scales for each of 8 rows); or a row's amax
+        // (a call has fewer pieces than the grid has threads; more would follow in the loops below)
+        const int nv = R * QS / 16, nt = ((R + 7) / 8) * (SS / 4), na = F == NVFP4 ? R : 0;
+        const int j0 = gb * NT + t;
+        auto fetch = [&](int j, uint4& v0, uint4& v1)
+        {
+            if (j < nv) v0 = peer::ld_sys16(sl.q + (size_t) j * 16);
+            else if (j < nv + nt)
+            {
+                v0 = peer::ld_sys16(sl.s + (size_t) (j - nv) * 32);
+                v1 = peer::ld_sys16(sl.s + (size_t) (j - nv) * 32 + 16);
+            }
+            else v0.x = peer::ld_sys(sl.a + (j - nv - nt));
+        };
+        auto place = [&](int j, const uint4& v0, const uint4& v1)
+        {
+            if (j < nv) *(uint4*) (sc.xq + (size_t) j * 16) = v0;
+            else if (j < nv + nt)
+            {
+                const int k = j - nv, r0 = (k / (SS / 4)) * 8, c = k % (SS / 4);
+                const uint32_t w[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+                #pragma unroll
+                for (int r = 0; r < 8; ++r)
+                    if (r0 + r < R) *(uint32_t*) (sc.xs + (size_t) (r0 + r) * SS + c * 4) = w[r];
+            }
+            else sc.xa[j - nv - nt] = __uint_as_float(v0.x);
+        };
+        if (s_early)
+        {
+            // the coming call's rows are in the slot: staged now, while the serving GPU still routes them
+            if (!lead)
+                for (int j = j0; j < nv + nt + na; j += gn * NT)
+                {
+                    uint4 u0 = make_uint4(0u, 0u, 0u, 0u), u1 = u0;
+                    fetch(j, u0, u1);
+                    place(j, u0, u1);
+                }
+            peer::arrive(pc, peer::PH_ROWS, call);
+            staged = true;
+            continue;
+        }
+        if (lead)
+        {
+            peer::take_weights(pc, R, call);
+            PEER_STAMP(W, 1, call, true);
+        }
+        // rows not staged ahead: a thread's piece is on its way while the plan is made
+        const bool piece = !lead && !staged && j0 < nv + nt + na;
+        uint4 v0 = make_uint4(0u, 0u, 0u, 0u), v1 = v0;
+        if (piece) fetch(j0, v0, v1);
+        make_plan<PeerLd>(W->ids_r, R, nb, pl);
+        stream<F, KB13, S, PeerLd>(pl, tb.w13, sc.xq, sc.xs, 3, sc.gu, ring_dyn + (t >> 5) * S * (Fm<F>::UB / 4), sl.minu,
+            [&] {
+                // the rows, behind the first weights (unless they were staged ahead of the call)
+                if (!staged)
+                {
+                    if (piece) place(j0, v0, v1);
+                    if (!lead)
+                        for (int j = j0 + gn * NT; j < nv + nt + na; j += gn * NT)
+                        {
+                            uint4 u0 = make_uint4(0u, 0u, 0u, 0u), u1 = u0;
+                            fetch(j, u0, u1);
+                            place(j, u0, u1);
+                        }
+                    peer::arrive(pc, peer::PH_ROWS, call);
+                }
+                peer::await(pc, peer::PH_ROWS, call, peer::AT_ROWS);
+                PEER_STAMP(W, 2, call, lead);
+            });
+        peer::arrive(pc, peer::PH_A, call);
+        stream<F, KB2, S, PeerLd>(pl, tb.w2, sc.aq, sc.as, 0, sc.ds, ring_dyn + (t >> 5) * S * (Fm<F>::UB / 4), sl.minu,
+            [&] {
+                peer::await(pc, peer::PH_A, call, peer::AT_A);
+                PEER_STAMP(W, 3, call, lead);
+                peer::await_word(pc, &W->gam.v, call, peer::AT_GAM);
+                act_picks<F, PeerLd, true>(W->ids_r, W->gam_r, R, nb, tb, sc, red);
+                peer::arrive(pc, peer::PH_ACT, call);
+                peer::await(pc, peer::PH_ACT, call, peer::AT_ACT);
+                PEER_STAMP(W, 4, call, lead);
+            });
+        peer::arrive(pc, peer::PH_B, call);
+        if (lead && t == 0)
+        {
+            // (while the other blocks finish: what this call used, as the 3-bit band's kernel keeps it)
+            peer::remember(W, layer, prev, pl.nv, [&](int v) { return (int) pl.ve[v]; });
+            prev = layer;
+        }
+        peer::await(pc, peer::PH_B, call, peer::AT_B);
+        PEER_STAMP(W, 5, call, lead);
+        fin_rows<F, PeerLd>(W->ids_r, R, nb, sc, sl.out, 1);
+        __syncthreads();
+        // (block 0 has wiped the mailbox's id words: a fence for it in any case)
+        if (t == 0)
+        {
+            peer::finish(pc, sl.done, lead || (int) blockIdx.x * WPB < R * HC, call);
+            if (!lead) seq = peer::next_seq(seq);          // (a launch's calls carry consecutive numbers)
+        }
+        calls = call;
+        staged = false;
+    }
+    if (lead && t == 0) peer::leave(pc, seq, why);
+}
+
+template <int F> int peer_smem() { return Cfg<F>::S * Fm<F>::UB * WPB; }
+template <int F>
+void peer_launch_f(cudaStream_t st, int sms, const PeerLayer* layers, peer::Work* W, Scr sc, char* box,
+                   unsigned long long idle_ns, unsigned long long wait_ns)
+{
+    static bool attr = [] {
+        C10_CUDA_CHECK(cudaFuncSetAttribute(moe4i_peer_kernel<F>, cudaFuncAttributeMaxDynamicSharedMemorySize, peer_smem<F>()));
+        return true;
+    }();
+    (void) attr;
+    launch(moe4i_peer_kernel<F>, sms * Cfg<F>::C, NT, peer_smem<F>(), st, false, layers, W, sc, box, idle_ns, wait_ns);
+}
+template <int F> int peer_fit()
+{
+    int n = 0;
+    C10_CUDA_CHECK(cudaFuncSetAttribute(moe4i_peer_kernel<F>, cudaFuncAttributeMaxDynamicSharedMemorySize, peer_smem<F>()));
+    C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, moe4i_peer_kernel<F>, NT, peer_smem<F>()));
+    return n;
+}
 }  // namespace
 
 // scratch for up to MAXR rows (gu and ds start at zero; the chain leaves them at zero); one per stream, any layer:
@@ -1061,6 +1312,63 @@ void moe4i_forward(at::Tensor x, at::Tensor ids, at::Tensor gam, int64_t nb, int
                          (float*) out.data_ptr(), (int) round_bf16, (int) stages, (int) minu);
 }
 
+// ---- the persistent kernel's host side ----------------------------------------------------------------------------------
+// one layer's entry of the persistent kernel's table (layers: uint8 [PEER_LAYERS * PEER_LAYER_BYTES] on the band's GPU):
+// the slot's tensors and its done word as this GPU maps them (q: quantized rows, s: block scales in tiles of 8 rows x 4
+// blocks, a: row amax (NVFP4; 0 for MXFP8), out), the band's tables as forward() takes them
+void moe4i_peer_layer(at::Tensor layers, int64_t layer, int64_t q, int64_t s, int64_t a, int64_t out, int64_t done,
+                      int64_t nb, int64_t fmt, at::Tensor w13, at::Tensor w2, at::Tensor a13, at::Tensor a2, double rcp13,
+                      double rcp2, at::Tensor lut, int64_t minu)
+{
+    TORCH_CHECK(layers.is_cuda() && layers.scalar_type() == at::kByte && layers.is_contiguous()
+                && layers.numel() == (int64_t) (peer::LAYERS * sizeof(PeerLayer)), "moe4i: the layer table");
+    TORCH_CHECK(layer >= 0 && layer < peer::LAYERS && (fmt == NVFP4 || fmt == MXFP8), "moe4i: layer / fmt");
+    TORCH_CHECK(nb >= 1 && nb <= NBMAX && w13.numel() >= nb && w2.numel() >= nb && w13.scalar_type() == at::kLong
+                && w2.scalar_type() == at::kLong, "moe4i: nb / pointer tables");
+    TORCH_CHECK(fmt == MXFP8 || (a13.numel() >= nb && a2.numel() >= nb && a13.scalar_type() == at::kFloat
+                && a2.scalar_type() == at::kFloat), "moe4i: amax tables");
+    TORCH_CHECK(lut.numel() == 0 || (lut.numel() == 2 * 65536 && lut.scalar_type() == at::kFloat && lut.is_contiguous()),
+                "moe4i: lut fp32 [2][65536]");
+    PeerLayer L{(const uint8_t*) q, (const uint8_t*) s, (const float*) a, (float*) out, (uint32_t*) done,
+                Tabs{(const int64_t*) w13.data_ptr(), (const int64_t*) w2.data_ptr(),
+                     fmt == NVFP4 ? (const float*) a13.data_ptr() : nullptr, fmt == NVFP4 ? (const float*) a2.data_ptr() : nullptr,
+                     (float) rcp13, (float) rcp2, lut.numel() ? (const float*) lut.data_ptr() : nullptr},
+                (int) nb, (int) fmt, (int) minu, 0};
+    const at::cuda::OptionalCUDAGuard guard(layers.device());
+    C10_CUDA_CHECK(cudaMemcpy((char*) layers.data_ptr() + layer * sizeof(PeerLayer), &L, sizeof(PeerLayer), cudaMemcpyHostToDevice));
+}
+
+// blocks of a format's persistent kernel that fit one SM at once (it needs the stream kernels': NVFP4 C4, MXFP8 C8)
+int64_t moe4i_peer_fit(at::Device dev, int64_t fmt)
+{
+    const at::cuda::OptionalCUDAGuard guard(dev);
+    return fmt == NVFP4 ? peer_fit<NVFP4>() : peer_fit<MXFP8>();
+}
+
+// Launches the persistent kernel of a format on the current stream of the layer table's GPU; returns at once. It
+// serves the calls that appear in the mailbox `box` (PEER_BOX_BYTES of host memory as this GPU maps it; rtx/peer.cuh)
+// for the layers of its format until it is told to leave. work: uint8 [PEER_WORK_BYTES], zero before the first launch
+// and never touched by the host afterwards. idle_ns: leave after this long without a call (0: never); wait_ns: the
+// bound of every wait inside a call.
+void moe4i_peer_launch(at::Tensor layers, at::Tensor work, std::vector<at::Tensor> scr, int64_t fmt, int64_t box,
+                       int64_t idle_ns, int64_t wait_ns)
+{
+    const at::cuda::OptionalCUDAGuard guard(layers.device());
+    cudaStream_t st = at::cuda::getCurrentCUDAStream().stream();
+    TORCH_CHECK(layers.numel() == (int64_t) (peer::LAYERS * sizeof(PeerLayer)) && layers.is_contiguous(), "moe4i: the layer table");
+    TORCH_CHECK(work.is_cuda() && work.numel() >= (int64_t) sizeof(peer::Work) && ((uintptr_t) work.data_ptr() & 127) == 0
+                && work.device() == layers.device(), "moe4i: the work buffer");
+    TORCH_CHECK(scr.size() == 8 && scr[3].scalar_type() == at::kLong && scr[7].scalar_type() == at::kLong, "moe4i: scratch");
+    TORCH_CHECK((fmt == NVFP4 || fmt == MXFP8) && box != 0 && (box & 127) == 0 && wait_ns > 0, "moe4i: peer arguments");
+    Scr sc{(uint8_t*) scr[0].data_ptr(), (uint8_t*) scr[1].data_ptr(), (float*) scr[2].data_ptr(), (acc_t*) scr[3].data_ptr(),
+           (uint8_t*) scr[4].data_ptr(), (uint8_t*) scr[5].data_ptr(), (float*) scr[6].data_ptr(), (acc_t*) scr[7].data_ptr()};
+    const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+    const auto* L = (const PeerLayer*) layers.data_ptr();
+    auto* W = (peer::Work*) work.data_ptr();
+    if (fmt == NVFP4) peer_launch_f<NVFP4>(st, sms, L, W, sc, (char*) box, idle_ns, wait_ns);
+    else peer_launch_f<MXFP8>(st, sms, L, W, sc, (char*) box, idle_ns, wait_ns);
+}
+
 // unit [UB] uint8, q [8][qs(64)], s [8][ss(64)] -> out int64 [64][8]: the raw sums of one unit in fixed point
 void moe4i_probe(int64_t fmt, at::Tensor unit, at::Tensor q, at::Tensor s, at::Tensor out)
 {
@@ -1100,6 +1408,23 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 {
     m.def("scratch", &moe4i_scratch);
     m.def("forward", &moe4i_forward);
+    m.def("peer_layer", &moe4i_peer_layer);
+    m.def("peer_fit", &moe4i_peer_fit);
+    m.def("peer_launch", &moe4i_peer_launch);
+    m.attr("PEER_LAYERS") = (int) peer::LAYERS; m.attr("PEER_LAYER_BYTES") = (int) sizeof(PeerLayer);
+    m.attr("PEER_WORK_BYTES") = (int) sizeof(peer::Work); m.attr("PEER_PREF") = (int) peer::PREF;
+    m.attr("PEER_ROWS") = (int) peer::ROWS; m.attr("PEER_BOX_BYTES") = (int) peer::BOX_BYTES;
+    m.attr("PEER_BOX_IDS") = (int) peer::BOX_IDS; m.attr("PEER_BOX_GAM") = (int) peer::BOX_GAM;
+    m.attr("PEER_BOX_STAT") = (int) peer::BOX_STAT; m.attr("PEER_BOX_EARLY") = (int) peer::BOX_EARLY;
+    m.attr("PEER_BOX_EHEAD") = (int) peer::BOX_EHEAD;
+    m.def("peer_next_seq", [](int64_t s) { return (int64_t) peer::next_seq((uint32_t) s); });
+    m.attr("PEER_OFF_SEQ") = (int) offsetof(peer::Work, seq); m.attr("PEER_OFF_IDS") = (int) offsetof(peer::Work, ids_r);
+    m.attr("PEER_OFF_GAM") = (int) offsetof(peer::Work, gam_r);
+#ifdef PEER_STAMPS
+    m.attr("PEER_OFF_STAMPS") = (int) offsetof(peer::Work, stamps);
+#else
+    m.attr("PEER_OFF_STAMPS") = -1;
+#endif
     m.def("probe", &moe4i_probe);
     m.def("situ", &moe4i_situ);
     m.def("tables", &moe4i_tables);

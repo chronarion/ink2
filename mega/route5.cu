@@ -28,6 +28,26 @@
 // out): a block reads the word before the previous kernel ends and waits for it to move. Nothing is reset, and no
 // state of the image's own routing kernels (their counters and masks) is touched. A wait that does not end traps.
 //
+// Megakernel mode (F_MEGA, NVFP4 rows; mega/megamoe.py): the same routing, weights and quantized rows, and the band
+// slot as above, but the two GPU parts' rows go into one layout for the megakernel instead of the parts' own: tiles of
+// 16 rows (an expert with more rows takes the next tile too), the hot part's tiles first, then the tail's; block
+// scales in R128c4 with one 128-row atom per tile; per layout row its output scale, routing weight and pick; per pick
+// its layout row. The first row block also writes the tile counts and zeroes the megakernel's claim counters, the
+// call's tile words and the band's done word, and every block lets the megakernel launch at once (it reads nothing
+// of the call before its dependency wait). The rows per position of both parts are counted here (combine2 counts
+// them otherwise).
+//
+// Mailbox (F_PEER; ink2/peer.py, rtx/peer.cuh): the second GPU runs a persistent kernel that takes each call by itself
+// instead of being launched per call behind an event. A row block then writes its routing weights and ids into one
+// mailbox for all layers (pinned host memory) instead of the layer's slot, in this order: weights; a fence at system
+// scope (the row in the slot and the weights are visible to the second GPU from here on); the eight ids, each word
+// carrying the call's sequence number. The first row block also zeroes the slot's done word before its fence and
+// writes the head (sequence number, layer, rows) after its ids. The second GPU polls head and ids: no launch, no
+// event, and it starts about a microsecond before this kernel ends. route5_peer_leave writes the head that makes the
+// persistent kernel leave (the end of a forward).
+// F_PEER_EARLY: as soon as its row is in the slot, a row block also says so (a fence, then its early word; the first
+// row block the early head too): the second GPU fetches the rows while the routers here still run.
+//
 // Build: nvcc --cubin for sm_103a, no fast math, no contraction (the quantizers' and weights' operations are written
 // out with explicit rounding). Test builds: -DR5_X_FMA=0 (the unfused error term of the image's source), -DR5_STAMPS
 // (clock stamps per stage), -DR5_TEST_STALL with -DR5_SPIN_MAX=n (a wait that cannot end).
@@ -56,10 +76,14 @@ constexpr uint32_t SPIN_MAX = R5_SPIN_MAX;           // polls before a wait give
 #endif
 
 enum { NVFP4 = 0, MXFP8 = 1 };
-enum { F_WRITE_X = 1, F_BAND_Q = 2, F_COUNT = 4 };
+enum { F_WRITE_X = 1, F_BAND_Q = 2, F_COUNT = 4, F_MEGA = 8, F_PEER = 16, F_PEER_EARLY = 32 };
+constexpr int MT = 16;                               // rows per tile of the megakernel's layout (F_MEGA)
 
 // the scratch buffer (one per device, shared by every layer: calls never overlap)
 constexpr int OFF_RDONE = 0, OFF_SDONE = 128, OFF_ERR = 384;                    // counting words, a cache line apart
+constexpr int OFF_PSEQ = 512;                                                   // F_PEER: the last call's sequence number
+constexpr int BOX_EHEAD = 8, BOX_EARLY = 128 + 2 * 32 * TOPK * 4;               // F_PEER_EARLY: the mailbox's early head
+                                                                                // and early words (rtx/peer.cuh)
 constexpr int OFF_PART = 1024;                                                  // fp32 [MAXT][E][8]: partial sums
 constexpr int OFF_SID = OFF_PART + MAXT * E * 8 * 4;                            // int32 [MAXT * 8]: picks by position
 constexpr int OFF_STAMP = OFF_SID + MAXT * TOPK * 4;                            // int64 [64]: clock stamps (R5_STAMPS)
@@ -77,6 +101,23 @@ struct Part                      // one GPU part's outputs and state, as route3 
     const float* wamax;          // [hi - lo] weight amax per expert (NVFP4)
     const float* wden;           // [1] outer-scale denominator (NVFP4)
     int32_t lo, hi, mc, unused;  // positions [lo, hi); tiles in the table
+};
+
+struct Mega                      // F_MEGA (NVFP4): the megakernel's layout instead of the parts' (mega/megamoe.py Layout)
+{
+    uint8_t* qval;               // [tiles * 16][H / 2] quantized rows: the hot part's tiles, then the tail's
+    uint8_t* qsca;               // [tiles][H / 64][512] block scales, R128c4 with one 128-row atom per tile
+    float* qrow;                 // [tiles * 16] output scale of the gate / up product per layout row
+    float* gammas;               // [tiles * 16] routing weight per layout row
+    int32_t* row_pick;           // [tiles * 16] each layout row's pick (row * 8 + slot)
+    int32_t* src2dst;            // [T * 8] layout row of each pick in the hot part or the tail, -1 elsewhere
+    int32_t* tile_expert;        // [tiles] expert of each tile, numbered within its part
+    int32_t* tile_end;           // [tiles] end row of each tile
+    int32_t* num_tiles;          // [2] tiles of the hot part, of the tail
+    uint32_t* task_counts;       // [160] the megakernel's claim counters (words 0, 32, 64, 96, 128): zeroed
+    uint64_t* tile_words;        // [2 * tiles] the call's tile words: zeroed
+    long long* acc;              // [E] rows per position of the hot part's and the tail's picks, or null
+    uint32_t* done;              // the band's done word (host memory), zeroed; or null
 };
 
 struct Args
@@ -97,6 +138,9 @@ struct Args
     int32_t band_lo, band_hi, T, tile;
     float route_scale;
     int32_t flags;
+    Mega m;                      // F_MEGA
+    unsigned long long* head;    // F_PEER: the mailbox's head (host memory); idsb / gamb are the mailbox's then
+    int32_t layer, pad;          // F_PEER: the layer the head names
 };
 
 // ---- PTX helpers -------------------------------------------------------------------------------------------------------
@@ -125,9 +169,36 @@ __device__ __forceinline__ uint4 ldcg4(const void* p)
     return v;
 }
 __device__ __forceinline__ void trap() { asm volatile("trap;" ::: "memory"); }
+// F_PEER: what the second GPU reads (rtx/peer.cuh has the same three functions). A fence at system scope makes a
+// block's earlier stores visible to it
+__device__ __forceinline__ void fence_sys() { asm volatile("fence.acq_rel.sys;" ::: "memory"); }
+// the sequence number after s: + 1, skipping the numbers whose low 23 bits no id word may carry (all zeros: a word the
+// second GPU has taken and wiped; all ones: a plain -1)
+__device__ __forceinline__ uint32_t next_seq(uint32_t s)
+{
+    return ((s + 1u) & 0x7fffffu) == 0u ? s + 2u : (((s + 1u) & 0x7fffffu) == 0x7fffffu ? s + 3u : s + 1u);
+}
+// an id word: the sequence number's low 23 bits, then the local id (511: the pick is not the second GPU's)
+__device__ __forceinline__ int32_t id_word(uint32_t seq, int32_t id) { return (int32_t) ((seq << 9) | ((uint32_t) id & 511u)); }
+// the head: sequence number, layer, rows (0: the persistent kernel leaves)
+__device__ __forceinline__ unsigned long long head_word(uint32_t seq, uint32_t layer, uint32_t rows)
+{
+    return ((unsigned long long) seq << 32) | (layer << 8) | rows;
+}
 // -DR5_STAMPS (diagnosis): the first block of each kind writes the clock at its stages into the scratch buffer
+// (-DR5_STAMPS=2: the global nanosecond clock, which blocks on different SMs share)
 #ifdef R5_STAMPS
-#define STAMP(first, slot) do { if ((first) && threadIdx.x == 0) *(volatile long long*) (a.scratch + OFF_STAMP + 8 * (slot)) = clock64(); } while (0)
+__device__ __forceinline__ long long stamp_clock()
+{
+#if R5_STAMPS + 0 == 2
+    long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+#else
+    return clock64();
+#endif
+}
+#define STAMP(first, slot) do { if ((first) && threadIdx.x == 0) *(volatile long long*) (a.scratch + OFF_STAMP + 8 * (slot)) = stamp_clock(); } while (0)
 #else
 #define STAMP(first, slot) do { } while (0)
 #endif
@@ -445,6 +516,8 @@ __device__ __forceinline__ void token(const Args& a, char* sm)
     STAMP(first, 8);
     pdl_wait();
     STAMP(first, 9);
+    const bool peer = (a.flags & F_PEER) != 0;
+    const uint32_t pseq = peer ? next_seq(*(const uint32_t*) (a.scratch + OFF_PSEQ)) : 0u;   // this call's sequence number
 
     // ---- the row quantized (while the routers run): 16 inputs per thread, the slot's copy first
     const bool act = t < QT;
@@ -503,11 +576,34 @@ __device__ __forceinline__ void token(const Args& a, char* sm)
         }
         if (scale_thread) qs[sca_off(row, scol, SC)] = (uint8_t) sb;
     };
+    // F_MEGA: one row into the megakernel's layout, block scales R128c4 with one 128-row atom per tile of 16 rows
+    const bool mega = F == NVFP4 && (a.flags & F_MEGA);
+    auto store_mega = [&](int row)
+    {
+        if (act)
+        {
+            *(uint2*) (a.m.qval + (size_t) row * QB + VB * t) = make_uint2(q[0], q[1]);
+            const int tile = row / MT, r = row % MT;
+            a.m.qsca[(size_t) (tile * (SC / 4) + (scol >> 2)) * 512 + 16 * r + (scol & 3)] = (uint8_t) sb;
+        }
+    };
     STAMP(first, 10);
     if (a.flags & F_BAND_Q)
     {
         store(a.qvalb, a.qscab, tok);
         if constexpr (F == NVFP4) if (t == 0) a.qrowb[tok] = amax;
+    }
+    if (peer && (a.flags & F_PEER_EARLY))
+    {
+        // the row is in the second GPU's slot: visible to it (a fence behind the block's barrier), then said so, with
+        // the call's sequence number. Thread 0 waits for the routers next: the fence costs this block nothing
+        __syncthreads();
+        if (t == 0)
+        {
+            fence_sys();
+            *(volatile uint32_t*) ((char*) a.head + BOX_EARLY + tok * 4) = pseq;
+            if (first) *(volatile unsigned long long*) ((char*) a.head + BOX_EHEAD) = head_word(pseq, (uint32_t) a.layer, (uint32_t) T);
+        }
     }
 
     // ---- the picks, once every router has reported
@@ -570,7 +666,8 @@ __device__ __forceinline__ void token(const Args& a, char* sm)
             // the second GPU's ids first (the store is on its way; nothing here waits for it), then the picks by
             // position for the other rows' blocks: an exchange is stored when it returns, so the count that
             // follows tells them that all eight are there
-            a.idsb[tok * TOPK + lane] = inb ? pos - a.band_lo : -1;
+            // (with a mailbox the ids are the last thing out, behind the weights and a fence: below)
+            if (!peer) a.idsb[tok * TOPK + lane] = inb ? pos - a.band_lo : -1;
             atomicExch((int*) (a.scratch + OFF_SID + (tok * TOPK + lane) * 4), pad ? -1 : pos);
         }
         __syncwarp();
@@ -594,6 +691,23 @@ __device__ __forceinline__ void token(const Args& a, char* sm)
                                       __fadd_rn(__fadd_rn(w8[4], w8[6]), __fadd_rn(w8[5], w8[7])));
         wgt = __fmul_rn(exp_img(__fsub_rn(lp, __fadd_rn(mx, log_img(total)))), a.route_scale);
         if (pick) a.gamb[tok * TOPK + lane] = inb ? wgt : 0.f;
+        if (peer)
+        {
+            // the row (in the slot since this block's start) and its weights are out; the first row block: the done
+            // word's zero too (the second GPU may answer at once). A fence makes them visible to the second GPU, then
+            // the ids go out, each with the call's sequence number, and the head
+            if (first && lane == 0 && a.m.done != nullptr) *(volatile uint32_t*) a.m.done = 0u;
+            __syncwarp();
+            if (lane == 0) fence_sys();
+            __syncwarp();
+            if (pick) a.idsb[tok * TOPK + lane] = id_word(pseq, inb ? pos - a.band_lo : 511);
+            if (first && lane == 0)
+            {
+                *(volatile unsigned long long*) a.head = head_word(pseq, (uint32_t) a.layer, (uint32_t) T);
+                *(uint32_t*) (a.scratch + OFF_PSEQ) = pseq;
+                STAMP(true, 6);
+            }
+        }
         STAMP(first, 14);
         // every row's picks are needed for the layout
         if (lane == 0 && T > 1) wait_word(a.scratch, OFF_SDONE, s0, (uint32_t) T);
@@ -610,34 +724,57 @@ __device__ __forceinline__ void token(const Args& a, char* sm)
     __syncthreads();
     const uint32_t m = mask[t];
     const int cnt = __popc(m);
-    const uint32_t bal = __ballot_sync(FULL, m != 0u);
-    const int tot = __reduce_add_sync(FULL, cnt);
-    int sc = cnt;                                            // rows of this warp's experts up to this one
-    for (int dlt = 1; dlt < 32; dlt <<= 1)
+    if (mega)
     {
-        const int up = __shfl_up_sync(FULL, sc, dlt);
-        if (lane >= dlt) sc += up;
+        // the megakernel's tiles: 16 rows each, an expert with more rows takes the next tile too; pre_t: the first
+        // tile of each position (the tail's tiles follow the hot part's: the band's positions have no rows here)
+        const int nt = (cnt + MT - 1) / MT;
+        const int tot = __reduce_add_sync(FULL, nt);
+        int sc = nt;
+        for (int dlt = 1; dlt < 32; dlt <<= 1)
+        {
+            const int up = __shfl_up_sync(FULL, sc, dlt);
+            if (lane >= dlt) sc += up;
+        }
+        if (lane == 0) wsum[warp] = tot;
+        __syncthreads();
+        int tb = 0;
+        for (int w = 0; w < warp; ++w) tb += wsum[w];
+        pre_t[t] = tb + sc - nt;
+        if (t == E - 1) pre_t[E] = tb + tot;
+        __syncthreads();
     }
-    if (lane == 0)
+    else
     {
-        ball[warp] = bal;
-        wsum[warp] = tot;
+        const uint32_t bal = __ballot_sync(FULL, m != 0u);
+        const int tot = __reduce_add_sync(FULL, cnt);
+        int sc = cnt;                                        // rows of this warp's experts up to this one
+        for (int dlt = 1; dlt < 32; dlt <<= 1)
+        {
+            const int up = __shfl_up_sync(FULL, sc, dlt);
+            if (lane >= dlt) sc += up;
+        }
+        if (lane == 0)
+        {
+            ball[warp] = bal;
+            wsum[warp] = tot;
+        }
+        __syncthreads();
+        int tb = 0, rb = 0;
+        for (int w = 0; w < warp; ++w)
+        {
+            tb += __popc(ball[w]);
+            rb += wsum[w];
+        }
+        pre_t[t] = tb + __popc(bal & ((1u << lane) - 1u));
+        pre_r[t] = rb + sc - cnt;
+        if (t == E - 1)
+        {
+            pre_t[E] = tb + __popc(bal);
+            pre_r[E] = rb + tot;
+        }
+        __syncthreads();
     }
-    __syncthreads();
-    int tb = 0, rb = 0;
-    for (int w = 0; w < warp; ++w)
-    {
-        tb += __popc(ball[w]);
-        rb += wsum[w];
-    }
-    pre_t[t] = tb + __popc(bal & ((1u << lane) - 1u));
-    pre_r[t] = rb + sc - cnt;
-    if (t == E - 1)
-    {
-        pre_t[E] = tb + __popc(bal);
-        pre_r[E] = rb + tot;
-    }
-    __syncthreads();
     STAMP(first, 16);
     if (pick)
     {
@@ -647,22 +784,60 @@ __device__ __forceinline__ void token(const Args& a, char* sm)
         {
             const Part& p = pi ? a.c : a.a;
             const uint32_t mm = mask[pos];
-            const int tile = pre_t[pos] - pre_t[p.lo], rank = __popc(mm & ((1u << tok) - 1u));
-            d = tile * a.tile + rank;
-            p.rows[pre_r[pos] - pre_r[p.lo] + rank] = d;
-            if (rank == 0)
+            const int rank = __popc(mm & ((1u << tok) - 1u));
+            if (mega)
             {
-                p.tiles[tile] = pos - p.lo;
-                p.tiles[p.mc + tile] = tile * a.tile + __popc(mm);
+                const int tile = pre_t[pos] + rank / MT;
+                d = tile * MT + rank % MT;
+                if (rank % MT == 0)
+                {
+                    a.m.tile_expert[tile] = pos - p.lo;
+                    a.m.tile_end[tile] = tile * MT + min(MT, __popc(mm) - rank);
+                }
+                a.m.gammas[d] = wgt;
+                a.m.qrow[d] = __fmul_rn(__fmul_rn(amax, wam), rcp[pi]);
+                a.m.row_pick[d] = tok * TOPK + t;
+                if (a.m.acc != nullptr) atomicAdd((unsigned long long*) (a.m.acc + pos), 1ull);
             }
-            p.gammas[d] = wgt;
-            if constexpr (F == NVFP4) p.qrow[d] = __fmul_rn(__fmul_rn(amax, wam), rcp[pi]);
+            else
+            {
+                const int tile = pre_t[pos] - pre_t[p.lo];
+                d = tile * a.tile + rank;
+                p.rows[pre_r[pos] - pre_r[p.lo] + rank] = d;
+                if (rank == 0)
+                {
+                    p.tiles[tile] = pos - p.lo;
+                    p.tiles[p.mc + tile] = tile * a.tile + __popc(mm);
+                }
+                p.gammas[d] = wgt;
+                if constexpr (F == NVFP4) p.qrow[d] = __fmul_rn(__fmul_rn(amax, wam), rcp[pi]);
+            }
         }
-        a.a.src2dst[tok * TOPK + t] = pi == 0 ? d : -1;
-        a.c.src2dst[tok * TOPK + t] = pi == 1 ? d : -1;
+        if (mega) a.m.src2dst[tok * TOPK + t] = d;
+        else
+        {
+            a.a.src2dst[tok * TOPK + t] = pi == 0 ? d : -1;
+            a.c.src2dst[tok * TOPK + t] = pi == 1 ? d : -1;
+        }
         dsts[t] = pi < 0 ? -1 : (d | (pi << 30));
     }
-    if (first && t >= 8 && t < 10)                           // the tables' totals, once per call
+    if (mega)
+    {
+        if (first)                                            // once per call: the totals; zero the megakernel's
+        {                                                     // counters, the call's tile words and the done word
+            const int nh = pre_t[a.a.hi] - pre_t[a.a.lo], nt = pre_t[a.c.hi] - pre_t[a.c.lo];
+            if (t == 0)
+            {
+                a.m.num_tiles[0] = nh;
+                a.m.num_tiles[1] = nt;
+                // (with a mailbox the done word is zeroed earlier, before the ids go out)
+                if (a.m.done != nullptr && !peer) *(volatile uint32_t*) a.m.done = 0u;
+            }
+            if (t < 5) a.m.task_counts[32 * t] = 0u;
+            for (int i = t; i < 2 * (nh + nt); i += THREADS) a.m.tile_words[i] = 0ull;
+        }
+    }
+    else if (first && t >= 8 && t < 10)                      // the tables' totals, once per call
     {
         const Part& p = t == 9 ? a.c : a.a;
         const int nt = pre_t[p.hi] - pre_t[p.lo];
@@ -678,6 +853,11 @@ __device__ __forceinline__ void token(const Args& a, char* sm)
     {
         const int32_t d = dsts[k];
         if (d < 0) continue;
+        if (mega)
+        {
+            store_mega(d & 0x3fffffff);
+            continue;
+        }
         const Part& p = (d >> 30) ? a.c : a.a;
         store(p.qval, p.qsca, d & 0x3fffffff);
     }
@@ -692,12 +872,25 @@ __global__ void __launch_bounds__(THREADS) route5_kernel(const Args a)
 {
     extern __shared__ __align__(16) char sm[];
     const int b = blockIdx.x;
+    // the megakernel may launch at once: it reads nothing of this call before its dependency wait
+    if (F == NVFP4 && (a.flags & F_MEGA)) asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
     if (b < NR) router(a, sm);
     else token<F>(a, sm);
 }
 
 template __global__ void route5_kernel<NVFP4>(const Args);
 template __global__ void route5_kernel<MXFP8>(const Args);
+
+// The head that makes the second GPU's persistent kernel leave (one block, one thread; head null: nothing, a launch
+// that only loads the kernel)
+__global__ void route5_peer_leave(uint8_t* scratch, unsigned long long* head)
+{
+    if (blockIdx.x != 0 || threadIdx.x != 0 || head == nullptr) return;
+    uint32_t* ps = (uint32_t*) (scratch + OFF_PSEQ);
+    const uint32_t seq = next_seq(*ps);
+    *ps = seq;
+    asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(head), "l"(head_word(seq, 0u, 0u)) : "memory");
+}
 
 // what the host side must know: sizes of the argument block and the scratch, the grid's constants
 __global__ void route5_info(uint32_t* out)

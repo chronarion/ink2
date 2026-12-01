@@ -7,6 +7,12 @@
                                                  # gam fp32 [R, 8]  ->  fp32 [R, 4608]
 Bit widths come from the trellis shapes (16 K int16 per tile, K = 3, 4 or 5, per expert and projection). With a shared
 vector, the experts' own copy of it may be omitted (TR3v4 stores gate_up_suh / down_svh once per layer).
+
+The persistent kernel (peer.cuh, the end of moe3i.cu): one launch that takes call after call from a mailbox and the
+layers' slots in host memory instead of a chain of launches per call, with the chain's bits:
+    layers, work = peer_buffers(m, dev)          # the launch's layer table and its state, once per GPU
+    band.peer_layer(layers, layer, x, out, done)   # addresses of the layer's slot as this GPU maps them
+    peer_launch(m, layers, work, scratch, kmax, box, idle_s, wait_s, pref)   # on the current stream; returns at once
 """
 import os
 
@@ -19,11 +25,31 @@ SHAPES = {"gate": (H, I), "up": (H, I), "down": (I, H)}          # (in, out)
 
 
 def load(name="moe3i", extra=(), build=None):
+    """JIT build of moe3i.cu. INK2_RTX_CFLAGS: more compiler flags (measurement builds; use a build directory of their
+    own)"""
     from torch.utils.cpp_extension import load as _load
+    extra = list(extra) + os.environ.get("INK2_RTX_CFLAGS", "").split()
     bd = build or os.path.join(HERE, "build", name)
     os.makedirs(bd, exist_ok=True)
     return _load(name=name, sources=[os.path.join(HERE, "moe3i.cu")], build_directory=bd, verbose=False,
                  extra_cuda_cflags=FLAGS + list(extra))
+
+
+def peer_buffers(m, dev):
+    """(layer table, state) of the persistent kernel on dev: zeroed once, then the kernel's own"""
+    layers = torch.zeros(m.PEER_LAYERS * m.PEER_LAYER_BYTES, dtype=torch.uint8, device=dev)
+    work = torch.zeros(m.PEER_WORK_BYTES, dtype=torch.uint8, device=dev)
+    assert work.data_ptr() % 128 == 0
+    return layers, work
+
+
+def peer_launch(m, layers, work, scratch, kmax, box, idle_s=2.0, wait_s=2.0, pref=0):
+    """the persistent kernel on the current stream of the table's GPU. box: address of the mailbox (m.PEER_BOX_BYTES
+    of host memory as this GPU maps it); it leaves after idle_s without a call (0: never); a wait inside a call that
+    takes longer than wait_s stops it; pref: between two calls it pulls the weights of up to this many experts of the
+    next layer's last call into the GPU's cache (0: none)"""
+    idle_ns = max(1, round(idle_s * 1e9)) if idle_s > 0 else 0
+    m.peer_launch(layers, work, *scratch, int(kmax), int(box), idle_ns, max(1, round(wait_s * 1e9)), int(pref))
 
 
 def tensor_bits(trellis, proj):
@@ -71,6 +97,14 @@ class Band:
         self.scr = scratch if scratch is not None else m.scratch(dev)
         self.empty = torch.empty(0, dtype=torch.int32, device=dev)
         self.empty_h = torch.empty(0, dtype=torch.float16, device=dev)
+
+    def peer_layer(self, layers, layer, x, out, done):
+        """this band as entry `layer` of a persistent kernel's table; x, out, done: addresses of the layer's slot (bf16
+        rows, the fp32 partial, the done word) as the band's GPU maps them"""
+        g, u, d = self.tabs[0:3], self.tabs[3:6], self.tabs[6:9]
+        self.m.peer_layer(layers, int(layer), int(x), int(out), int(done), self.nb, self.kbits,
+                          self.kmax, *g, *u, *d, self.gsu if self.gsu is not None else self.empty_h,
+                          self.dsv if self.dsv is not None else self.empty_h)
 
     def forward(self, x, ids, gam, out=None, rows=None, round_bf16=False, stages=31, rot_all=False):
         """rows: optional int32 [1] device word with the live row count (<= x.shape[0]): one CUDA graph for every count;

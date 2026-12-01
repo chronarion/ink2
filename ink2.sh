@@ -103,6 +103,17 @@ export INK2_DRAFT_FP8=${INK2_DRAFT_FP8:-0}
 # and greedy texts identical) and gives about +6% decode steps at 1 request, +3% at 8, +2% at 16; the kernel is built by
 # the image's nvcc at the first start (a few seconds, cached in the state directory). 0: route3.
 export INK2_ROUTE5=${INK2_ROUTE5:-1}
+# INK2_MEGA=1 (default 0; needs INK2_ROUTE5=1): decode steps of the NVFP4 layers in two launches, route5 in megakernel
+# mode and one exact NVFP4 megakernel (ink2/mega.py, mega/), instead of the hot experts' and the Grace tail's GEMM
+# chains and the combine; the Grace tail runs on a lane of its own, so it no longer holds up the experts in GPU memory,
+# and the RTX band's partial is taken through a done word instead of a wait between the GPUs. The same bits; built by
+# the image's nvcc at the first start (cached in the state directory)
+export INK2_MEGA=${INK2_MEGA:-0}
+# INK2_BAND_PEER=1 (default 0; needs INK2_MEGA=1 and an RTX band: the fast profile or BAND4=1): the RTX band as one
+# kernel per decode step that takes each layer's call by itself from a mailbox the routing kernel writes, instead of
+# five launches per layer behind an event of the serving GPU (ink2/peer.py, rtx/peer.cuh). The same bits; nothing
+# runs on the RTX between two steps
+export INK2_BAND_PEER=${INK2_BAND_PEER:-0}
 STATE=${STATE:-$E/state}
 log() { echo "[ink2 $(date +%T)] $*"; }
 

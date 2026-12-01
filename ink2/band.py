@@ -55,6 +55,18 @@ def _rtx():
     return _STATE
 
 
+def peer_backend():
+    """what the band's persistent kernel needs of this module (ink2/peer.py): one launch serves every layer, with a
+    weight ring sized for the widest tensor of any layer's band"""
+    S = _rtx()
+    if "peer" not in S:
+        from ink2 import peer as _peer
+        S["peer"] = _peer.Backend(S["moe3i"], S["m"], S["dev"], S["stream"], S["scratch"],
+                                  fit=lambda kind: (int(S["m"].peer_fit(S["dev"], S["kmax"])), 2),
+                                  key=lambda kind: S["kmax"])
+    return S["peer"]
+
+
 @triton.jit
 def _stage_kernel(XS, XD, IS, ID, GS, GD, T, NX: tl.constexpr, NI: tl.constexpr, BLOCK: tl.constexpr,
                   DO_X: tl.constexpr = True, DO_IDS: tl.constexpr = True):
@@ -111,6 +123,16 @@ def copy_rows(x, xh):
 class LayerBand:
     """one layer's band: TR3 weights on the RTX, the pinned slot, the events"""
 
+    peer_kind = "3-bit band"                  # ink2/peer.py: one persistent kernel serves every layer of this band
+
+    def peer_ready(self):
+        return True
+
+    def peer_entry(self, table):
+        """this layer in the persistent kernel's table: the slot's rows, partial and done word as the RTX maps them
+        (ids and routing weights come through the mailbox), the band's tables"""
+        self.band.peer_layer(table, self.layer, self.x_hr.data_ptr(), self.y_hr.data_ptr(), self.done_hr.data_ptr())
+
     def __init__(self, layer, H, W, perm, topk, gb300):
         S = _rtx()
         self.layer, self.H, self.W, self.topk = layer, H, W, topk
@@ -119,6 +141,7 @@ class LayerBand:
         with torch.cuda.device(S["dev"]):
             shared = {k: v.to(S["dev"]) for k, v in shared.items()} or None
             self.band = S["moe3i"].Band(S["m"], experts, S["dev"], scratch=S["scratch"], shared=shared)
+            S["kmax"] = max(S.get("kmax", 3), self.band.kmax)
             self.x_r = torch.empty(MAXR, HID, dtype=torch.bfloat16, device=S["dev"])
             self.ids_r = torch.empty(MAXR, topk, dtype=torch.int32, device=S["dev"])
             self.gam_r = torch.empty(MAXR, topk, dtype=torch.float32, device=S["dev"])
@@ -129,6 +152,9 @@ class LayerBand:
         self.ids_h = torch.full((MAXR, topk), -1, dtype=torch.int32, device="cpu").pin_memory()
         self.gam_h = torch.zeros(MAXR, topk, dtype=torch.float32, device="cpu").pin_memory()
         self.y_h = torch.zeros(MAXR, HID, dtype=torch.float32, device="cpu").pin_memory()
+        # the partial's done word (INK2_MEGA): set by the RTX stream after the partial, zeroed by route5 (ink2/mega.py)
+        from ink2 import mega as _mega
+        self.done_h, self.done_g, self.done_hr = _mega.done_word(layer, (gb300, S["dev"]))
         with torch.cuda.device(gb300):
             self.x_g = get_accelerator_view_from_cpu_tensor(self.x_h)
             self.ids_g = get_accelerator_view_from_cpu_tensor(self.ids_h)
@@ -155,6 +181,8 @@ class LayerBand:
     def run_x(self, T):
         """early band, on the RTX stream after ev_x (the rows are in the slot): stage the rows and rotate every one"""
         S = _STATE
+        from ink2 import peer as _peer
+        _peer.flush()
         with torch.cuda.device(S["dev"]), torch.cuda.stream(S["stream"]):
             S["stream"].wait_event(self.ev_x)
             nx = T * HID
@@ -163,11 +191,14 @@ class LayerBand:
                                                    HID, self.topk, 4096, DO_X=True, DO_IDS=False, num_warps=8)
             self.band(self.x_r[:T], self.ids_r[:T], self.gam_r[:T], out=self.y_hr[:T], stages=1, rot_all=True)
 
-    def run(self, T, early=False):
+    def run(self, T, early=False, done=False):
         """on the RTX stream after ev_go: stage the slot into RTX memory (one SM kernel), run the band, which writes its
-        fp32 partial straight into the slot through the RTX's mapping; ev_done after that. early: run_x staged and
-        rotated the rows already; only the ids and weights are staged here"""
+        fp32 partial straight into the slot through the RTX's mapping; with `done` (INK2_MEGA) the slot's done word is
+        set after it; ev_done after that. early: run_x staged and rotated the rows already; only the ids and weights are
+        staged here"""
         S = _STATE
+        from ink2 import peer as _peer
+        _peer.flush()                         # (a persistent kernel of this forward leaves first: one user of the RTX)
         with torch.cuda.device(S["dev"]), torch.cuda.stream(S["stream"]):
             S["stream"].wait_event(self.ev_go)
             nx = T * HID
@@ -175,6 +206,9 @@ class LayerBand:
                 self.x_hr.view(torch.int16), self.x_r.view(torch.int16), self.ids_hr, self.ids_r, self.gam_hr,
                 self.gam_r, T, HID, self.topk, 4096, DO_X=not early, DO_IDS=True, num_warps=8)
             self.band(self.x_r[:T], self.ids_r[:T], self.gam_r[:T], out=self.y_hr[:T], stages=30 if early else 31)
+            if done:
+                from ink2 import mega as _mega
+                _mega.signal_done(S["stream"], self.done_hr)
             self.ev_done.record(S["stream"])
 
 

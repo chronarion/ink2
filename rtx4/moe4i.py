@@ -14,6 +14,12 @@ Same call interface as rtx/moe3i.Band.
 An expert on the RTX is one uint8 blob (pack_expert): gate/up units then down units, the checkpoint's bytes in the
 block-scaled MMA's register order (NVFP4 17,915,904 B, MXFP8 32,845,824 B), plus its two fp32 weight amax (NVFP4). The
 layer's two outer-scale denominators enter as rcp_rn(1536 * den) (fp32, computed here as vLLM does).
+
+The persistent kernel (rtx/peer.cuh, the end of moe4i.cu): one launch per format that takes call after call from a
+mailbox and the layers' slots in host memory instead of a chain of launches per call, with the chain's bits:
+    layers, work = peer_buffers(m, dev)          # the launches' layer table and their state, once per GPU
+    band.peer_layer(layers, layer, q, s, a, out, done)   # addresses of the layer's slot as this GPU maps them
+    peer_launch(m, layers, work, scratch, fmt, box, idle_s, wait_s)    # on the current stream; returns at once
 """
 import json
 import os
@@ -33,6 +39,14 @@ EXPERT_BYTES = {f: (UNITS13 + UNITS2) * ub for f, ub in UB.items()}
 MINU = {NVFP4: 1, MXFP8: 1}                     # stream-K: minimum units per warp
 
 
+def _peer_include():
+    """where peer.cuh is (the 3-bit band's directory: beside this one in the engine; INK2_RTX_INC names another)"""
+    for d in (os.environ.get("INK2_RTX_INC", ""), HERE, os.path.join(HERE, "..", "rtx"), "/ink2engine/rtx"):
+        if d and os.path.exists(os.path.join(d, "peer.cuh")):
+            return [os.path.abspath(d)]
+    raise RuntimeError("moe4i: peer.cuh not found (it is in the engine's rtx/ directory; INK2_RTX_INC names another place)")
+
+
 def load(name=None, extra=(), build=None, fast=False):
     """JIT build of moe4i.cu. fast: True or "fast": -DMOE4I_FAST (one MMA per 64 k, tensor-core fp32 accumulation);
     "fasti": -DMOE4I_FASTI (one MMA per 64 k from a zero accumulator, integer sums: independent of the batch by
@@ -41,10 +55,27 @@ def load(name=None, extra=(), build=None, fast=False):
     flag = {True: "-DMOE4I_FAST", "fast": "-DMOE4I_FAST", "fasti": "-DMOE4I_FASTI"}.get(fast)
     extra = list(extra) + ([flag] if flag and flag not in extra else [])
     name = name or "moe4i" + "".join(f.replace("-D", "_").replace("=", "") for f in extra)
+    extra += os.environ.get("INK2_RTX_CFLAGS", "").split()       # (measurement builds: a build directory of their own)
     bd = build or os.path.join(HERE, "build", name)
     os.makedirs(bd, exist_ok=True)
     return _load(name=name, sources=[os.path.join(HERE, "moe4i.cu")], build_directory=bd, verbose=False,
-                 extra_cuda_cflags=FLAGS + extra)
+                 extra_cuda_cflags=FLAGS + extra, extra_include_paths=_peer_include())
+
+
+def peer_buffers(m, dev):
+    """(layer table, state) of the persistent kernels on dev: zeroed once, then the kernels' own"""
+    layers = torch.zeros(m.PEER_LAYERS * m.PEER_LAYER_BYTES, dtype=torch.uint8, device=dev)
+    work = torch.zeros(m.PEER_WORK_BYTES, dtype=torch.uint8, device=dev)
+    assert work.data_ptr() % 128 == 0
+    return layers, work
+
+
+def peer_launch(m, layers, work, scratch, fmt, box, idle_s=2.0, wait_s=2.0, pref=0):
+    """the persistent kernel of a format on the current stream of the table's GPU. box: address of the mailbox
+    (m.PEER_BOX_BYTES of host memory as this GPU maps it); it leaves after idle_s without a call (0: never); a wait
+    inside a call that takes longer than wait_s stops it (pref: the 3-bit band's kernel only)"""
+    idle_ns = max(1, round(idle_s * 1e9)) if idle_s > 0 else 0
+    m.peer_launch(layers, work, list(scratch), int(fmt), int(box), idle_ns, max(1, round(wait_s * 1e9)))
 
 
 # ---- layouts --------------------------------------------------------------------------------------------------------
@@ -301,6 +332,13 @@ class Band:
         scales [R, H/16 | H/32] row-major, amax [R] (NVFP4)"""
         qs, ss = (H // 2, H // 16) if self.fmt == NVFP4 else (H, H // 32)
         return self.xq.view(-1)[:R * qs].view(R, qs), self.xs.view(-1)[:R * ss].view(R, ss), self.xa[:R]
+
+    def peer_layer(self, layers, layer, q, s, a, out, done):
+        """this band as entry `layer` of a persistent kernel's table; q, s, a, out, done: addresses of the layer's slot
+        (quantized rows, block scales in the serving GPU's layout, row amax (0 for MXFP8), the fp32 partial, the done
+        word) as the band's GPU maps them"""
+        self.m.peer_layer(layers, int(layer), int(q), int(s), int(a), int(out), int(done), self.nb,
+                          self.fmt, self.w13, self.w2, self.a13, self.a2, self.rcp13, self.rcp2, self.lut, self.minu)
 
     def forward(self, x, ids, gam, out=None, rows=None, round_bf16=True, stages=31):
         """rows: optional int32 [1] device word with the live row count (<= x.shape[0]): one CUDA graph for every count.

@@ -112,6 +112,20 @@ def _rtx():
     return _STATE
 
 
+def peer_backend():
+    """what the band's persistent kernels need of this module (ink2/peer.py): one launch per format, on the grid of
+    that format's stream kernels"""
+    S = _rtx()
+    if "peer" not in S:
+        from ink2 import peer as _peer
+        mo, m = S["moe4i"], S["m"]
+        need = {"exact band, NVFP4": (mo.NVFP4, m.C4), "exact band, MXFP8": (mo.MXFP8, m.C8)}
+        S["peer"] = _peer.Backend(mo, m, S["dev"], S["stream"], S["scratch"],
+                                  fit=lambda kind: (int(m.peer_fit(S["dev"], need[kind][0])), need[kind][1]),
+                                  key=lambda kind: need[kind][0])
+    return S["peer"]
+
+
 @contextlib.contextmanager
 def _on_rtx():
     """the RTX and the band's stream as the current device and stream"""
@@ -196,6 +210,20 @@ class LayerBand4:
 
     max_tokens = MAXR                         # split.py sends larger calls down the two-tier path
 
+    @property
+    def peer_kind(self):                      # ink2/peer.py: one persistent kernel per format
+        return "exact band, NVFP4" if self.nvfp4 else "exact band, MXFP8"
+
+    def peer_ready(self):
+        return self.band is not None          # (its experts are loaded at the first forward)
+
+    def peer_entry(self, table):
+        """this layer in the persistent kernels' table: the slot's rows, partial and done word as the RTX maps them
+        (ids and routing weights come through the mailbox), the band's tables (the promotion changes the tables'
+        contents in place, between forwards)"""
+        self.band.peer_layer(table, self.layer, self.q_hr.data_ptr(), self.s_hr.data_ptr(),
+                             self.a_hr.data_ptr() if self.nvfp4 else 0, self.y_hr.data_ptr(), self.done_hr.data_ptr())
+
     def __init__(self, layer, H, W, perm, topk, gb300, nvfp4):
         S = _rtx()
         assert topk == 8, "moe4i and the slot staging are written for 8 picks per row"
@@ -221,6 +249,9 @@ class LayerBand4:
         self.ids_h = torch.full((ROWS, topk), -1, dtype=torch.int32, device="cpu").pin_memory()
         self.gam_h = torch.zeros(ROWS, topk, dtype=torch.float32, device="cpu").pin_memory()
         self.y_h = torch.zeros(ROWS, HID, dtype=torch.float32, device="cpu").pin_memory()
+        # the partial's done word (INK2_MEGA): set by the RTX stream after the partial, zeroed by route5 (ink2/mega.py)
+        from ink2 import mega as _mega
+        self.done_h, self.done_g, self.done_hr = _mega.done_word(layer, (gb300, S["dev"]))
         with torch.cuda.device(gb300):
             # route3's band role stores through these as it stores a part's rows (ops/moe.py _store_x), so they carry
             # the parts' dtypes: values (NVFP4: uint8 pairs, MXFP8: e4m3), block scales (e4m3, uint8), and the "row
@@ -364,11 +395,14 @@ class LayerBand4:
         self.slot[b], self.spare, self.flight = self.spare, self.slot[b], None
         band.keep[b] = self.buf[self.slot[b]]
 
-    def run(self, T, early=False):
+    def run(self, T, early=False, done=False):
         """on the RTX stream after ev_go: stage the slot (one SM kernel), run moe4i without its own row quantizer; the
-        last kernel writes the fp32 partial into the slot through the RTX's mapping; ev_done after that"""
+        last kernel writes the fp32 partial into the slot through the RTX's mapping; with `done` (INK2_MEGA) the slot's
+        done word is set after it; ev_done after that"""
         S = _STATE
         b = self.band
+        from ink2 import peer as _peer
+        _peer.flush()                         # (a persistent kernel of this forward leaves first: one user of the RTX)
         with torch.cuda.device(S["dev"]), torch.cuda.stream(S["stream"]):
             S["stream"].wait_event(self.ev_go)
             xq, xs, xa = b.qviews(T)
@@ -376,4 +410,7 @@ class LayerBand4:
                 self.q_hr, xq, self.s_hr, xs, self.a_hr, xa, self.ids_hr, self.ids_r, self.gam_hr, self.gam_r, T,
                 self.nq, self.ns, self.topk, 4096, self.nvfp4, num_warps=8)
             b.forward_q(self.ids_r[:T], self.gam_r[:T], out=self.y_hr[:T])
+            if done:
+                from ink2 import mega as _mega
+                _mega.signal_done(S["stream"], self.done_hr)
             self.ev_done.record(S["stream"])

@@ -92,6 +92,10 @@ _ROUTE3 = os.environ.get("INK2_ROUTE3", "1") == "1"
 # INK2_ROUTE5=1 (default 0): the same call through one compact CUDA kernel instead (ink2/route5.py, mega/route5.cu):
 # route3's outputs byte for byte, on a shorter path
 _ROUTE5 = os.environ.get("INK2_ROUTE5", "0") == "1"
+# INK2_MEGA=1 (default 0; needs INK2_ROUTE5=1): decode calls of up to 32 rows of the NVFP4 layers run route5 in
+# megakernel mode, then the exact NVFP4 megakernel (ink2/mega.py): one launch instead of the two parts' GEMM chains
+# and the combine, the Grace tail on a lane of its own; the same bits
+_MEGA = os.environ.get("INK2_MEGA", "0") == "1"
 
 
 def _pad(n):
@@ -317,6 +321,27 @@ class SplitExperts(nn.Module):
                 # built, loaded and its scratch allocated now: nothing of that may happen during a graph capture
                 from ink2 import route5 as _r5
                 _r5.setup(dev)
+        # INK2_MEGA: the layer's tensor maps for the megakernel (built and loaded now, as route5's kernel)
+        self.mega = None
+        if _MEGA and self.nvfp4 and 0 < H < E:
+            from ink2 import band as _band0, graceband as _gb1
+            if not (_ROUTE5 and _ROUTE3) or _gb1.ENABLE or (W and not _band0.OFFICIAL and _band0.EARLY):
+                raise RuntimeError("INK2_MEGA=1 needs INK2_ROUTE5=1 and INK2_ROUTE3=1, and neither INK2_GRACE nor "
+                                   "INK2_BAND_EARLY")
+            from ink2 import mega as _mega
+            from ink2 import route5 as _r5
+            dev = torch.device("cuda", torch.cuda.current_device())
+            _r5.setup(dev)
+            self.mega = _mega.LayerMega(self.hot, self.tail if W else self.cold, dev)
+            if not W:
+                self.noband = _r5.NoBand(H, dev, config.num_experts_per_tok)
+            else:
+                # INK2_BAND_PEER: the RTX's persistent kernel can take this layer's band calls (ink2/peer.py)
+                from ink2 import peer as _peer
+                if _peer.ENABLE:
+                    from ink2 import band4 as _b4
+                    _peer.register(self.band, (_b4 if _band0.OFFICIAL else _band0).peer_backend(), dev, _BAND_MIN_T,
+                                   min(self._mega_rows(), getattr(self.band, "max_tokens", _BAND_MAX)))
         wdt = torch.uint8 if ckpt_nvfp4 else torch.float8_e4m3fn          # placeholders: the checkpoint's names
         sdt = torch.float8_e4m3fn if ckpt_nvfp4 else torch.uint8
         for name in ("w13", "w2"):
@@ -327,6 +352,12 @@ class SplitExperts(nn.Module):
                 self._placeholder(f"{name}_weight_outer_scale_denominator", torch.float32, self._load_denom)
         if self._ovr is not None:
             self._load_override()
+
+    @staticmethod
+    def _mega_rows():
+        from ink2 import mega as _mega
+        from ink2 import route3 as _r3
+        return min(_mega.MAX_TOKENS, _r3.MAX_TOKENS)
 
     def _placeholder(self, name, dtype, loader):
         p = nn.Parameter(torch.empty(0, dtype=dtype, device="cpu"), requires_grad=False)
@@ -450,6 +481,8 @@ class SplitMoE(nn.Module):
             out = combine(down, src2dst, topk, x.dtype)
         elif ex.band is not None and not first and _BAND_MIN_T <= x.shape[0] <= getattr(ex.band, "max_tokens", _BAND_MAX):
             out = self._forward_band(x, is_padding, topk)
+        elif ex.mega is not None and ex.band is None and not first and x.shape[0] <= self._mega_max():
+            out = self._forward_mega(x, is_padding)
         elif ex.stage is not None and (staged := _stage.staged(x.shape[0]))[0]:
             out = self._forward_staged(x, is_padding, topk, staged[1])
         else:
@@ -474,6 +507,61 @@ class SplitMoE(nn.Module):
             _dbg.sync(f"combine, layer {ex.layer_id} T={x.shape[0]} (two-tier)")
             if acc is not None and _COUNT:
                 _count_start(x.device)
+        if first and ex.mega is not None:
+            # the megakernel's buffers, once per GPU, at vLLM's first forward (after the staging path has set up its
+            # workspace, which they share)
+            from ink2 import mega as _mega
+            _mega.buffers(x.device)
+        return out
+
+    @staticmethod
+    def _mega_max():
+        from ink2 import mega as _mega
+        from ink2 import route3 as _r3
+        return min(_mega.MAX_TOKENS, _r3.MAX_TOKENS)
+
+    def _forward_mega(self, x, is_padding, band=None):
+        """INK2_MEGA, a decode-sized call of an NVFP4 layer: route5 in megakernel mode (the layout of the hot part and
+        of the part in host memory, the band's slot as before), then the megakernel; with a band, the RTX computes its
+        part meanwhile and sets the slot's done word after its partial, which the megakernel's combine waits for"""
+        ex, T = self.experts, x.shape[0]
+        from ink2 import debug as _dbg
+        from ink2 import mega as _mega
+        from ink2 import route5 as _r5
+        main = torch.cuda.current_stream()
+        lay, _ = _mega.buffers(x.device)
+        acc = self._count_acc if (self._count_acc is not None and T <= _COUNT_MAX) else None
+        out = torch.empty((T, x.shape[1]), dtype=x.dtype, device=x.device)
+        if band is None:
+            _r5.route5_mega(x, self.gate, ex.hot, ex.cold, ex.noband, is_padding, lay, write_x=False, count_parts=acc)
+            _dbg.sync(f"route5 (megakernel mode), layer {ex.layer_id} T={T}")
+            ex.mega.launch(out, T)
+        else:
+            cb = self._count_band if T <= _COUNT_MAX else None
+            from ink2 import peer as _peer
+            live = _peer.call(band) if _peer.ENABLE else None
+            _r5.route5_mega(x, self.gate, ex.hot, ex.tail, band, is_padding, lay, write_x=True, count_band=cb,
+                            count_parts=acc, done=band.done_g, peer=live)
+            if live is not None:
+                # INK2_BAND_PEER: the RTX's persistent kernel takes the call from the mailbox route5 writes and sets
+                # the done word after its partial; nothing is launched on the RTX here, and nothing is joined
+                _dbg.sync(f"route5 (megakernel mode, band mailbox), layer {ex.layer_id} T={T}")
+                ex.mega.launch(out, T, extra=band.y_g[:T], extra_done=band.done_g)
+            else:
+                band.ev_go.record(main)                         # the band slot is written
+                _dbg.sync(f"route5 (megakernel mode), layer {ex.layer_id} T={T}")
+                band.run(T, done=True)
+                # band.run's stream context ends by making the RTX's default stream current there, and vLLM keeps its
+                # own record of the current stream (it patches torch.cuda.set_stream): make this forward's stream the
+                # current one again, as the stream context of the side stream does on the other paths
+                torch.cuda.set_stream(main)
+                ex.mega.launch(out, T, extra=band.y_g[:T], extra_done=band.done_g)
+                # the RTX stream joins here (a CUDA graph must end joined); the megakernel itself waited for the done word
+                main.wait_event(band.ev_done)
+        _dbg.sync(f"megakernel, layer {ex.layer_id} T={T}")
+        if acc is not None and _COUNT:
+            _count_start(x.device)
+        _dbg.note(ex.layer_id, T, False, x, out)
         return out
 
     def _forward_staged(self, x, is_padding, topk, cap):
@@ -518,6 +606,8 @@ class SplitMoE(nn.Module):
         _dbg.sync(f"before layer {ex.layer_id} T={T}")
         _dbg.note(ex.layer_id, T, _gb.ENABLE and T >= _gb.MIN_T, x)
         main, side = torch.cuda.current_stream(), _side_stream()
+        if ex.mega is not None and T <= self._mega_max():
+            return self._forward_mega(x, is_padding, band=b)
         if _ROUTE3 and not _gb.ENABLE:
             from ink2 import route3 as _r3
             if T <= _r3.MAX_TOKENS:
@@ -623,6 +713,21 @@ def install():
             _stage.new_forward()
             return orig_forward(self, *args, **kwargs)
         _model.Inkling2Model.forward = forward
+    from ink2 import peer as _peer
+    if _peer.ENABLE and not _MEGA:
+        _LOG("INK2_BAND_PEER=1 needs INK2_MEGA=1 (the megakernel waits for the band's done word): the band keeps its "
+             "chain of launches")
+    if _peer.ENABLE:
+        # the band's persistent kernel lives for one forward (ink2/peer.py): launched when it starts, told to leave
+        # and joined when it ends
+        inner_forward = _model.Inkling2Model.forward
+
+        def forward_peer(self, positions, inputs_embeds, *args, **kwargs):
+            _peer.begin(inputs_embeds.shape[0])
+            out = inner_forward(self, positions, inputs_embeds, *args, **kwargs)
+            _peer.end()
+            return out
+        _model.Inkling2Model.forward = forward_peer
     from ink2 import attn, convmix, convstate, debug, draft8, follow, graceband, pdl, qkvr8
     _stage.install()
     convmix.install()
