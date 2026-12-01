@@ -77,6 +77,8 @@ if [ -n "${INK2_BAND:-}" ]; then
   GPUS="$GPUS --device nvidia.com/gpu=$RTX -e CUDA_VISIBLE_DEVICES=$GB,$RTX -v $(cd $RTX_SRC && pwd):/ink2rtx:ro -e CPATH=/ink2engine/inc"
 fi
 MAXLEN=${MAXLEN:-1048576}
+# prompt tokens per step: a prompt is read in chunks of this many tokens
+MAXBT=${MAXBT:-8192}
 # expert placement (engine/placement/*.json, built by tools/mkplace.py from decode routing counts)
 export INK2_PLACEMENT=${INK2_PLACEMENT:-/ink2engine/placement/gen-count167-s64.json}
 # routing counts the placement was built from: the promotion's prior (ink2/follow.py)
@@ -89,7 +91,13 @@ export INK2_CONVSTATE=${INK2_CONVSTATE:-1}
 # those from there: the link to Grace memory, the slowest part of reading a prompt, no longer idles. Outputs are the
 # same bit for bit. INK2_STAGE_GB is the buffer's size in GB (0: off). The staged path keeps its buffers instead of
 # allocating them per prompt chunk, which takes less memory than before: the KV cache does not shrink.
-if [ "$PROFILE" = fast ]; then export INK2_STAGE_GB=${INK2_STAGE_GB:-1.0}; else export INK2_STAGE_GB=${INK2_STAGE_GB:-1.5}; fi
+# The default follows the prompt chunk (MAXBT): 1.5 GB (fast profile: 1.0 GB) per 8,192 tokens, and never less than
+# that. The rows of a chunk's first two parts lie in the buffer's end (MAXBT x 8 rows of 4,608 16-bit values: 0.6 GB
+# at 8,192 tokens, 1.2 GB at 16,384), and the first half of a layer's copy must fit below them: a buffer sized for
+# 8,192-token chunks leaves that half little room at 16,384 (standard) or cannot hold the rows at all (fast: they
+# then take 1.2 GB of their own, which the KV cache loses). The outputs do not depend on the buffer's size.
+stage_gb() { if [ "$MAXBT" -gt 8192 ]; then awk -v b="$1" -v m="$MAXBT" 'BEGIN { printf "%g", b * m / 8192 }'; else echo "$1"; fi; }
+if [ "$PROFILE" = fast ]; then export INK2_STAGE_GB=${INK2_STAGE_GB:-$(stage_gb 1.0)}; else export INK2_STAGE_GB=${INK2_STAGE_GB:-$(stage_gb 1.5)}; fi
 # the image's fused short convolution + AttnRes mix at one GPU (ink2/convmix.py): two kernels per layer instead of four,
 # but it adds in another order than the separate kernels and its result for a row depends on the batch (the standard
 # profile's request-order check: 92/96 and 169/192 with it, 96/96 and 189/192 without): fast profile only
@@ -174,7 +182,7 @@ up() {
     $(env | grep -o "^INK2_[A-Z0-9_]*" | sed "s/^/-e /" | tr "\n" " ") \
     -e HF_HUB_OFFLINE=1 -e VLLM_LOGGING_LEVEL=INFO \
     --entrypoint ${ENTRY:-vllm} $IMG ${ENTRY_ARGS:-} serve $MODEL --served-model-name inkling-2-small Inkling-2-Small inkling2 \
-    --tensor-parallel-size 1 --max-model-len $MAXLEN --max-num-seqs ${MAXSEQS:-32} --max-num-batched-tokens ${MAXBT:-8192} \
+    --tensor-parallel-size 1 --max-model-len $MAXLEN --max-num-seqs ${MAXSEQS:-32} --max-num-batched-tokens $MAXBT \
     --gpu-memory-utilization ${GPU_MEM_UTIL:-0.94} \
     --reasoning-parser inkling --tool-call-parser inkling --enable-auto-tool-choice \
     ${SPEC:+--speculative-config "$SPEC"} ${EXTRA_ARGS:-} \

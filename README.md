@@ -276,7 +276,7 @@ same mean log-likelihood.
   slower than letting the GB300 read them in place (7% at 8 requests, 16% at 16), because the cores take longer per
   expert than the GPU's read over NVLink-C2C. It stays in the code as an experiment (`INK2_GRACE`).
 - Prompt reading is limited by streaming the Grace-resident experts once per 8,192-token chunk (`MAXBT=16384` reads
-  prompts faster at a somewhat smaller KV cache; the staging buffer's default size is set for 8,192-token chunks).
+  prompts faster at a somewhat smaller KV cache; the staging buffer's default size grows with the chunk).
 - With the RTX in use (fast, `BAND4=1`) the RTX's kernel polls for its work while a decode step runs (about 15-25 W more
   there). If the RTX stops answering in the middle of a step (for example while its PCIe link recovers), the GB300's
   kernel stops the server after a bounded wait instead of hanging; `./ink2.sh up` starts it again.
@@ -376,7 +376,7 @@ counts; `bench/` holds the checks and benchmarks. The fast profile's weights and
 | `INK2_MEGA_MXFP8` | 1 | layers 40-47 (8-bit experts) take it too (0: their kernel chain) |
 | `INK2_BAND_PEER` | as `INK2_MEGA` | fast and `BAND4=1`: the RTX's experts as one kernel per decode step (0: launches per layer) |
 | `INK2_BAND_PEER_MXFP8` | 1 | the same for the RTX's 8-bit experts of layers 40-47 (`BAND4=1`) |
-| `INK2_STAGE_GB` | 1.5 (fast: 1.0) | the prompt staging buffer in GB (0: off) |
+| `INK2_STAGE_GB` | 1.5 (fast: 1.0); in proportion more when `MAXBT` is above 8192 | the prompt staging buffer in GB (0: off) |
 | `INK2_STAGE_MIN` | 2048 | prompt chunks of at least this many tokens use the staging buffer |
 | `INK2_PDL` | 1 | small kernels let the next kernel start early (0: off; the outputs are the same either way) |
 | `INK2_QKVR_FP8` | fast: 1, standard: 0 | the attention's input projection in 8 bits (FP8), converted at load |

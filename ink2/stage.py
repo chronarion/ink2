@@ -44,7 +44,9 @@ The staged set is positional: whatever expert sits at positions [H, H + K) when 
 places (ink2/follow.py) are copied before the next forward starts, on the forward's stream, and every copy made here
 waits for that stream first, so a staged expert is never stale.
 
-  INK2_STAGE_GB (0)       size of the staging buffer in GB (1e9 bytes); 0 keeps the two-part path for every call
+  INK2_STAGE_GB (0)       size of the staging buffer in GB (1e9 bytes); 0 keeps the two-part path for every call.
+                          ink2.sh sets 1.5 (fast profile: 1.0) per 8,192 tokens of prompt chunk. G takes 0.074 GB
+                          per 1,000 tokens of chunk; from twice G on, both halves of a layer's copy have equal room
   INK2_STAGE_MIN (1024)   calls of at least this many tokens take the staged path (never calls of up to INK2_PAR_MAX)
 """
 import os
@@ -252,6 +254,23 @@ def _wire():
          + " or ".join(f"{k} experts ({b / 2 ** 20:.0f} MiB)" for k, b in ks)
          + f" per prompt chunk; calls of {MIN_T} to {_S['max_t']} tokens; the first two parts' rows ("
          + f"{_S['g'].numel() * 2 / 2 ** 20:.0f} MiB) " + ("in the buffer's end" if inside else "in a buffer of their own"))
+    # The buffer against the prompt chunk. G (the rows) grows with the chunk, and a buffer sized for a smaller chunk
+    # either cannot hold it (G then takes memory of its own, which the KV cache loses) or leaves so little below it
+    # that nearly a whole layer's copy has to fit the attention's step. From twice G on, both halves of the copy have
+    # equal room. ink2.sh sizes the buffer from MAXBT; this says so when another launcher, or an explicit
+    # INK2_STAGE_GB, did not.
+    g_bytes = _S["g"].numel() * 2
+    half = max(st.bytes for st in ls.values()) // 2
+    enough = -(-2 * g_bytes // 10 ** 8) / 10              # twice G in GB, rounded up to 0.1
+    if not inside:
+        _LOG(f"NOTE: INK2_STAGE_GB={GB:g} is smaller than the rows of a {_S['max_t']}-token chunk's first two parts "
+             f"({g_bytes / 1e9:.2f} GB): they take {g_bytes / 2 ** 20:.0f} MiB of their own, which the KV cache loses. "
+             f"INK2_STAGE_GB={enough:g} or more holds them in the buffer's end with room for the copies")
+    elif _S["g0"] < half // 2:
+        _LOG(f"NOTE: INK2_STAGE_GB={GB:g} leaves {_S['g0'] / 2 ** 20:.0f} MiB below the rows of a {_S['max_t']}-token "
+             f"chunk ({g_bytes / 1e9:.2f} GB) for the first half of a layer's copy ({half / 2 ** 20:.0f} MiB): most "
+             f"of the copy then waits for the attention's step. INK2_STAGE_GB={enough:g} or more gives both halves "
+             f"equal room")
 
 
 def new_forward():
