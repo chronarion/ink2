@@ -2,13 +2,13 @@
 # ink2: Inkling 2 Small on one DGX Station GB300 (vLLM's Inkling 2 model; routed experts split between GPU memory and
 # Grace memory, ink2/split.py).
 #   ink2.sh up | down | status | logs
-#   PROFILE=gb300 (default): the official weights on the GB300 alone
+#   PROFILE=gb300: the official weights on the GB300 alone
 #   PROFILE=rtx: the same, and the next most used experts of every layer also go to the RTX PRO 6000 as their official
 #     bytes and are computed there with the GB300's numerics (ink2/band4.py, rtx4/); DSpark drafting
 #   PROFILE=rtx-fast: the RTX PRO 6000 holds 3-bit copies of the warm experts; GPTQ NVFP4 layers 40-47 and a larger
 #     hot set, from FAST_DIR (the "fast" folder of huggingface.co/chronarion/Inkling-2-Small-ink2); DSpark drafting
-#   PROFILE=long-rtx-fast: rtx-fast with a KV cache of 2M tokens (16 requests of 128K each), paid for with experts
-#     in GPU memory
+#   PROFILE=long-rtx-fast (default): rtx-fast with a KV cache of 2M tokens (16 requests of 128K each), paid for with
+#     experts in GPU memory
 #   The names of 1.4 still work: PROFILE=standard (gb300), BAND4=1 (rtx), PROFILE=fast (rtx-fast).
 #   ENTRY / ENTRY_ARGS (development): another entrypoint wrapping vllm, e.g. ENTRY=/nsys/bin/nsys
 #   ENTRY_ARGS="profile ... -o /prof/run vllm" with DOCKER_EXTRA mounting /opt/nvidia/nsight-systems at /nsys
@@ -17,21 +17,52 @@ E=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NAME=${NAME:-inkling2}
 PORT=${PORT:-8111}
 IMG=${IMG:-vllm/vllm-openai:inkling-2-small-arm64}
-MODEL=${MODEL:-$(ls -d /data/hf/hub/models--thinkingmachines--Inkling-2-Small/snapshots/*/ 2>/dev/null | head -1)}
+MODEL=${MODEL:-$(ls -d /data/hf/hub/models--thinkingmachines--Inkling-2-Small/snapshots/*/ 2>/dev/null | head -1 || true)}
 GB=${GB:-GPU-73779fc7-ce41-b87b-5239-16e36ce490fe}
 RTX=${RTX:-GPU-84b21d5a-e28c-3068-93f1-5ca038d90ded}
+log() { echo "[ink2 $(date +%T)] $*"; }
+down() { docker rm -f $NAME >/dev/null 2>&1 || true
+  for i in $(seq 1 60); do docker inspect $NAME >/dev/null 2>&1 || break; sleep 1; done   # removal can lag behind rm -f
+  log down; }
+case "${1:-}" in        # these need no profile (and none of its files)
+  up) if [ -z "$MODEL" ] || [ ! -d "$MODEL" ]; then
+        echo "the model is not there: thinkingmachines/Inkling-2-Small was not found in the Hugging Face cache under /data/hf${MODEL:+ (MODEL=$MODEL)}"
+        echo "  Download it: HF_HOME=/data/hf hf download thinkingmachines/Inkling-2-Small   (393.5 GB; if it is somewhere else, set MODEL to its directory)"
+        exit 2
+      fi ;;
+  down) down; exit 0 ;;
+  status) docker ps --filter name=$NAME --format '{{.Names}} {{.Status}}'; curl -s http://127.0.0.1:$PORT/v1/models | head -c 300; echo; exit 0 ;;
+  logs) docker logs --tail 80 $NAME; exit 0 ;;
+  *) echo "usage: $0 up | down | status | logs"; exit 2 ;;
+esac
+# what a profile that cannot start says: the two ways on (no other profile is started in its place)
+missing() {
+  echo "PROFILE=$PROFILE_NAME$([ -z "$PROFILE_ASKED" ] && echo " (the default)") cannot start: $1"
+  echo "  $2"
+  echo "  or start the official weights on the GB300 alone, which need neither: PROFILE=gb300 $0 up"
+  exit 2
+}
+rtx_there() {       # the RTX PRO 6000 must be on this machine for the profiles that use it
+  command -v nvidia-smi >/dev/null 2>&1 || return 0
+  local seen; seen=$(nvidia-smi -L 2>/dev/null || true)
+  case "$seen" in ""|*"$RTX"*) ;; *)
+    missing "it uses a second GPU, and $RTX is not on this machine (nvidia-smi -L lists the GPUs)." \
+            "If the RTX PRO 6000 is there under another UUID, set RTX to it;" ;;
+  esac
+}
 # The profile's name -> the script's own switches: PROFILE (standard | fast), BAND4, KV_STREAMS. PROFILE_NAME is what
 # the logs say.
 PROFILE_ASKED=${PROFILE:-}
 case "${PROFILE:-}:${BAND4:-0}" in :1) PROFILE_ASKED="BAND4=1" ;; standard:1) PROFILE_ASKED="standard BAND4=1" ;; esac
 case "${PROFILE:-}" in
-  ""|standard)   if [ "${BAND4:-0}" = 1 ]; then PROFILE_NAME=rtx; else PROFILE_NAME=gb300; fi ;;
+  "")            if [ "${BAND4:-0}" = 1 ]; then PROFILE_NAME=rtx; else PROFILE_NAME=long-rtx-fast; fi ;;
+  standard)      if [ "${BAND4:-0}" = 1 ]; then PROFILE_NAME=rtx; else PROFILE_NAME=gb300; fi ;;
   gb300)         if [ "${BAND4:-0}" = 1 ]; then echo "PROFILE=gb300 does not use the RTX; the profile with BAND4=1 is PROFILE=rtx"; exit 2; fi
                  PROFILE_NAME=gb300 ;;
   rtx)           PROFILE_NAME=rtx ;;
   fast|rtx-fast) PROFILE_NAME=rtx-fast ;;
   long-rtx-fast) PROFILE_NAME=long-rtx-fast ;;
-  *) echo "PROFILE is gb300 (default), rtx, rtx-fast or long-rtx-fast"; exit 2 ;;
+  *) echo "PROFILE is long-rtx-fast (default), rtx-fast, rtx or gb300"; exit 2 ;;
 esac
 case $PROFILE_NAME in
   gb300)         PROFILE=standard; BAND4=0 ;;
@@ -42,10 +73,13 @@ case $PROFILE_NAME in
                  KV_STREAMS=${KV_STREAMS:-2.06} ;;
 esac
 if [ "$PROFILE" = fast ]; then
-  FAST_DIR=${FAST_DIR:-$(ls -d /data/hf/hub/models--chronarion--Inkling-2-Small-ink2/snapshots/*/fast 2>/dev/null | head -1)}
+  FAST_DIR=${FAST_DIR:-$(ls -d /data/hf/hub/models--chronarion--Inkling-2-Small-ink2/snapshots/*/fast 2>/dev/null | head -1 || true)}
+  if [ -n "${FAST_DIR:-}" ]; then FAST_WHY="FAST_DIR=$FAST_DIR does not have them"; else FAST_WHY="none is in the Hugging Face cache under /data/hf"; fi
   if [ ! -d "${FAST_DIR:-}/band" ] || [ ! -d "$FAST_DIR/gptq40" ] || [ ! -f "$FAST_DIR/placement.json" ]; then
-    echo "PROFILE=$PROFILE_NAME needs FAST_DIR with band/, gptq40/ and placement.json (got '${FAST_DIR:-}'; see README)"; exit 2
+    missing "it needs the 'fast' folder of huggingface.co/chronarion/Inkling-2-Small-ink2 (140 GB) with band/, gptq40/ and placement.json, and $FAST_WHY." \
+            "Download it: HF_HOME=/data/hf hf download chronarion/Inkling-2-Small-ink2 --include \"fast/*\"   (if it is somewhere else, set FAST_DIR to the folder);"
   fi
+  rtx_there
   FAST_DIR=$(cd "$FAST_DIR" && pwd)
   DOCKER_EXTRA="${DOCKER_EXTRA:-} -v $FAST_DIR:$FAST_DIR:ro"
   export INK2_BAND=${INK2_BAND:-$FAST_DIR/band} INK2_EXPERT_OVERRIDE=${INK2_EXPERT_OVERRIDE:-$FAST_DIR/gptq40}
@@ -81,12 +115,7 @@ fi
 if [ "${BAND4:-0}" = 1 ]; then
   SPEC=${SPEC-'{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic","num_speculative_tokens_per_batch_size":[[1,1,3],[2,16,1],[17,32,0]]}'}
   case "${BAND4_RULE:-all}" in nv|all) ;; *) echo "BAND4_RULE is all (default: every layer) or nv (NVFP4 layers only)"; exit 2 ;; esac
-  if [ "${1:-}" = up ] && command -v nvidia-smi >/dev/null 2>&1; then
-    SEEN=$(nvidia-smi -L 2>/dev/null || true)
-    case "$SEEN" in ""|*"$RTX"*) ;; *)
-      echo "BAND4=1 needs a second GPU: $RTX is not on this machine (nvidia-smi -L). Start without BAND4, or set RTX to the RTX PRO 6000's UUID"; exit 2 ;;
-    esac
-  fi
+  rtx_there
   export INK2_BAND=official INK2_BAND_MAX=${INK2_BAND_MAX:-32} INK2_FOLLOW_BAND=${INK2_FOLLOW_BAND:-0.25}
   # the default rule with drafting picks its placement by the free GPU memory (place_pick below); the others keep 1.4's
   if [ "${BAND4_RULE:-all}" != all ] || [ -z "$SPEC" ]; then
@@ -232,11 +261,6 @@ export INK2_SF6=${INK2_SF6:-0}
 # launches per layer everywhere. INK2_BAND_PEER_MXFP8=0 keeps them for the exact band's MXFP8 layers only.
 export INK2_BAND_PEER=${INK2_BAND_PEER:-$INK2_MEGA}
 STATE=${STATE:-$E/state}
-log() { echo "[ink2 $(date +%T)] $*"; }
-
-down() { docker rm -f $NAME >/dev/null 2>&1 || true
-  for i in $(seq 1 60); do docker inspect $NAME >/dev/null 2>&1 || break; sleep 1; done   # removal can lag behind rm -f
-  log down; }
 
 # The KV cache must hold at least one request of MAXLEN tokens: vLLM does not start otherwise, and kv_note says so in
 # plain words. KV_STREAMS (default 1.06): how many such requests the cache should hold. Below it `up` says so (with
@@ -295,10 +319,4 @@ up() {
   log "not ready after 60 min"; return 1
 }
 
-case "${1:-}" in
-  up) up ;;
-  down) down ;;
-  status) docker ps --filter name=$NAME --format '{{.Names}} {{.Status}}'; curl -s http://127.0.0.1:$PORT/v1/models | head -c 300; echo ;;
-  logs) docker logs --tail 80 $NAME ;;
-  *) echo "usage: $0 up | down | status | logs"; exit 2 ;;
-esac
+up
