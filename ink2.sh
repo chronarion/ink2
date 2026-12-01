@@ -138,6 +138,8 @@ up() {
   down
   mkdir -p $STATE/vllm $STATE/triton $STATE/flashinfer
   log "starting: profile $PROFILE${SPEC:+ + speculative decoding}, port $PORT, max model length $MAXLEN, placement ${INK2_PLACEMENT:-none (INK2_HOT ${INK2_HOT:-192})}"
+  # every INK2_* variable of this shell goes into the container (below): all of them on one line, so a leftover one shows
+  log "INK2 variables: $(env | grep "^INK2_[A-Z0-9_]*=" | sort | tr '\n' ' ')"
   docker run -d --name $NAME --restart no $GPUS --ipc host --network host \
     --cap-add SYS_NICE --cap-add IPC_LOCK --ulimit memlock=-1 --ulimit stack=67108864 --security-opt label=disable \
     -v /data/hf:/data/hf:ro -v $E:/ink2engine:ro -e PYTHONPATH=/ink2engine ${DOCKER_EXTRA:-} \
