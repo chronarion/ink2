@@ -1156,7 +1156,7 @@ sm100_nvfp4_mega_impl(void* y,
             queue.release_task_info();
 
 #ifdef INK2_MEGA_LATE_SCALES
-            // (measurement switch: the per-row inputs read after the accumulator is ready, as S2 did)
+            // (measurement switch: the per-row inputs read after the accumulator is ready, as the first prototype did)
             if (is_l1) {
                 row_scale_v = wg_row_valid ? args.row_scale[m_idx + wg_start_m + lane_idx] : 0.0f;
                 row_gamma = wg_row_valid ? args.gammas[m_idx + wg_start_m + lane_idx] : 0.0f;

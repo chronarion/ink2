@@ -1,6 +1,6 @@
 # ink2: Inkling 2 Small on a DGX Station GB300
 
-> **Early release, likely buggy.** This is the fourth public version. It has been tested (see
+> **Early release, likely buggy.** This is the fifth public version. It has been tested (see
 > [Output quality](#output-quality)), but not under real traffic for long, and it runs a few patches on top of a
 > vLLM preview image. Please report problems as issues.
 
@@ -9,19 +9,20 @@ the OpenAI API and runs on one DGX Station GB300. It uses vLLM's own Inkling 2 c
 published and the GB300 has 252 GB of memory, so the experts the model uses most stay in GPU memory and the rest are
 spread over the rest of the machine. There are two ways to run it:
 
-- **standard**: the official NVFP4 weights, unchanged. On the GB300 alone it generates about 125 tokens per
-  second for one request, 370 in total for 8 and 495 for 16. With the station's second GPU, the RTX PRO 6000
+- **standard**: the official NVFP4 weights, unchanged. On the GB300 alone it generates about 137 tokens per
+  second for one request, 465 in total for 8 and 600 for 16. With the station's second GPU, the RTX PRO 6000
   (`BAND4=1`), the next most used experts also run there, as the checkpoint's own bytes, and the model drafts tokens:
-  about 170 / 585 / 800 tokens per second, with next-token probabilities as close to the model's 8-bit release as on
+  about 210 / 715 / 950 tokens per second, with next-token probabilities as close to the model's 8-bit release as on
   the GB300 alone (see [Output quality](#output-quality)).
 - **fast**: the next most used experts run on the RTX PRO 6000 as 3-bit copies, and the experts of layers 40-47 are
-  recalibrated to 4 bits so more of them fit in GPU memory: about 215 / 790 / 1,185 tokens per second. Its
+  recalibrated to 4 bits so more of them fit in GPU memory: about 255 / 895 / 1,305 tokens per second. Its
   next-token probabilities stay close to the 8-bit release of the model. It needs both GPUs and 140 GB of extra
   weights from Hugging Face.
 
 In both, the least used experts stay in the Grace CPU's memory, where the GPU reads them in place, and prompts are read
-at about 10,000-13,000 tokens per second. While serving, the set of experts kept in GPU memory follows the text being
-written.
+at about 12,700-16,000 tokens per second. While serving, the set of experts kept in GPU memory follows the text being
+written. Since 1.4, each MoE layer of a generated token runs as one GPU kernel, with the same outputs bit for bit
+as before (see [How it works](#how-it-works)).
 
 ## Requirements
 
@@ -57,37 +58,41 @@ standard/1), generated tokens per second (8 and 16 requests: all requests togeth
 
 | context | profile | 1 request | 8 requests | 16 requests |
 |---|---|---:|---:|---:|
-| empty | fast | 215.4 | 790.8 | 1,185.0 |
-| | standard with the RTX band (`BAND4=1`) | 168.5 | 585.8 | 799.6 |
-| | standard (GB300 only) | 124.9 | 371.9 | 493.8 |
-| 64K tokens | fast | 203.2 | 697.1 | 961.1 |
-| | standard with the RTX band | 158.8 | 541.1 | 728.7 |
-| | standard (GB300 only) | 123.6 | 385.1 | 491.2 |
-| 128K tokens | fast | 186.0 | 596.2 | (skipped, see below) |
-| | standard with the RTX band | 159.5 | 482.7 | (skipped) |
-| | standard (GB300 only) | 121.7 | 364.6 | (skipped) |
+| empty | fast | 253.7 | 894.7 | 1,303.4 |
+| | standard with the RTX band (`BAND4=1`) | 211.2 | 715.3 | 948.1 |
+| | standard (GB300 only) | 137.0 | 464.2 | 598.6 |
+| 64K tokens | fast | 232.1 | 754.2 | 1,035.1 |
+| | standard with the RTX band | 193.9 | 624.0 | 877.8 |
+| | standard (GB300 only) | 133.4 | 452.6 | 591.4 |
+| 128K tokens | fast | 226.7 | 672.5 | (skipped, see below) |
+| | standard with the RTX band | 183.3 | 559.0 | (skipped) |
+| | standard (GB300 only) | 133.5 | 413.1 | (skipped) |
 
-Prompt reading, tokens per second for a 32K- and a 128K-token prompt (first token after): fast 12,934 and 12,321
-(2.5 s, 10.4 s); standard with the RTX band 10,319 and 10,082 (3.1 s, 12.8 s); standard 10,904 and 10,613
-(3.0 s, 12.1 s).
+Against 1.3 at empty context: fast +18 / +13 / +10%, standard with the RTX band +25 / +22 / +19%, standard +10 / +25 /
++21% (1, 8, 16 requests).
+
+Prompt reading, tokens per second for a 32K- and a 128K-token prompt (first token after): fast 16,153 and 15,047
+(2.0 s, 8.6 s); standard with the RTX band 13,290 and 12,724 (2.4 s, 10.1 s); standard 14,352 and 13,550
+(2.2 s, 9.5 s): 22-32% faster than 1.3.
 
 Unrelated conversations (`bench/mixed_bench.py`: 52 different prompts of wiki summaries, chat, maths, Chinese and
 code, 1,024 tokens each, temperature 1), generated tokens per second:
 
 | profile | 1 conversation | 8 conversations | 16 conversations |
 |---|---:|---:|---:|
-| fast | 250.5 | 733.6 | 1,067.1 |
-| standard with the RTX band (`BAND4=1`) | 184.1 | 428.9 | 534.5 |
-| standard (GB300 only) | 119.9 | 249.5 | 285.1 |
+| fast | 297.9 | 837.5 | 1,173.0 |
+| standard with the RTX band (`BAND4=1`) | 218.9 | 529.7 | 685.3 |
+| standard (GB300 only) | 130.6 | 291.6 | 332.3 |
 
 <details><summary>How it was measured</summary>
 
 lil-bench ran inside the server container with `python3 -m lil_bench --no-upload --no-p2pmark --url
-http://127.0.0.1:8111` (`bench/lil_full.sh`), all three on 2026-11-29 with the default settings of this release
+http://127.0.0.1:8111` (`bench/lil_full.sh`), all three on 2026-12-01 with the default settings of this release
 (maximum context 1M, prompts in 8,192-token chunks). The 16-request cell at 128K is skipped by the benchmark itself: it
-needs 2.13M tokens of KV cache and the server has 1,377,809 (fast), 1,354,775 (standard with the band) or 1,336,380
+needs 2.13M tokens of KV cache and the server has 1,397,082 (fast), 1,379,689 (standard with the band) or 1,388,611
 (standard). The mixed numbers are from one boot per profile, 90 s per cell after 20 s of warm-up. Boots differ by
-2-4%.
+2-4%. lil-bench reports the GB300 at its power limit while it reads the 128K prompt (all three) and, in the
+fast profile, at 8 and 16 requests.
 
 </details>
 
@@ -98,9 +103,28 @@ needs 2.13M tokens of KV cache and the server has 1,377,809 (fast), 1,354,775 (s
   most used, about 125-140 per layer, run on the RTX PRO 6000 as 3-bit copies. The rest stay in pinned Grace memory
   and the GB300 reads them in place over NVLink-C2C. For every decode step, the rows routed to the RTX's experts go to
   it through pinned host memory; the RTX computes them while the GB300 computes its own experts and the Grace-resident
-  ones; one combine adds the three. One kernel routes each token once for all three places (the router, its top 8
-  experts, the GPU parts' layouts and the RTX's hand-off), for calls of up to 32 tokens. Prompts (long calls) do not
-  use the RTX: they read the Grace-resident copies of those experts instead.
+  ones; one kernel per layer adds the three (next point). One kernel routes each token once for all three places (the
+  router, its top 8 experts, the GPU parts' layouts and the RTX's hand-off), for calls of up to 32 tokens. Prompts
+  (long calls) do not use the RTX: they read the Grace-resident copies of those experts instead.
+- **One kernel per layer for a decode step's experts (1.4).** Each MoE layer of a decode step used to run a chain of
+  kernels on the GB300: the matrix products of the experts in GPU memory, the same for the Grace-resident experts on a
+  second stream, the activation and its rounding to 4 bits in between, and a combine at the end. One kernel now does
+  all of it. Most of the GPU's processors work through the experts in GPU memory while a few are set aside to read
+  the Grace-resident experts over NVLink-C2C (a few readers get more out of the link than many), so the slower memory
+  no longer holds up the rest; each token's 8 expert outputs are added in the same order as before, and the RTX's
+  share is added as soon as it lands. Every product and rounding is the one the image's kernels compute, so the
+  outputs are the same bit for bit: prompt log-probabilities, greedy texts and the logits of the KL-divergence test
+  (all 36,848 positions) are identical with it on and off. It is built from DeepGEMM's mega-MoE kernel; layers 40-47
+  (8-bit experts) have their own version. `INK2_MEGA=0` returns to the chain.
+- **The RTX's experts as one kernel per step (fast profile and `BAND4=1`, 1.4).** The RTX used to get five kernel
+  launches per layer, each started by a signal from the GB300. Now one kernel per decode step runs on the RTX for all
+  layers: the routing kernel writes each layer's work into a mailbox in host memory, the RTX's kernel takes it as soon
+  as it is complete, computes it and raises a flag that the GB300's kernel waits for. The same bits; about 4-7% more
+  decode steps in the fast profile. It runs only while a step runs (it polls between layers, about 15-25 W more on the
+  RTX); steps that mix prompt chunks with decoding keep the launches per layer. `INK2_BAND_PEER=0` returns to them.
+- **A shorter routing kernel (1.4).** The routing kernel is now one compact CUDA program: the router's scores, each
+  token's 8 experts, the rows rounded to 4 bits and the layouts for the three places, in one launch. The same bytes;
+  about 6% more decode steps at one request.
 - **The 3-bit copies.** They follow brandonmusic's TR3v4 recipe for 3-bit trellis quantization (the EXL3 format of
   ExLlamaV3, based on QTIP): randomized Hadamard rotations, per-expert channel orderings and scales, error-feedback
   rounding against each expert's own captured inputs, with the down projection calibrated on the quantized gate and
@@ -168,6 +192,11 @@ needs 2.13M tokens of KV cache and the server has 1,377,809 (fast), 1,354,775 (s
   the chunk size sets the prompt speed. Chunks are now 8,192 tokens (before: 4,096): prompts read about 60% faster,
   with more KV cache than before. 16,384-token chunks (`MAXBT=16384`) read prompts twice as fast as before at about the
   old KV capacity.
+- **Prompts: Grace-resident experts copied in ahead (1.4).** While a layer's attention runs, the link to Grace memory
+  used to sit idle. The GPU's copy engines now use that time to bring the next layer's most used Grace-resident experts
+  into a buffer in GPU memory (1.5 GB, fast profile 1.0 GB), and the prompt's expert step computes those from there and
+  only the rest in place: prompts are read 22-32% faster, with the same bits. The buffer comes out of the experts kept
+  in GPU memory, not out of the KV cache.
 - **Short convolution and residual mix in one kernel (fast profile).** The image has a fused kernel for the short
   convolution and the following attention-residual mix, used only when the model is split over several GPUs. The fast
   profile uses it on one GPU too: two kernels per layer instead of four, 4-6% more decode steps per second. It adds in
@@ -190,7 +219,8 @@ positions in 18 windows of wiki text, code, chat, maths and Chinese (full vocabu
 The 3-bit copies on the RTX compute with 16-bit activations, so they lose less than the official 4-bit weights with
 4-bit activations; recalibrating layers 40-47 to 4 bits costs about 0.003, and the fast profile's 8-bit attention
 projection and fused short convolution + mix about 0.001 together (within the measurement's noise). DSpark changes
-none of this: speculative sampling keeps the model's own distribution.
+none of this: speculative sampling keeps the model's own distribution. 1.4's new kernels give the same bits as 1.3's
+(see the 32-token check below), so these numbers stand.
 
 The standard profile's RTX band (`BAND4=1`) is checked the same way, with the prompts read in steps of 32 tokens so
 that every step goes through the band (smaller steps than above, hence the slightly different baseline):
@@ -201,6 +231,9 @@ that every step goes through the band (smaller steps than above, hence the sligh
 | standard profile with the RTX band (`BAND4=1`) | 0.0177 | 96.21% |
 | the same with `BAND4_RULE=nv` (4-bit layers only on the RTX) | 0.0177 | 96.26% |
 
+Measured again on 1.4: 0.017629 (standard) and 0.017713 (`BAND4=1`), the same as 1.3 to the last digit; the logits of
+all 36,848 positions are identical bit for bit with the new kernels on and off.
+
 Checks run on this release (each profile; standard / `BAND4=1` / fast):
 
 - QA 6/6 / 6/6 / 6/6, and everyday prompts read by eye: an essay, an explanation, code, Chinese, a multi-turn chat, a
@@ -210,11 +243,13 @@ Checks run on this release (each profile; standard / `BAND4=1` / fast):
   speculative decoding is on; in the standard profile one of 48 requests of the mixed-options batch, a sampled one,
   missed the expected count;
 - tool calls 2/2, with thinking on and off, in all three;
-- answers independent of request order: one stream 96/96 / 96/96 / 93/96, four streams 188/192 / 182/192 / 176/192
+- the new kernels of 1.4 against 1.3's: prompt log-probabilities (8,511 positions), greedy texts (12 prompts) and
+  the KL-divergence test's logits identical in all three;
+- answers independent of request order: one stream 96/96 / 96/96 / 93/96, four streams 184/192 / 181/192 / 170/192
   (see [Limitations](#limitations));
 - 16 prompts of 30K tokens at once: 16 / 16 / 15 answered correctly (in the fast profile one request spent its
   600-token budget thinking and gave no answer);
-- GSM8K at temperature 1 with 8 requests at once: 194 / 195 / 193 of 200;
+- GSM8K at temperature 1 with 8 requests at once: 194 / 194 / 193 of 200;
 - a needle found at three depths of 129K- and 513K-token prompts and in the middle of an 878K-token one, in all three
   (`bench/needle.py --seed 7 --max-tokens 256`).
 
@@ -231,8 +266,8 @@ same mean log-likelihood.
   Face.
 - In the fast profile a request gives the same answer every time it runs alone, but the numbers can change slightly
   with what else runs at the same time: the RTX's kernel divides each expert's work according to the size of the whole
-  batch. A greedy answer at a near-tie can then change (the request-order check with four streams: 176/192, the
-  standard profile 188/192). The 3-bit copies also shift a few near-ties for good: one of the check's 24 short
+  batch. A greedy answer at a near-tie can then change (the request-order check with four streams: 170/192, the
+  standard profile 184/192). The 3-bit copies also shift a few near-ties for good: one of the check's 24 short
   prompts (a countdown from 30 after a short preamble) always gets an answer the check does not accept.
 - The fast profile and `BAND4=1` draft tokens with DSpark (see How it works). While it is on, vLLM refuses requests
   that set `min_p` or `logit_bias`; `SPEC=` turns it off (in the fast profile it then keeps about 580 more experts in
@@ -241,7 +276,10 @@ same mean log-likelihood.
   slower than letting the GB300 read them in place (7% at 8 requests, 16% at 16), because the cores take longer per
   expert than the GPU's read over NVLink-C2C. It stays in the code as an experiment (`INK2_GRACE`).
 - Prompt reading is limited by streaming the Grace-resident experts once per 8,192-token chunk (`MAXBT=16384` reads
-  prompts faster at a somewhat smaller KV cache).
+  prompts faster at a somewhat smaller KV cache; the staging buffer's default size is set for 8,192-token chunks).
+- With the RTX in use (fast, `BAND4=1`) the RTX's kernel polls for its work while a decode step runs (about 15-25 W more
+  there). If the RTX stops answering in the middle of a step (for example while its PCIe link recovers), the GB300's
+  kernel stops the server after a bounded wait instead of hanging; `./ink2.sh up` starts it again.
 - One server per station; the patches assume vLLM's preview image named above.
 
 ## Credits
@@ -279,16 +317,27 @@ same mean log-likelihood.
   size as in TurboSpec (Liu et al., [arXiv:2406.14066](https://arxiv.org/abs/2406.14066)).
 - **8-bit attention projection**: the E4M3 format of Micikevicius et al., [FP8 Formats for Deep
   Learning](https://arxiv.org/abs/2209.05433), computed with cuBLAS through FlashInfer.
+- **One kernel per layer** (1.4): DeepGEMM (DeepSeek, [deepseek-ai/DeepGEMM](https://github.com/deepseek-ai/DeepGEMM),
+  MIT; vLLM's fork in the image), whose NVFP4 mega-MoE kernel it is built from; MonoMoE (Gong et al.,
+  [arXiv:2609.04244](https://arxiv.org/abs/2609.04244)), one launch for routing, quantization, both projections,
+  activation and reduction in quantized MoE decoding; MPK (Cheng et al.,
+  [arXiv:2512.22219](https://arxiv.org/abs/2512.22219)), a kernel's work scheduled as tasks inside it; Comet (Zhang et
+  al., [arXiv:2502.19811](https://arxiv.org/abs/2502.19811)) and FlashMoE (Aimuyo, Oh & Singh,
+  [arXiv:2506.04667](https://arxiv.org/abs/2506.04667)), part of a kernel's processors given to the slow resource
+  while the rest compute.
+- **Prompt staging** (1.4): Pre-gated MoE (Hwang et al., [arXiv:2308.12066](https://arxiv.org/abs/2308.12066)), moving
+  the next block's experts from CPU memory to the GPU while the current block computes.
 - **Local Inference Lab**'s llm-inference-bench (lil-bench) for the benchmark protocol.
 
 ## Layout
 
-`ink2.sh` starts and stops the server; `ink2/` holds the patches that `sitecustomize.py` installs into vLLM's Inkling 2
-model; `rtx/` holds the RTX's 3-bit expert kernel (fast profile) and `rtx4/` its kernel for the official 4- and 8-bit
-experts (`BAND4=1`, with a CPU reference of its arithmetic); `placement/` holds the standard profile's expert
-placements and the routing counts they were built from; `tools/mkplace.py` and `tools/mkplace4.py` build placements
-from routing counts; `bench/` holds the checks and benchmarks. The fast profile's weights and placement are on Hugging
-Face ([chronarion/Inkling-2-Small-ink2](https://huggingface.co/chronarion/Inkling-2-Small-ink2)).
+`ink2.sh` starts and stops the server; `ink2/` holds the patches that `sitecustomize.py` installs into vLLM's Inkling
+2 model; `mega/` holds the decode step's per-layer kernels and its routing kernel (built at the first start); `rtx/`
+holds the RTX's 3-bit expert kernel (fast profile) and `rtx4/` its kernel for the official 4- and 8-bit experts
+(`BAND4=1`, with a CPU reference of its arithmetic); `placement/` holds the standard profile's expert placements and
+the routing counts they were built from; `tools/mkplace.py` and `tools/mkplace4.py` build placements from routing
+counts; `bench/` holds the checks and benchmarks. The fast profile's weights and placement are on Hugging Face
+([chronarion/Inkling-2-Small-ink2](https://huggingface.co/chronarion/Inkling-2-Small-ink2)).
 
 <details><summary>Settings (environment variables)</summary>
 
@@ -320,7 +369,14 @@ Face ([chronarion/Inkling-2-Small-ink2](https://huggingface.co/chronarion/Inklin
 | `INK2_FA4` | all | prompt attention kernel: `all` (fast kernel everywhere), `window` (sliding-window layers only), `none` (vLLM's choice) |
 | `INK2_COUNT` | (off) | path: write routing counts of generated tokens there every 30 s (to build a placement) |
 | `INK2_GRACE`, `INK2_GRACE_INT4`, `INK2_GRACE_MIN_T`, `INK2_GRACE_THREADS`, `INK2_GRACE_CORE0`, `INK2_GRACE_TIMEOUT_MS` | (off) | experimental: the least used experts computed on the Grace cores (see `ink2/graceband.py`) |
-| `INK2_ROUTE3` | 1 | the one routing kernel for calls of up to 32 tokens (0: a route per place, as before) |
+| `INK2_ROUTE3` | 1 | with `INK2_ROUTE5=0`: 1.3's routing kernel for calls of up to 32 tokens (0: a route per place) |
+| `INK2_ROUTE5` | 1 | the compact routing kernel of 1.4 (0: 1.3's) |
+| `INK2_MEGA` | 1 | decode steps: one kernel per layer for all experts (0: 1.3's kernel chain) |
+| `INK2_MEGA_MXFP8` | 1 | layers 40-47 (8-bit experts) take it too (0: their kernel chain) |
+| `INK2_BAND_PEER` | as `INK2_MEGA` | fast and `BAND4=1`: the RTX's experts as one kernel per decode step (0: launches per layer) |
+| `INK2_BAND_PEER_MXFP8` | 1 | the same for the RTX's 8-bit experts of layers 40-47 (`BAND4=1`) |
+| `INK2_STAGE_GB` | 1.5 (fast: 1.0) | the prompt staging buffer in GB (0: off) |
+| `INK2_STAGE_MIN` | 2048 | prompt chunks of at least this many tokens use the staging buffer |
 | `INK2_PDL` | 1 | small kernels let the next kernel start early (0: off; the outputs are the same either way) |
 | `INK2_QKVR_FP8` | fast: 1, standard: 0 | the attention's input projection in 8 bits (FP8), converted at load |
 | `INK2_CONVSTATE` | 1 | short-convolution state pages only where they are read again (0: vLLM's page per token) |
@@ -342,6 +398,12 @@ Face ([chronarion/Inkling-2-Small-ink2](https://huggingface.co/chronarion/Inklin
 | `ink2/band.py` | the RTX's part: its experts, the pinned hand-off slot, the send and stage kernels |
 | `ink2/route3.py` | one routing kernel for a decode call: the GPU parts' layouts and the RTX's hand-off from one top 8 |
 | `ink2/combine2.py` | one combine kernel over all parts (and the counts) |
+| `ink2/mega.py`, `mega/megamoe.py`, `mega/include/ink2_mega/` | the per-layer decode kernel: NVFP4 and MXFP8 versions and their exact epilogues (`exact.cuh`); built at the first start |
+| `mega/LICENSE.DeepGEMM` | DeepGEMM's license (MIT): the per-layer kernel is built from DeepGEMM's mega-MoE kernel |
+| `ink2/route5.py`, `mega/route5.cu` | the routing kernel of 1.4 |
+| `ink2/peer.py`, `rtx/peer.cuh` | the RTX's one-kernel-per-step mode: the mailbox and its protocol |
+| `ink2/stage.py` | prompt staging: the copies and the staged expert step |
+| `ink2/band4.py`, `rtx4/moe4i.py`, `rtx4/moe4i.cu` | the RTX's kernel for the official 4- and 8-bit experts (`BAND4=1`) |
 | `ink2/pdl.py` | lets three of the image's small kernels start their successor early |
 | `ink2/qkvr8.py` | the 8-bit attention input projection (fast profile) |
 | `ink2/follow.py` | the expert set that follows the text: rates, the swap rule, the ledger |
@@ -368,4 +430,5 @@ Chinese Wikipedia) and a directory of Python source files (`INK2_CODE_DIR`).
 ## License
 
 MIT (this code). Inkling 2 Small is released by Thinking Machines under Apache 2.0; the fast profile's weights are
-derived from it and carry the same license.
+derived from it and carry the same license. `mega/` contains code adapted from DeepGEMM (MIT,
+`mega/LICENSE.DeepGEMM`).

@@ -21,8 +21,9 @@ The standard profile without a band takes the same path: route5 with an empty ba
 the GPU part and the Grace part (no partial). Calls of more than 32 rows keep their paths.
 
 Memory: the megakernels are built at load (nvcc of the image, cached by hash in INK2_MEGA_BUILD, the state
-directory) and one block of memory holds the buffers of all layers (about 32 MB: the layout route5 writes, the
-activation, each pick's output; the two formats' buffers share it, a layer's call ends before the next one's begins).
+directory) and one block of memory holds the buffers of all layers (about 36 MiB, 31 without the MXFP8 kernel: the
+layout route5 writes, the activation, each pick's output; the two formats' buffers share it, a layer's call ends
+before the next one's begins).
 With prompt staging (INK2_STAGE_GB, ink2/stage.py) they lie in the staging path's GEMM workspace, which prompt chunks
 use and decode steps never do (both run on the forward's stream, one after the other), so the KV cache does not
 change; without staging they are allocated at vLLM's first forward.
