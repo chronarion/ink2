@@ -119,8 +119,8 @@ ALLOC_CONF=${ALLOC_CONF-}
 # those from there: the link to Grace memory, the slowest part of reading a prompt, no longer idles. Outputs are the
 # same bit for bit. INK2_STAGE_GB is the buffer's size in GB (0: off). The staged path keeps its buffers instead of
 # allocating them per prompt chunk, which takes less memory than before: the KV cache does not shrink.
-# The default follows the prompt chunk (MAXBT): 1.5 GB (fast profile: 1.0 GB) per 8,192 tokens, and never less than
-# that. The rows of a chunk's first two parts lie in the buffer's end (MAXBT x 8 rows of 4,608 16-bit values: 0.6 GB
+# The default follows the prompt chunk (MAXBT): 1.5 GB per 8,192 tokens above 8,192 (3.0 GB at the default 16,384), and
+# 1.5 GB (fast profile: 1.0 GB) at 8,192 and below. The rows of a chunk's first two parts lie in the buffer's end (MAXBT x 8 rows of 4,608 16-bit values: 0.6 GB
 # at 8,192 tokens, 1.2 GB at 16,384), and the first half of a layer's copy must fit below them: a buffer sized for
 # 8,192-token chunks leaves that half little room at 16,384 (standard) or cannot hold the rows at all (fast: they
 # then take 1.2 GB of their own, which the KV cache loses). The outputs do not depend on the buffer's size.
