@@ -17,7 +17,7 @@ E=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NAME=${NAME:-inkling2}
 PORT=${PORT:-8111}
 IMG=${IMG:-vllm/vllm-openai:inkling-2-small-arm64}
-MODEL=${MODEL:-$(ls -d /data/hf/hub/models--thinkingmachines--Inkling-2-Small/snapshots/*/ 2>/dev/null | head -1)}
+MODEL=${MODEL:-$(ls -d /data/hf/hub/models--thinkingmachines--Inkling-2-Small/snapshots/*/ 2>/dev/null | head -1 || true)}
 GB=${GB:-GPU-73779fc7-ce41-b87b-5239-16e36ce490fe}
 RTX=${RTX:-GPU-84b21d5a-e28c-3068-93f1-5ca038d90ded}
 log() { echo "[ink2 $(date +%T)] $*"; }
@@ -25,7 +25,11 @@ down() { docker rm -f $NAME >/dev/null 2>&1 || true
   for i in $(seq 1 60); do docker inspect $NAME >/dev/null 2>&1 || break; sleep 1; done   # removal can lag behind rm -f
   log down; }
 case "${1:-}" in        # these need no profile (and none of its files)
-  up) ;;
+  up) if [ -z "$MODEL" ] || [ ! -d "$MODEL" ]; then
+        echo "the model is not there: thinkingmachines/Inkling-2-Small was not found in the Hugging Face cache under /data/hf${MODEL:+ (MODEL=$MODEL)}"
+        echo "  Download it: HF_HOME=/data/hf hf download thinkingmachines/Inkling-2-Small   (393.5 GB; if it is somewhere else, set MODEL to its directory)"
+        exit 2
+      fi ;;
   down) down; exit 0 ;;
   status) docker ps --filter name=$NAME --format '{{.Names}} {{.Status}}'; curl -s http://127.0.0.1:$PORT/v1/models | head -c 300; echo; exit 0 ;;
   logs) docker logs --tail 80 $NAME; exit 0 ;;
@@ -69,7 +73,7 @@ case $PROFILE_NAME in
                  KV_STREAMS=${KV_STREAMS:-2.06} ;;
 esac
 if [ "$PROFILE" = fast ]; then
-  FAST_DIR=${FAST_DIR:-$(ls -d /data/hf/hub/models--chronarion--Inkling-2-Small-ink2/snapshots/*/fast 2>/dev/null | head -1)}
+  FAST_DIR=${FAST_DIR:-$(ls -d /data/hf/hub/models--chronarion--Inkling-2-Small-ink2/snapshots/*/fast 2>/dev/null | head -1 || true)}
   if [ -n "${FAST_DIR:-}" ]; then FAST_WHY="FAST_DIR=$FAST_DIR does not have them"; else FAST_WHY="none is in the Hugging Face cache under /data/hf"; fi
   if [ ! -d "${FAST_DIR:-}/band" ] || [ ! -d "$FAST_DIR/gptq40" ] || [ ! -f "$FAST_DIR/placement.json" ]; then
     missing "it needs the 'fast' folder of huggingface.co/chronarion/Inkling-2-Small-ink2 (140 GB) with band/, gptq40/ and placement.json, and $FAST_WHY." \
