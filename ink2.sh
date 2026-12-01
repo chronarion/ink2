@@ -36,7 +36,9 @@ if [ "$PROFILE" = fast ]; then
   # with one draft, 2-16 requests, the two rules are the same): not the default.
   SPEC=${SPEC-'{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic","num_speculative_tokens_per_batch_size":[[1,1,3],[2,16,1],[17,32,0]]}'}
   if [ -n "$SPEC" ]; then FAST_PLACEMENT=placement-dspark.json; else FAST_PLACEMENT=placement.json; fi
-  export INK2_PLACEMENT=${INK2_PLACEMENT:-$FAST_DIR/$FAST_PLACEMENT}
+  # with drafting the placement is picked by the free GPU memory (place_pick below; the files in placement/ keep
+  # fewer experts in GPU memory and the band as it is, for a larger KV cache)
+  if [ -z "$SPEC" ]; then export INK2_PLACEMENT=${INK2_PLACEMENT:-$FAST_DIR/$FAST_PLACEMENT}; fi
 elif [ "$PROFILE" != standard ]; then
   echo "PROFILE is standard (default) or fast"; exit 2
 fi
@@ -89,6 +91,9 @@ MAXLEN=${MAXLEN:-1048576}
 # 21.4-22.0K) and takes about 7.5 GiB more (buffers 5 GiB, and one full-length request needs 2.5 GiB more KV cache);
 # MAXBT=8192 gives that memory back to the experts (place_pick below then picks a larger set).
 MAXBT=${MAXBT:-16384}
+# KV_STREAMS: how many requests of MAXLEN tokens the KV cache must hold (default 1.06). KV=2M is short for
+# KV_STREAMS=2.06: room for 16 requests of 128K tokens each (2,129,920 tokens), paid for with experts in GPU memory.
+case "${KV:-}" in "") ;; 2M|2m) KV_STREAMS=${KV_STREAMS:-2.06} ;; *) echo "KV is 2M (or unset); for other sizes set KV_STREAMS"; exit 2 ;; esac
 # share of the GB300's memory vLLM may use. 0.98 (1.4: 0.94): vLLM keeps its own margin on top of what it measures
 # (0.75 x its warm-up peak), and with 0.98 the stress panel's least free memory was 3.2-5.9 GiB in every profile.
 # The standard profile on the GB300 alone takes 0.975 with chunks above 8,192 tokens: its long prompts then need about
@@ -129,12 +134,11 @@ export INK2_STAGE_GB=${INK2_STAGE_GB:-$STAGE_DEF}
 # 16,384-token chunks on a DGX Station GB300 (12-01) and the free memory nvidia-smi reports now, so a machine with
 # less free memory gets a smaller expert set, not a smaller KV cache. The placements differ only in where an expert's
 # bytes lie: the outputs are the same. INK2_PLACEMENT=<file> skips the rule; `up` checks the result either way.
-# place_pick FIXED8 FIXED16 PEAK8 PEAK16 BLOCK_MiB DRAFT_BLOCKS "GiB:file ..." (largest first; the last is the fallback)
+# place_pick FIXED8 FIXED16 PEAK8 PEAK16 BLOCK_MiB DRAFT_BLOCKS "GiB:file ..." (largest first; the last if none fits)
 place_pick() {
-  local f8=$1 f16=$2 p8=$3 p16=$4 blk=$5 db=$6 list=$7 mem last
-  last=${list##* }; last=${last#*:}
+  local f8=$1 f16=$2 p8=$3 p16=$4 blk=$5 db=$6 list=$7 mem
   mem=$(nvidia-smi --query-gpu=memory.free,memory.total --format=csv,noheader,nounits -i "$GB" 2>/dev/null | head -1 | tr -d ' ' || true)
-  case "$mem" in [0-9]*,[0-9]*) ;; *) echo "$last"; return 0 ;; esac
+  case "$mem" in [0-9]*,[0-9]*) ;; *) mem=255857,256703 ;; esac    # no answer: an idle DGX Station GB300's numbers
   awk -v free="${mem%,*}" -v total="${mem#*,}" -v util="$GPU_MEM_UTIL" -v bt="$MAXBT" -v len="$MAXLEN" \
       -v f8="$f8" -v f16="$f16" -v p8="$p8" -v p16="$p16" -v blk="$blk" -v db="$db" -v ks="${KV_STREAMS:-1.06}" \
       -v sg="$INK2_STAGE_GB" -v sd="$STAGE_DEF" -v list="$list" 'BEGIN {
@@ -150,11 +154,14 @@ place_pick() {
     for (i = 1; i <= k; i++) { split(a[i], q, ":"); if (allow - fixed - q[1] - 0.3 >= need || i == k) { print q[2]; exit } }
   }'
 }
-if [ -z "${INK2_PLACEMENT:-}" ] && [ "$PROFILE" = standard ]; then
-  if [ "${BAND4:-0}" = 1 ]; then
-    INK2_PLACEMENT=/ink2engine/placement/$(place_pick 29.50 35.90 3.12 5.73 2.25 16 "171.8:band4-all-92-count172-dspark.json 163.9:band4-all-92-count164-dspark.json 153.8:band4-all-86-dspark.json")
+PL=/ink2engine/placement
+if [ -z "${INK2_PLACEMENT:-}" ]; then
+  if [ "$PROFILE" = fast ]; then
+    INK2_PLACEMENT=$(place_pick 26.19 33.26 3.18 6.34 2.25 16 "156.4:$FAST_DIR/$FAST_PLACEMENT 137.5:$PL/fast-dspark-count137.json 124.7:$PL/fast-dspark-count124.json")
+  elif [ "${BAND4:-0}" = 1 ]; then
+    INK2_PLACEMENT=$(place_pick 29.50 35.90 3.12 5.73 2.25 16 "171.8:$PL/band4-all-92-count172-dspark.json 163.9:$PL/band4-all-92-count164-dspark.json 153.8:$PL/band4-all-86-dspark.json 134.0:$PL/band4-all-92-count134-dspark.json 121.7:$PL/band4-all-92-count122-dspark.json")
   else
-    INK2_PLACEMENT=/ink2engine/placement/$(place_pick 22.70 27.67 2.62 5.23 2.00 13 "183.9:gen-count184-s16.json 175.8:gen-count176-s16.json 166.1:gen-count167-s64.json 158.9:gen-count159-s64.json 153.8:gen-count154-s64.json")
+    INK2_PLACEMENT=$(place_pick 22.70 27.67 2.62 5.23 2.00 13 "183.9:$PL/gen-count184-s16.json 175.8:$PL/gen-count176-s16.json 166.1:$PL/gen-count167-s64.json 158.9:$PL/gen-count159-s64.json 153.8:$PL/gen-count154-s64.json 149.9:$PL/gen-count150-s16.json 138.6:$PL/gen-count138-s16.json")
   fi
 fi
 export INK2_PLACEMENT
