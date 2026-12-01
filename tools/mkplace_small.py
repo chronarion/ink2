@@ -5,6 +5,7 @@ keeps its experts: only its position in each layer's order moves.
 
    python3 mkplace_small.py COUNTS.json BASE.json HBM_GiB OUT.json [STEP=16]
    LAYOUT=nvfp4 (default: every layer's experts as NVFP4, as with the fast profile's INK2_EXPERT_OVERRIDE) | native
+   SF6=1, SF6_MAX: the budget with 6-bit scale codes, as tools/mkplace.py
 
 Used for the placements that leave room for a larger KV cache (README, "A larger KV cache")."""
 import json
@@ -16,6 +17,9 @@ budget = float(sys.argv[3]) * 2 ** 30
 step = int(sys.argv[5]) if len(sys.argv) > 5 else 16
 L, E = 48, 384
 NV, MX = 17915904, 32845824
+if os.environ.get("SF6", "0") == "1":      # as INK2_SF6=1 spends the budget (tools/mkplace.py SF6=1, tools/plsize.py)
+    NV = 17418240
+    budget -= int(os.environ.get("SF6_MAX", "288")) * 1990656
 b = [NV if (l < 40 or os.environ.get("LAYOUT", "nvfp4") == "nvfp4") else MX for l in range(L)]
 order = [P["layers"][str(l)] for l in range(L)]
 H = [int(P["hot"][str(l)]) for l in range(L)]
