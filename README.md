@@ -417,7 +417,7 @@ counts; `bench/` holds the checks and benchmarks. The fast profile's weights and
 | `placement/gen-count167-s64.json` | the standard profile's placement (167 GiB of experts in GPU memory) |
 | `placement/gen-count159-s64.json` | a smaller one, for DSpark |
 | `placement/counts-gen.json` | routing counts of 267K generated tokens (a general corpus) |
-| `bench/qa.py`, `api_check.py`, `tools_check.py`, `order_check.py`, `burst_check.py`, `gsm8k_acc.py`, `needle.py`, `longcheck.py`, `logprob_check.py` | correctness checks |
+| `bench/qa.py`, `api_check.py`, `tools_check.py`, `order_check.py`, `burst_check.py`, `short_mixed_check.py`, `gsm8k_acc.py`, `needle.py`, `longcheck.py`, `logprob_check.py` | correctness checks |
 | `bench/mixed_bench.py`, `quick.sh`, `lil_full.sh`, `route_corpus.py` | benchmarks and the routing-count corpus driver |
 | `bench/greedy_compare.py` | greedy decode of fixed prompts with logprobs, to compare two builds token for token |
 | `tools/trace_summary.py` | kernel time per device and stream from a vLLM torch-profiler trace |
