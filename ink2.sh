@@ -194,6 +194,10 @@ else
   export INK2_MEGA=${INK2_MEGA:-0}
 fi
 export INK2_MEGA_MXFP8=${INK2_MEGA_MXFP8:-1}
+# INK2_SF6=1 (needs INK2_MEGA=1): the block scales of the NVFP4 experts in GPU memory as 6-bit codes (ink2/sf6.py):
+# an expert takes 2.78% less there. The megakernel reads the codes as they are and gives the same bits; prompt chunks
+# and other calls of the image's kernels unpack a layer's codes into one shared buffer of scale bytes first.
+export INK2_SF6=${INK2_SF6:-0}
 # INK2_BAND_PEER (default: as INK2_MEGA, which it needs; profiles with an RTX band: fast, BAND4=1): the RTX band as
 # one kernel per decode step that takes each layer's call by itself from a mailbox the routing kernel writes, instead
 # of five launches per layer behind an event of the serving GPU (ink2/peer.py, rtx/peer.cuh). The same bits (prompt

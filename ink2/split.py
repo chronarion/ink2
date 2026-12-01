@@ -27,6 +27,7 @@ from vllm.models.inkling2.ops.moe import NUM_COUNTERS, combine, route
 from vllm.models.inkling2.ops.activation import swiglu_quantize
 from vllm.models.inkling2.ops.trtllm_bmm import bmm, expert_plan, load_kernels
 
+from ink2 import sf6 as _sf6
 from ink2 import stage as _stage
 from ink2.combine2 import combine2
 
@@ -96,6 +97,8 @@ _ROUTE5 = os.environ.get("INK2_ROUTE5", "0") == "1"
 # exact megakernel of the layer's format (ink2/mega.py): one launch instead of the two parts' GEMM chains and the
 # combine, the Grace tail on a lane of its own; the same bits. INK2_MEGA_MXFP8=0: NVFP4 layers only
 _MEGA = os.environ.get("INK2_MEGA", "0") == "1"
+# INK2_SF6=1 (needs INK2_MEGA=1): the block scales of the NVFP4 experts in GPU memory as 6-bit codes (ink2/sf6.py)
+_SF6 = _sf6.ENABLE and _MEGA and not os.environ.get("INK2_GRACE")
 
 
 def _pad(n):
@@ -147,7 +150,9 @@ class _Part(nn.Module):
     """experts [start, start + n) of the renumbered layer, in GPU memory or in host memory; buffers, not parameters
     (the checkpoint's names are the parent's placeholders)"""
 
-    def __init__(self, n, start, nvfp4, shapes, topk, gate_cap, up_cap, host):
+    def __init__(self, n, start, nvfp4, shapes, topk, gate_cap, up_cap, host, sf6_max=0):
+        """sf6_max > 0 (a part in GPU memory, NVFP4): its block scales are kept as 6-bit codes (ink2/sf6.py);
+        sf6_max is the largest such part's expert count (the size of the scale bytes all layers share)"""
         super().__init__()
         self.n, self.start, self.nvfp4, self.shapes, self.topk = n, start, nvfp4, shapes, topk
         self.n_pad = _pad(n)
@@ -157,17 +162,34 @@ class _Part(nn.Module):
         wdt = torch.uint8 if nvfp4 else torch.float8_e4m3fn
         sdt = torch.float8_e4m3fn if nvfp4 else torch.uint8
         self._host = {}
+        # sf6[name]: that projection's scales are codes in {name}_scale6 [n, bytes]; {name}_weight_scale is then this
+        # part's range of the shared scale bytes, valid after expand() until another layer's call
+        coded = bool(sf6_max) and nvfp4 and not host and n > 0
+        self.sf6 = {"w13": coded, "w2": coded}
+        self._sf6_parent, self._sf6_off, self._sf6_bad = None, 0, None
+        self._sf6_views, self._sf6_tmp = [], {}
+        if coded:
+            assert n <= sf6_max
+            self._sf6_k = _sf6.kernel(dev)
+            self._sf6_bad = torch.zeros(2, dtype=torch.int32, device=dev)       # scale bytes outside the code range
         for name, (rows, k) in zip(("w13", "w2"), shapes):
             for suffix, shape, dt in (("weight", (n, rows, k // pack), wdt), ("weight_scale", (n, rows, k // group), sdt)):
                 if host:
                     h, t = _host_tensor(shape, dt, dev)
                     self._host[f"{name}_{suffix}"] = h
+                elif coded and suffix == "weight_scale":
+                    t = _sf6.shared_bytes(dev, name, sf6_max, shape[1:])[:n]
+                    self.register_buffer(f"{name}_scale6", torch.empty((n, _sf6.coded_bytes(rows, k)), dtype=torch.uint8,
+                                                                       device=dev), persistent=False)
                 else:
                     t = torch.empty(shape, dtype=dt, device=dev)
                 self.register_buffer(f"{name}_{suffix}", t, persistent=False)
             if nvfp4:   # small: always in GPU memory
                 self.register_buffer(f"{name}_weight_amax", torch.empty(n, dtype=torch.float32, device=dev),
                                      persistent=False)
+                if coded:   # the amax the megakernel's path takes: 2^8 times the weights' (finish())
+                    self.register_buffer(f"{name}_amax6", torch.empty(n, dtype=torch.float32, device=dev),
+                                         persistent=False)
                 self.register_buffer(f"{name}_weight_outer_scale_denominator",
                                      torch.empty(1, dtype=torch.float32, device=dev), persistent=False)
         self.register_buffer("expert_bounds", torch.tensor([start, start + n], dtype=torch.int32, device=dev),
@@ -192,6 +214,14 @@ class _Part(nn.Module):
         v.gate_cap, v.up_cap, v.host = parent.gate_cap, parent.up_cap, parent.host and tensors is None
         v._host = {} if tensors is not None else {k: t[off:end] for k, t in parent._host.items()}
         dev = parent.expert_bounds.device
+        # a view of a coded part reads the parent's shared scale bytes (the parent's expand() fills them)
+        coded = tensors is None and any(parent.sf6.values())
+        v.sf6 = dict(parent.sf6) if coded else {"w13": False, "w2": False}
+        object.__setattr__(v, "_sf6_parent", parent if coded else None)     # (not a submodule)
+        v._sf6_off, v._sf6_bad = off, None
+        v._sf6_views, v._sf6_tmp = [], {}
+        if coded:
+            parent._sf6_views.append(v)
         for name in ("w13", "w2"):
             for suffix in ("weight", "weight_scale"):
                 t = getattr(parent, f"{name}_{suffix}")[off:end] if tensors is None else tensors[f"{name}_{suffix}"]
@@ -199,6 +229,9 @@ class _Part(nn.Module):
             if parent.nvfp4:
                 v.register_buffer(f"{name}_weight_amax", getattr(parent, f"{name}_weight_amax")[off:end],
                                   persistent=False)
+                if v.sf6[name]:
+                    v.register_buffer(f"{name}_scale6", getattr(parent, f"{name}_scale6")[off:end], persistent=False)
+                    v.register_buffer(f"{name}_amax6", getattr(parent, f"{name}_amax6")[off:end], persistent=False)
                 v.register_buffer(f"{name}_weight_outer_scale_denominator",
                                   getattr(parent, f"{name}_weight_outer_scale_denominator"), persistent=False)
         v.register_buffer("expert_bounds", torch.tensor([v.start, v.start + v.n], dtype=torch.int32, device=dev),
@@ -219,6 +252,57 @@ class _Part(nn.Module):
         if not self.nvfp4:
             return None, None
         return getattr(self, f"{name}_weight_amax"), getattr(self, f"{name}_weight_outer_scale_denominator")
+
+    # ---- 6-bit scale codes (ink2/sf6.py) ----
+    def mega_scales(self, name):
+        """(amax, denominator) for the megakernel's path: with coded scales the amax times 2^8"""
+        if self.nvfp4 and self.sf6[name]:
+            return getattr(self, f"{name}_amax6"), getattr(self, f"{name}_weight_outer_scale_denominator")
+        return self.scales(name)
+
+    def mega_scale_tensor(self, name):
+        """the scale tensor the megakernel maps (uint8): the codes, or the bytes"""
+        return getattr(self, f"{name}_scale6") if self.sf6[name] else getattr(self, f"{name}_weight_scale").view(torch.uint8)
+
+    def expand(self):
+        """the coded scales as bytes in the shared buffer, in stream order: before any call of the image's kernels
+        on this part (or a view of it). The megakernel's calls do not need it."""
+        p = self._sf6_parent or self
+        for name in ("w13", "w2"):
+            if p.sf6[name]:
+                p._sf6_k.unpack(getattr(p, f"{name}_weight_scale"), getattr(p, f"{name}_scale6"))
+
+    def store_scales(self, name, a, b, bytes_):
+        """load: experts [a, b) of projection `name` <- scale bytes [b - a, rows, cols / 16] (in the engine's layout)"""
+        self._sf6_k.pack(getattr(self, f"{name}_scale6")[a:b], bytes_, self._sf6_bad[("w13", "w2").index(name):])
+
+    def uncode(self, name, bytes_):
+        """this projection's scales keep their bytes after all (a scale outside the code range): a tensor of its own"""
+        self.sf6[name] = False
+        delattr(self, f"{name}_scale6")
+        self.register_buffer(f"{name}_weight_scale", bytes_, persistent=False)
+        for v in self._sf6_views:
+            v.sf6[name] = False
+            delattr(v, f"{name}_scale6")
+            v.register_buffer(f"{name}_weight_scale", bytes_[v._sf6_off:v._sf6_off + v.n], persistent=False)
+
+    def finish(self):
+        """after the weights are loaded: the megakernel path's amax"""
+        for name in ("w13", "w2"):
+            if self.nvfp4 and self.sf6[name]:
+                getattr(self, f"{name}_amax6").copy_(getattr(self, f"{name}_weight_amax") * 256.0)
+
+    def row_bytes(self, name, s):
+        """expert s's tensor `name` (one of the four weight tensors) as the image stores it: for coded scales, unpacked
+        into a kept buffer (valid in stream order until the next call)"""
+        proj = name.split("_")[0]
+        if not (name.endswith("weight_scale") and self.sf6[proj]):
+            return getattr(self, name)[s]
+        tmp = self._sf6_tmp.get(proj)
+        if tmp is None:
+            tmp = self._sf6_tmp[proj] = torch.empty_like(getattr(self, name)[0])
+        self._sf6_k.unpack(tmp, getattr(self, f"{proj}_scale6")[s])
+        return tmp
 
     def route_only(self, x, gate, is_padding):
         """this part's routing of x: (src2dst, gammas, tiles, plan) (the Grace band's job comes from it)"""
@@ -280,7 +364,10 @@ class SplitExperts(nn.Module):
         hidden, inter = config.hidden_size, config.intermediate_size
         shapes = ((2 * inter, hidden), (hidden, inter))
         args = (self.nvfp4, shapes, config.num_experts_per_tok, config.mlp_gate_softcap, config.mlp_up_softcap)
-        self.hot = _Part(H, 0, *args, host=False)
+        # 6-bit scale codes for the part in GPU memory (NVFP4 layers; ink2/sf6.py): the shared scale bytes are sized
+        # for the largest hot set of the placement
+        sf6_max = max(int(h) for h in (list(pl["hot"].values()) or [H])) if (_SF6 and self.nvfp4 and 0 < H < E) else 0
+        self.hot = _Part(H, 0, *args, host=False, sf6_max=sf6_max)
         self.cold = _Part(E - H, H, *args, host=True)
         from ink2 import debug as _dbg
         _dbg.register(layer_id, "hot", self.hot)
@@ -369,6 +456,8 @@ class SplitExperts(nn.Module):
     def _split(self, name, loaded, transform):
         """loaded [E, ...] -> permuted -> parts (transformed per expert, in chunks on the GPU)"""
         dev = self.hot.expert_bounds.device
+        proj = name.split("_")[0]
+        coded = name.endswith("weight_scale") and self.hot.sf6.get(proj, False)
         for part, lo, hi in ((self.hot, 0, self.H), (self.cold, self.H, self.E)):
             dst = getattr(part, name)
             host = part._host.get(name)
@@ -376,10 +465,31 @@ class SplitExperts(nn.Module):
                 c1 = min(c0 + 16, hi)
                 src = loaded[self.perm[c0:c1]].to(dev, non_blocking=False)
                 out = transform(src) if transform is not None else src
+                if coded and part is self.hot:
+                    part.store_scales(proj, c0 - lo, c1 - lo, out.contiguous())
+                    continue
+                if coded:       # the Grace part keeps bytes; a swap may bring any of them in: all must fit a code
+                    self.hot._sf6_k.span(out.contiguous(), self.hot._sf6_bad[("w13", "w2").index(proj):])
                 if host is not None:
                     host[c0 - lo:c1 - lo].copy_(out.cpu())
                 else:
                     dst[c0 - lo:c1 - lo].copy_(out)
+        if coded:
+            bad = int(self.hot._sf6_bad[("w13", "w2").index(proj)])
+            if bad:
+                # this tensor keeps its bytes in GPU memory: loaded again, as bytes
+                plain = torch.empty((self.H, *getattr(self.cold, name).shape[1:]), dtype=getattr(self.cold, name).dtype,
+                                    device=dev)
+                for c0 in range(0, self.H, 16):
+                    c1 = min(c0 + 16, self.H)
+                    plain[c0:c1].copy_(transform(loaded[self.perm[c0:c1]].to(dev, non_blocking=False)))
+                self.hot.uncode(proj, plain)
+                if self.mega is not None:           # its tensor maps were built over the codes
+                    from ink2 import mega as _mega
+                    self.mega = _mega.LayerMega(self.hot, self.tail if self.W else self.cold, dev)
+                _LOG(f"layer {self.layer_id}: {bad:,} scale bytes of {name} lie outside {_sf6.LO}..{_sf6.HI}: this "
+                     f"tensor keeps its scale bytes in GPU memory ({plain.numel() / 2 ** 20:.0f} MiB instead of "
+                     f"{plain.numel() * 3 / 4 / 2 ** 20:.0f}; the KV cache is smaller by the difference)")
 
     def _load_override(self):
         from safetensors import safe_open
@@ -459,6 +569,8 @@ class SplitMoE(nn.Module):
         # keeps vLLM's memory profile the same with and without an RTX band.
         first = not self._warmed
         if not self._warmed:
+            self.experts.hot.finish()
+            self.experts.hot.expand()
             self.experts.hot.warm()
             self.experts.cold.warm()
             if self.experts.tail is not None:
@@ -478,6 +590,7 @@ class SplitMoE(nn.Module):
         ex = self.experts
         topk = self.gate.topk
         if not ex.cold.n or not ex.hot.n:
+            ex.hot.expand()
             down, src2dst, _ = (ex.hot if ex.hot.n else ex.cold)(x, self.gate, is_padding)
             out = combine(down, src2dst, topk, x.dtype)
         elif ex.band is not None and not first and _BAND_MIN_T <= x.shape[0] <= getattr(ex.band, "max_tokens", _BAND_MAX):
@@ -489,6 +602,7 @@ class SplitMoE(nn.Module):
         else:
             from ink2 import debug as _dbg
             _dbg.sync(f"before layer {ex.layer_id} T={x.shape[0]} (two-tier)")
+            ex.hot.expand()
             if _PARALLEL and x.shape[0] <= _PAR_MAX:
                 main, side = torch.cuda.current_stream(), _side_stream()
                 side.wait_stream(main)
@@ -574,6 +688,7 @@ class SplitMoE(nn.Module):
         ex, st, T = self.experts, self.experts.stage, x.shape[0]
         from ink2 import debug as _dbg
         _dbg.sync(f"before layer {ex.layer_id} T={T} (staged)")
+        ex.hot.expand()
         st.ready(cap)
         gate = self.gate
         buf, g, mem = st.workspace(T, x.shape[1])
@@ -609,6 +724,7 @@ class SplitMoE(nn.Module):
         main, side = torch.cuda.current_stream(), _side_stream()
         if ex.mega is not None and T <= self._mega_max():
             return self._forward_mega(x, is_padding, band=b)
+        ex.hot.expand()
         if _ROUTE3 and not _gb.ENABLE:
             from ink2 import route3 as _r3
             if T <= _r3.MAX_TOKENS:

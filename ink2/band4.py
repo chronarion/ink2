@@ -351,7 +351,7 @@ class LayerBand4:
         st = _free_set(self.fmt)
         assert self.flight is None and st is not None, "prepare() without can_prepare()"
         for name, (a, n) in zip(mo.ENGINE_TENSORS, mo.engine_spans(self.fmt)):
-            t = getattr(hot_part, name)[s]
+            t = hot_part.row_bytes(name, s)         # (6-bit scale codes, ink2/sf6.py: unpacked first)
             st.host[a:a + n].view(t.dtype).view(t.shape).copy_(t, non_blocking=True)
         if self.nvfp4:
             st.amax[0:1].copy_(hot_part.w13_weight_amax[s:s + 1], non_blocking=True)

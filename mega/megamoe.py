@@ -107,6 +107,9 @@ class MegaArgs(ctypes.Structure):
 
 
 STEAL = 1        # MegaArgs.flags: clusters without GPU-memory work left help with the host tiles
+SF6_L1, SF6_L2 = 2, 4   # MegaArgs.flags (kernels built with -DINK2_MEGA_SF6): the GPU part's gate / up or down weight
+#                         scales are 6-bit codes (Weights(..., sf6=(bool, bool)); ink2/sf6.py)
+SF6_BUILD = ("-DINK2_MEGA_SF6",)
 
 
 def deep_gemm_include():
@@ -186,6 +189,7 @@ def _tensor_map(dtype, ptr, dims, strides, box, swizzle, promotion=256):
 
 
 _FP4 = cu.CUtensorMapDataType.CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN8B
+_U6 = cu.CUtensorMapDataType.CU_TENSOR_MAP_DATA_TYPE_16U6_ALIGN16B
 _U8 = cu.CUtensorMapDataType.CU_TENSOR_MAP_DATA_TYPE_UINT8
 _U32 = cu.CUtensorMapDataType.CU_TENSOR_MAP_DATA_TYPE_UINT32
 _SW = {0: cu.CUtensorMapSwizzle.CU_TENSOR_MAP_SWIZZLE_NONE, 32: cu.CUtensorMapSwizzle.CU_TENSOR_MAP_SWIZZLE_32B,
@@ -222,6 +226,7 @@ class Kernel:
         # -DINK2_MEGA_NARROW_WEIGHTS: the trunk's 128 inputs, 64 bytes per row, for measurements); MXFP8: 128 inputs
         self.weight_k = 256 if (fmt == "nvfp4" and "-DINK2_MEGA_NARROW_WEIGHTS" not in extra) else 128
         self.act_fma_cols = act_fma_cols
+        self.extra = tuple(extra)
         with torch.cuda.device(self.device):
             torch.zeros(1, device=self.device)                       # the device's context is current on this thread
             self.sms = sms or torch.cuda.get_device_properties(self.device).multi_processor_count
@@ -275,7 +280,7 @@ class Kernel:
             act_bmax=_ptr(ws.act_bmax), row_scale2=_ptr(ws.row_scale2), l2_acts=ws.l2_acts.data_ptr(),
             l2_sf=ws.l2_sf.data_ptr(), down=ws.down.data_ptr(), extra=None if extra is None else extra.data_ptr(),
             extra_done=None if extra_done is None else extra_done.data_ptr(), num_tokens=tokens, lane_clusters=lane,
-            flags=STEAL if steal else 0, reserved=0, stamps=None if stamps is None else stamps.data_ptr(),
+            flags=(STEAL if steal else 0) | weights.flags, reserved=0, stamps=None if stamps is None else stamps.data_ptr(),
             tap_gu=None if tap is None else tap.data_ptr())
         y_ptr = ctypes.c_void_p(y.data_ptr())
         maps = [layout.map_values, layout.map_scales, weights.map_w13, weights.map_s13, ws.map_l2_acts, ws.map_l2_sf,
@@ -309,9 +314,16 @@ class Weights:
     w2_den). Without it, the host maps repeat the GPU part's (a call then has no host tiles). MXFP8: the scale
     tensors hold exponent bytes, w2_amax and w2_den are None"""
 
-    def __init__(self, k, w13, s13, w2, s2, w2_amax=None, w2_den=None, host=None, host_promotion=256):
+    def __init__(self, k, w13, s13, w2, s2, w2_amax=None, w2_den=None, host=None, host_promotion=256, sf6=(False, False)):
+        """sf6 = (gate / up, down): that scale tensor of the GPU part holds 6-bit codes, uint8 [E, 3/4 of the bytes]
+        (ink2/sf6.py), and the caller's amax of that projection (w2_amax here; the gate / up amax in the routing
+        kernel's row scales) is 2^8 times the weights' own. The kernel must be built with SF6_BUILD."""
         self.n = w13.shape[0]
-        self.map_w13, self.map_s13, self.map_w2, self.map_s2 = self._maps(k, w13, s13, w2, s2, w2_amax, w2_den)
+        self.sf6 = tuple(bool(v) for v in sf6)
+        assert not any(self.sf6) or (k.nvfp4 and "-DINK2_MEGA_SF6" in k.extra), "6-bit scales need an NVFP4 kernel built with SF6_BUILD"
+        self.flags = (SF6_L1 if self.sf6[0] else 0) | (SF6_L2 if self.sf6[1] else 0)
+        self.map_w13, self.map_s13, self.map_w2, self.map_s2 = self._maps(k, w13, s13, w2, s2, w2_amax, w2_den,
+                                                                          sf6=self.sf6)
         self.w2_amax, self.w2_den = w2_amax, w2_den
         self.keep = [w13, s13, w2, s2]
         if host is not None and host[0].shape[0] > 0:
@@ -328,7 +340,16 @@ class Weights:
             self.w2_amax_host, self.w2_den_host = w2_amax, w2_den
 
     @staticmethod
-    def _maps(k, w13, s13, w2, s2, w2_amax, w2_den, promotion=256):
+    def _map_sf6(k, s, E, rows, cols, promotion):
+        """6-bit codes of a scale tensor [E, rows, cols / 16]: [E * rows / 128 atoms][cols / 64 chunks][4 rows of 128
+        codes (96 bytes)]; a stage's box is its 16 rows"""
+        chunks = cols // 64
+        n = E * (rows // 128) * chunks * 4
+        assert s.dtype == torch.uint8 and s.is_contiguous() and s.numel() == n * 96 and s.data_ptr() % 32 == 0, (s.shape, n)
+        return _tensor_map(_U6, s.data_ptr(), (128, n), (96,), (128, k.weight_k // 64 * 4), _SW[0], promotion)
+
+    @staticmethod
+    def _maps(k, w13, s13, w2, s2, w2_amax, w2_den, promotion=256, sf6=(False, False)):
         H, I, E = k.H, k.I, w13.shape[0]
         if not k.nvfp4:
             return Weights._maps_mx8(k, w13, s13, w2, s2, promotion)
@@ -342,10 +363,16 @@ class Weights:
             m_w2 = _tensor_map(_FP4, _dense(w2, (E, H, I // 2)), (I, E * H), (I // 2,), (wk, k.block_n),
                                _SW[wk // 2], promotion)
             # their block scales [row block][K chunk][128 words]
-            m_s13 = _tensor_map(_U32, _dense(s13, (E, 2 * I, H // 16)), (128, H // 64, E * 2 * I // 128),
-                                (512, H // 64 * 512), (128, wk // 64, 1), _SW[0], promotion)
-            m_s2 = _tensor_map(_U32, _dense(s2, (E, H, I // 16)), (128, I // 64, E * H // 128),
-                               (512, I // 64 * 512), (128, wk // 64, 1), _SW[0], promotion)
+            if sf6[0]:
+                m_s13 = Weights._map_sf6(k, s13, E, 2 * I, H, promotion)
+            else:
+                m_s13 = _tensor_map(_U32, _dense(s13, (E, 2 * I, H // 16)), (128, H // 64, E * 2 * I // 128),
+                                    (512, H // 64 * 512), (128, wk // 64, 1), _SW[0], promotion)
+            if sf6[1]:
+                m_s2 = Weights._map_sf6(k, s2, E, H, I, promotion)
+            else:
+                m_s2 = _tensor_map(_U32, _dense(s2, (E, H, I // 16)), (128, I // 64, E * H // 128),
+                                   (512, I // 64 * 512), (128, wk // 64, 1), _SW[0], promotion)
         return m_w13, m_s13, m_w2, m_s2
 
     @staticmethod

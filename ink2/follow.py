@@ -146,7 +146,7 @@ class Follow:
         self.stat = np.zeros(5)
         self.rng = np.random.default_rng(0)
         # scratch for one expert of every tensor shape, allocated now: a swap must not be able to fail half way
-        self.tmp = {}
+        self.tmp, self.tmp2, self.sf6_bad = {}, {}, None
         for l in layers:
             hot = ex0[l].hot
             if not hot.n:
@@ -154,6 +154,10 @@ class Follow:
             for n in _WEIGHTS:
                 t = getattr(hot, n)[0]
                 self.tmp.setdefault((t.dtype, tuple(t.shape)), torch.empty_like(t))
+                if n.endswith("weight_scale") and hot.sf6[n.split("_")[0]]:      # 6-bit scale codes: a second scratch
+                    self.tmp2.setdefault((t.dtype, tuple(t.shape)), torch.empty_like(t))
+                    if self.sf6_bad is None:
+                        self.sf6_bad = torch.zeros(1, dtype=torch.int32, device=t.device)
         self.acc.zero_()
         if self.accb is not None:
             self.accb.zero_()
@@ -182,8 +186,19 @@ class Follow:
         j = c - H
         try:
             for name in _WEIGHTS:
-                h = getattr(hot, name)[s]
                 g_host = cold._host[name][j]
+                proj = name.split("_")[0]
+                if name.endswith("weight_scale") and hot.sf6[proj]:
+                    # 6-bit scale codes in GPU memory (ink2/sf6.py), bytes in Grace memory: the same three moves, the
+                    # two that touch the codes as the unpack and the pack kernel
+                    key = (g_host.dtype, tuple(g_host.shape))
+                    tmp, tmp2, code = self.tmp[key], self.tmp2[key], getattr(hot, f"{proj}_scale6")[s]
+                    tmp.copy_(g_host, non_blocking=True)    # Grace -> scratch
+                    hot._sf6_k.unpack(tmp2, code)           # GPU memory (codes) -> bytes
+                    g_host.copy_(tmp2, non_blocking=True)   # -> Grace
+                    hot._sf6_k.pack(code, tmp, self.sf6_bad)  # scratch -> GPU memory (codes)
+                    continue
+                h = getattr(hot, name)[s]
                 tmp = self.tmp[(h.dtype, tuple(h.shape))]
                 tmp.copy_(g_host, non_blocking=True)        # Grace -> scratch (copy engine, registered memory)
                 g_host.copy_(h, non_blocking=True)          # GPU memory -> Grace
@@ -192,6 +207,8 @@ class Follow:
                 for name in ("w13_weight_amax", "w2_weight_amax"):
                     a, b = getattr(hot, name), getattr(cold, name)
                     t = a[s].clone(); a[s].copy_(b[j]); b[j].copy_(t)
+                    if hot.sf6[name.split("_")[0]]:         # the megakernel path's amax of the expert now in slot s
+                        getattr(hot, name.split("_")[0] + "_amax6")[s].copy_(a[s] * 256.0)
             for t in (moe.gate.weight.data, moe.gate.bias.data, moe._count_acc, getattr(moe, "_count_band", None)):
                 if t is not None:
                     x = t[s].clone(); t[s].copy_(t[c]); t[c].copy_(x)   # python-int indexing: kernels only, no sync
@@ -347,6 +364,9 @@ class Follow:
                 if gain > 0.0:
                     cands.append((gain * self.nbytes[i], i, int(s), c))
         cands.sort(reverse=True)
+        if self.ticks % LOG_TICKS == 0 and self.sf6_bad is not None and int(self.sf6_bad):
+            self.dead = True        # (cannot happen: every scale of a coded layer was checked at load)
+            raise RuntimeError("INK2_FOLLOW: a swapped-in expert has a block scale outside the 6-bit code range")
         if self.ticks % LOG_TICKS == 0 and self.stat[3] > 0:
             r, cn, cb, st, rb = self.stat
             more = ""

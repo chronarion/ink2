@@ -72,8 +72,9 @@ def kernel(device, nvfp4=True):
         import time
         t0 = time.time()
         mm = megamoe()
+        from ink2 import sf6 as _sf6
         k = mm.Kernel(device, block_m=16, max_tiles=256, max_tokens=MAX_TOKENS, build_dir=BUILD,
-                      fmt="nvfp4" if nvfp4 else "mxfp8")
+                      fmt="nvfp4" if nvfp4 else "mxfp8", extra=mm.SF6_BUILD if (nvfp4 and _sf6.ENABLE) else ())
         _STATE[key] = k
         _LOG(f"{k.fmt} megakernel loaded on {torch.cuda.get_device_name(device)} ({device}) in {time.time() - t0:.1f} s: "
              f"{k.smem} B shared memory, {k.threads} threads per CTA, {k.sms} CTAs, lane of {LANE} clusters")
@@ -129,12 +130,13 @@ class LayerMega:
         self.k = kernel(device, self.nvfp4)
 
         def tensors(part):
-            t = (part.w13_weight.view(torch.uint8), part.w13_weight_scale.view(torch.uint8),
-                 part.w2_weight.view(torch.uint8), part.w2_weight_scale.view(torch.uint8))
-            return t + ((part.w2_weight_amax, part.w2_weight_outer_scale_denominator) if self.nvfp4 else (None, None))
+            # (a part with 6-bit scale codes, ink2/sf6.py: the codes, and the amax that goes with them)
+            t = (part.w13_weight.view(torch.uint8), part.mega_scale_tensor("w13"),
+                 part.w2_weight.view(torch.uint8), part.mega_scale_tensor("w2"))
+            return t + (part.mega_scales("w2") if self.nvfp4 else (None, None))
 
         hw = tensors(host) if (host is not None and host.n > 0) else None
-        self.w = mm.Weights(self.k, *tensors(hot), host=hw)
+        self.w = mm.Weights(self.k, *tensors(hot), host=hw, sf6=(hot.sf6["w13"], hot.sf6["w2"]))
 
     def launch(self, y, tokens, extra=None, extra_done=None):
         lay, ws = buffers(y.device, self.nvfp4)

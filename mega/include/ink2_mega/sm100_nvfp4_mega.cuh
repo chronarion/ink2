@@ -135,6 +135,28 @@ struct MegaArgs {
 enum class BlockPhase : uint32_t { None = 0, Linear1 = 1, Linear2 = 2 };
 
 constexpr uint32_t kMegaSteal = 1;
+// Bits 1, 2 (builds with INK2_MEGA_SF6): the block scales of the GPU part's gate / up weights (bit 1) or of its down
+// weights (bit 2) are stored as 6-bit codes, code = scale byte - 64 (every scale byte of the tensor lies in 72..127:
+// e4m3 exponent fields 9..15), 16 codes in 12 bytes, in the order of the 512 scale bytes of each (128-row atom, 64
+// inputs): [atom][K chunk][4 rows of 128 codes = 96 bytes]. A tensor map of the 6-bit type loads a stage's 16 rows and
+// leaves 4 free bytes after every 12 in shared memory; the scale copy's 6-bit form widens each code to a byte in
+// tensor memory. A code read as e4m3 is the scale times 2^-8 (exponent field - 8, still a normal number), so every
+// product and every sum of the expert comes out times 2^-8, exactly; the engine passes that part's weight amax times
+// 2^8, which puts the factor back in the row's output scale (a power of two: the same rounding). The host part's
+// scales stay bytes.
+constexpr uint32_t kMegaSF6L1 = 2, kMegaSF6L2 = 4;
+#ifdef INK2_MEGA_SF6
+#ifdef INK2_MEGA_NARROW_WEIGHTS
+#error "INK2_MEGA_SF6: the coded scale load takes a whole stage (not with INK2_MEGA_NARROW_WEIGHTS)"
+#endif
+#ifndef INK2_MEGA_SF6_TX
+#define INK2_MEGA_SF6_TX 1536      // bytes one CTA's coded scale load of a stage counts on the barrier (16 rows of 96)
+#endif
+// The scale copy with the 6-bit unpack, both CTAs (cute::SM100_UTCCP_4x32dp128bit_2cta with .b8x16.b6x16_p32)
+__device__ __forceinline__ void utccp6_2cta(const uint64_t& src_desc, const uint32_t& tmem_col) {
+    asm volatile("tcgen05.cp.cta_group::2.32x128b.warpx4.b8x16.b6x16_p32 [%0], %1;" :: "r"(tmem_col), "l"(src_desc));
+}
+#endif
 
 struct alignas(16) TaskInfo {
     BlockPhase block_phase;
@@ -808,6 +830,14 @@ sm100_nvfp4_mega_impl(void* y,
                                       : (is_host ? &tensor_map_l2_weights_host : &tensor_map_l2_weights);
             const auto* map_s = is_l1 ? (is_host ? &tensor_map_l1_weights_sf_host : &tensor_map_l1_weights_sf)
                                       : (is_host ? &tensor_map_l2_weights_sf_host : &tensor_map_l2_weights_sf);
+#ifdef INK2_MEGA_SF6
+            // 6-bit scale codes of this part's weights: rows of 128 codes, four per (128-row atom, 64 inputs)
+            const bool sf6 = not is_host and (args.flags & (is_l1 ? kMegaSF6L1 : kMegaSF6L2)) != 0;
+            const uint32_t sf6_row0 = (n_idx / 128) * (task_info.shape_k / 64) * 4;
+            const uint32_t sf_tx = sf6 ? static_cast<uint32_t>(INK2_MEGA_SF6_TX) : kRoutedSFBBytes * kNumRoutedTilesPerStage;
+#else
+            constexpr uint32_t sf_tx = kRoutedSFBBytes * kNumRoutedTilesPerStage;
+#endif
 
             for (uint32_t k_block_idx = 0; k_block_idx < num_k_blocks; advance_pipeline(k_block_idx)) {
                 // Wait consumer release
@@ -834,6 +864,12 @@ sm100_nvfp4_mega_impl(void* y,
                                 map_w, &shared_storage.full_barriers[stage_idx],
                                 reinterpret_cast<routed_dtype_t*>(b_dst), k_idx, n_idx, 2);
                         }
+#ifdef INK2_MEGA_SF6
+                        if (sf6) {
+                            cute::SM100_TMA_2SM_LOAD_2D::copy(
+                                map_s, full, hint, shared_storage.smem_sfb[stage_idx], 0, sf6_row0 + (k_idx / 64) * 4);
+                        } else
+#endif
                         cute::SM100_TMA_2SM_LOAD_3D::copy(
                             map_s, full, hint, shared_storage.smem_sfb[stage_idx], 0, k_idx / 64, sf_row_block);
                     }
@@ -858,7 +894,7 @@ sm100_nvfp4_mega_impl(void* y,
 #endif
                     if (is_leader_cta) {
                         shared_storage.full_barriers[stage_idx].arrive_and_expect_tx(
-                            (kRoutedBBytes + kRoutedSFBBytes) * 2 * kNumRoutedTilesPerStage);
+                            (kRoutedBBytes * kNumRoutedTilesPerStage + sf_tx) * 2);
                     } else {
                         shared_storage.full_barriers[stage_idx].arrive(0u);
                     }
@@ -902,6 +938,10 @@ sm100_nvfp4_mega_impl(void* y,
             TaskInfo task_info;
             while (queue.get_next_task(task_info)) {
                 const auto num_k_blocks = task_info.shape_k / ROUTED_STAGE_K;
+#ifdef INK2_MEGA_SF6
+                const bool sf6 = task_info.is_host == 0 and
+                    (args.flags & (task_info.block_phase == BlockPhase::Linear1 ? kMegaSF6L1 : kMegaSF6L2)) != 0;
+#endif
 
                 // Dynamic update of UMMA N based on effective M
                 mma::sm100::update_instr_desc_with_umma_n(instr_desc, task_info.get_umma_aligned_valid_m());
@@ -952,6 +992,11 @@ sm100_nvfp4_mega_impl(void* y,
                                     }
                                     mma::sm100::replace_smem_desc_addr(sf_desc,
                                         shared_storage.smem_sfb[stage_idx] + (k + j) * SF_BLOCK_N);
+#ifdef INK2_MEGA_SF6
+                                    if (sf6)
+                                        utccp6_2cta(sf_desc, kTmemStartColOfSFB + j * (SF_BLOCK_N / 32));
+                                    else
+#endif
                                     cute_utccp_t::copy(sf_desc, kTmemStartColOfSFB + j * (SF_BLOCK_N / 32));
                                 }
                             }

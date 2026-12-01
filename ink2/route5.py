@@ -266,7 +266,7 @@ def route5_mega(x, gate, hot, tail, band, is_padding, lay, write_x=True, count_b
     box = peer[0] if peer is not None else None
 
     def bounds(part):
-        amax, den = part.scales("w13")
+        amax, den = part.mega_scales("w13")      # (6-bit scale codes, ink2/sf6.py: the amax that goes with them)
         lo = int(part.start)
         return _Part(wamax=_ptr(amax), wden=_ptr(den), lo=lo, hi=lo + int(part.n), mc=0, unused=0)
 
