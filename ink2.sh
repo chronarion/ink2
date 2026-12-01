@@ -2,10 +2,14 @@
 # ink2: Inkling 2 Small on one DGX Station GB300 (vLLM's Inkling 2 model; routed experts split between GPU memory and
 # Grace memory, ink2/split.py).
 #   ink2.sh up | down | status | logs
-#   PROFILE=fast ink2.sh up: also the RTX PRO 6000 (3-bit copies of the warm experts), GPTQ NVFP4 layers 40-47 and a
-#   larger hot set, from FAST_DIR (the "fast" folder of huggingface.co/chronarion/Inkling-2-Small-ink2)
-#   BAND4=1 ink2.sh up (standard profile, needs the RTX PRO 6000): the next most used experts of every layer also go to
-#   the RTX as their official bytes and are computed there with the GB300's numerics (ink2/band4.py, rtx4/)
+#   PROFILE=gb300 (default): the official weights on the GB300 alone
+#   PROFILE=rtx: the same, and the next most used experts of every layer also go to the RTX PRO 6000 as their official
+#     bytes and are computed there with the GB300's numerics (ink2/band4.py, rtx4/); DSpark drafting
+#   PROFILE=rtx-fast: the RTX PRO 6000 holds 3-bit copies of the warm experts; GPTQ NVFP4 layers 40-47 and a larger
+#     hot set, from FAST_DIR (the "fast" folder of huggingface.co/chronarion/Inkling-2-Small-ink2); DSpark drafting
+#   PROFILE=long-rtx-fast: rtx-fast with a KV cache of 2M tokens (16 requests of 128K each), paid for with experts
+#     in GPU memory
+#   The names of 1.4 still work: PROFILE=standard (gb300), BAND4=1 (rtx), PROFILE=fast (rtx-fast).
 #   ENTRY / ENTRY_ARGS (development): another entrypoint wrapping vllm, e.g. ENTRY=/nsys/bin/nsys
 #   ENTRY_ARGS="profile ... -o /prof/run vllm" with DOCKER_EXTRA mounting /opt/nvidia/nsight-systems at /nsys
 set -euo pipefail
@@ -16,11 +20,31 @@ IMG=${IMG:-vllm/vllm-openai:inkling-2-small-arm64}
 MODEL=${MODEL:-$(ls -d /data/hf/hub/models--thinkingmachines--Inkling-2-Small/snapshots/*/ 2>/dev/null | head -1)}
 GB=${GB:-GPU-73779fc7-ce41-b87b-5239-16e36ce490fe}
 RTX=${RTX:-GPU-84b21d5a-e28c-3068-93f1-5ca038d90ded}
-PROFILE=${PROFILE:-standard}
+# The profile's name -> the script's own switches: PROFILE (standard | fast), BAND4, KV_STREAMS. PROFILE_NAME is what
+# the logs say.
+PROFILE_ASKED=${PROFILE:-}
+case "${PROFILE:-}:${BAND4:-0}" in :1) PROFILE_ASKED="BAND4=1" ;; standard:1) PROFILE_ASKED="standard BAND4=1" ;; esac
+case "${PROFILE:-}" in
+  ""|standard)   if [ "${BAND4:-0}" = 1 ]; then PROFILE_NAME=rtx; else PROFILE_NAME=gb300; fi ;;
+  gb300)         if [ "${BAND4:-0}" = 1 ]; then echo "PROFILE=gb300 does not use the RTX; the profile with BAND4=1 is PROFILE=rtx"; exit 2; fi
+                 PROFILE_NAME=gb300 ;;
+  rtx)           PROFILE_NAME=rtx ;;
+  fast|rtx-fast) PROFILE_NAME=rtx-fast ;;
+  long-rtx-fast) PROFILE_NAME=long-rtx-fast ;;
+  *) echo "PROFILE is gb300 (default), rtx, rtx-fast or long-rtx-fast"; exit 2 ;;
+esac
+case $PROFILE_NAME in
+  gb300)         PROFILE=standard; BAND4=0 ;;
+  rtx)           PROFILE=standard; BAND4=1 ;;
+  rtx-fast)      if [ "${BAND4:-0}" = 1 ]; then echo "BAND4=1 belongs to PROFILE=rtx (rtx-fast has its own RTX band)"; exit 2; fi; PROFILE=fast ;;
+  long-rtx-fast) if [ "${BAND4:-0}" = 1 ]; then echo "BAND4=1 belongs to PROFILE=rtx (rtx-fast has its own RTX band)"; exit 2; fi; PROFILE=fast
+                 # 2.06 requests of 1M tokens = 2,160,066 tokens: 16 requests of 128K each need 2,129,920
+                 KV_STREAMS=${KV_STREAMS:-2.06} ;;
+esac
 if [ "$PROFILE" = fast ]; then
   FAST_DIR=${FAST_DIR:-$(ls -d /data/hf/hub/models--chronarion--Inkling-2-Small-ink2/snapshots/*/fast 2>/dev/null | head -1)}
   if [ ! -d "${FAST_DIR:-}/band" ] || [ ! -d "$FAST_DIR/gptq40" ] || [ ! -f "$FAST_DIR/placement.json" ]; then
-    echo "PROFILE=fast needs FAST_DIR with band/, gptq40/ and placement.json (got '${FAST_DIR:-}'; see README)"; exit 2
+    echo "PROFILE=$PROFILE_NAME needs FAST_DIR with band/, gptq40/ and placement.json (got '${FAST_DIR:-}'; see README)"; exit 2
   fi
   FAST_DIR=$(cd "$FAST_DIR" && pwd)
   DOCKER_EXTRA="${DOCKER_EXTRA:-} -v $FAST_DIR:$FAST_DIR:ro"
@@ -36,9 +60,9 @@ if [ "$PROFILE" = fast ]; then
   # with one draft, 2-16 requests, the two rules are the same): not the default.
   SPEC=${SPEC-'{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic","num_speculative_tokens_per_batch_size":[[1,1,3],[2,16,1],[17,32,0]]}'}
   if [ -n "$SPEC" ]; then FAST_PLACEMENT=placement-dspark.json; else FAST_PLACEMENT=placement.json; fi
-  export INK2_PLACEMENT=${INK2_PLACEMENT:-$FAST_DIR/$FAST_PLACEMENT}
-elif [ "$PROFILE" != standard ]; then
-  echo "PROFILE is standard (default) or fast"; exit 2
+  # with drafting the placement is picked by the free GPU memory (place_pick below; the files in placement/ keep
+  # fewer experts in GPU memory and the band as it is, for a larger KV cache)
+  if [ -z "$SPEC" ]; then export INK2_PLACEMENT=${INK2_PLACEMENT:-$FAST_DIR/$FAST_PLACEMENT}; fi
 fi
 # BAND4=1 (standard profile): the exact RTX band. The official weights stay as they are: the experts in GPU memory and
 # the KV cache do not change; the next most used experts of every layer (placement "warm" counts, tools/mkplace4.py)
@@ -55,7 +79,6 @@ fi
 # costs next to a row read from Grace memory (ink2/follow.py); 0 keeps the band's experts where they are (quick cells,
 # 11-28: +2.6 / +4.3 / +4.7% at 1 / 8 / 16 requests with it). INK2_BAND_MIN_T=2: one-row calls skip the RTX.
 if [ "${BAND4:-0}" = 1 ]; then
-  if [ "$PROFILE" != standard ]; then echo "BAND4=1 is for the standard profile (the fast profile has its own RTX band)"; exit 2; fi
   SPEC=${SPEC-'{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic","num_speculative_tokens_per_batch_size":[[1,1,3],[2,16,1],[17,32,0]]}'}
   case "${BAND4_RULE:-all}" in nv|all) ;; *) echo "BAND4_RULE is all (default: every layer) or nv (NVFP4 layers only)"; exit 2 ;; esac
   if [ "${1:-}" = up ] && command -v nvidia-smi >/dev/null 2>&1; then
@@ -136,12 +159,11 @@ export INK2_STAGE_GB=${INK2_STAGE_GB:-$STAGE_DEF}
 # 16,384-token chunks on a DGX Station GB300 (12-01) and the free memory nvidia-smi reports now, so a machine with
 # less free memory gets a smaller expert set, not a smaller KV cache. The placements differ only in where an expert's
 # bytes lie: the outputs are the same. INK2_PLACEMENT=<file> skips the rule; `up` checks the result either way.
-# place_pick FIXED8 FIXED16 PEAK8 PEAK16 BLOCK_MiB DRAFT_BLOCKS "GiB:file ..." (largest first; the last is the fallback)
+# place_pick FIXED8 FIXED16 PEAK8 PEAK16 BLOCK_MiB DRAFT_BLOCKS "GiB:file ..." (largest first; the last if none fits)
 place_pick() {
-  local f8=$1 f16=$2 p8=$3 p16=$4 blk=$5 db=$6 list=$7 mem last
-  last=${list##* }; last=${last#*:}
+  local f8=$1 f16=$2 p8=$3 p16=$4 blk=$5 db=$6 list=$7 mem
   mem=$(nvidia-smi --query-gpu=memory.free,memory.total --format=csv,noheader,nounits -i "$GB" 2>/dev/null | head -1 | tr -d ' ' || true)
-  case "$mem" in [0-9]*,[0-9]*) ;; *) echo "$last"; return 0 ;; esac
+  case "$mem" in [0-9]*,[0-9]*) ;; *) mem=255857,256703 ;; esac    # no answer: an idle DGX Station GB300's numbers
   awk -v free="${mem%,*}" -v total="${mem#*,}" -v util="$GPU_MEM_UTIL" -v bt="$MAXBT" -v len="$MAXLEN" \
       -v f8="$f8" -v f16="$f16" -v p8="$p8" -v p16="$p16" -v blk="$blk" -v db="$db" -v ks="${KV_STREAMS:-1.06}" \
       -v sg="$INK2_STAGE_GB" -v sd="$STAGE_DEF" -v list="$list" 'BEGIN {
@@ -157,11 +179,14 @@ place_pick() {
     for (i = 1; i <= k; i++) { split(a[i], q, ":"); if (allow - fixed - q[1] - 0.3 >= need || i == k) { print q[2]; exit } }
   }'
 }
-if [ -z "${INK2_PLACEMENT:-}" ] && [ "$PROFILE" = standard ]; then
-  if [ "${BAND4:-0}" = 1 ]; then
-    INK2_PLACEMENT=/ink2engine/placement/$(place_pick 29.50 35.90 3.12 5.73 2.25 16 "171.8:band4-all-92-count172-dspark.json 163.9:band4-all-92-count164-dspark.json 153.8:band4-all-86-dspark.json")
+PL=/ink2engine/placement
+if [ -z "${INK2_PLACEMENT:-}" ]; then
+  if [ "$PROFILE" = fast ]; then
+    INK2_PLACEMENT=$(place_pick 26.19 33.26 3.18 6.34 2.25 16 "156.4:$FAST_DIR/$FAST_PLACEMENT 137.5:$PL/fast-dspark-count137.json 124.7:$PL/fast-dspark-count124.json")
+  elif [ "${BAND4:-0}" = 1 ]; then
+    INK2_PLACEMENT=$(place_pick 29.50 35.90 3.12 5.73 2.25 16 "171.6:$PL/band4-all-92-count172-dspark.json 163.9:$PL/band4-all-92-count164-dspark.json 153.8:$PL/band4-all-86-dspark.json 134.0:$PL/band4-all-92-count134-dspark.json 122.0:$PL/band4-all-92-count122-dspark.json")
   else
-    INK2_PLACEMENT=/ink2engine/placement/$(place_pick 22.70 27.67 2.62 5.23 2.00 13 "183.9:gen-count184-s16.json 175.8:gen-count176-s16.json 166.1:gen-count167-s64.json 158.9:gen-count159-s64.json 153.8:gen-count154-s64.json")
+    INK2_PLACEMENT=$(place_pick 22.70 27.67 2.62 5.23 2.00 13 "183.9:$PL/gen-count184-s16.json 175.8:$PL/gen-count176-s16.json 166.1:$PL/gen-count167-s64.json 158.9:$PL/gen-count159-s64.json 153.8:$PL/gen-count154-s64.json 149.9:$PL/gen-count150-s16.json 138.6:$PL/gen-count138-s16.json")
   fi
 fi
 export INK2_PLACEMENT
@@ -243,7 +268,8 @@ kv_check() {    # after a start: the cache's size against KV_STREAMS requests of
 up() {
   down
   mkdir -p $STATE/vllm $STATE/triton $STATE/flashinfer
-  log "starting: profile $PROFILE${SPEC:+ + speculative decoding}, port $PORT, max model length $MAXLEN, placement ${INK2_PLACEMENT:-none (INK2_HOT ${INK2_HOT:-192})}"
+  if [ -n "$PROFILE_ASKED" ] && [ "$PROFILE_ASKED" != "$PROFILE_NAME" ]; then log "profile: $PROFILE_ASKED is $PROFILE_NAME (the 1.4 names still work)"; fi
+  log "starting: profile $PROFILE_NAME${SPEC:+ + speculative decoding}, port $PORT, max model length $MAXLEN, placement ${INK2_PLACEMENT:-none (INK2_HOT ${INK2_HOT:-192})}"
   # every INK2_* variable of this shell goes into the container (below): all of them on one line, so a leftover one shows
   log "INK2 variables: $(env | grep "^INK2_[A-Z0-9_]*=" | sort | tr '\n' ' ')"
   docker run -d --name $NAME --restart no $GPUS --ipc host --network host \
