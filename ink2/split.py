@@ -339,7 +339,7 @@ class SplitExperts(nn.Module):
             else:
                 # INK2_BAND_PEER: the RTX's persistent kernel can take this layer's band calls (ink2/peer.py)
                 from ink2 import peer as _peer
-                if _peer.ENABLE:
+                if _peer.ENABLE and (self.nvfp4 or _peer.MXFP8 or not _band0.OFFICIAL):
                     from ink2 import band4 as _b4
                     _peer.register(self.band, (_b4 if _band0.OFFICIAL else _band0).peer_backend(), dev, _BAND_MIN_T,
                                    min(self._mega_rows(), getattr(self.band, "max_tokens", _BAND_MAX)))

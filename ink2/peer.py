@@ -24,6 +24,8 @@ experts with GPU memory, ink2/band4.py; a layer whose call still takes the chain
 A launch serves the layers of one kind: the 3-bit band (one kind), or one format of the exact band (NVFP4 or MXFP8:
 their kernels use the GPU differently). When a forward comes to a layer of another kind, or to a band call that takes
 the chain of launches, the running kernel is told to leave first; the next kind is launched when its first call comes.
+The official checkpoint's exact band has both: layers 0-39 NVFP4, layers 40-47 MXFP8, so a decode step runs two
+kernels one after the other (INK2_BAND_PEER_MXFP8=0 keeps the MXFP8 layers on the chain of launches).
 
 Waits: the kernel's waits inside a call and the megakernel's wait for the done word are bounded and end in an error,
 never in a silent stall. Without a call for INK2_BAND_PEER_IDLE_S the kernel leaves by itself; a graph replay never
@@ -37,6 +39,7 @@ every attention call and runs that call from Python): a graph must end with ever
 lives across the pieces cannot be. The outputs are the same bits either way.
 
   INK2_BAND_PEER (0)             1: on (needs INK2_MEGA=1; layers the megakernel does not serve keep the chain)
+  INK2_BAND_PEER_MXFP8 (1)       0: the exact band's MXFP8 layers keep the chain of launches
   INK2_BAND_PEER_IDLE_S (10)     the kernel leaves after this long without a call
   INK2_BAND_PEER_WAIT_S (10)     bound of the kernel's waits inside a call
   INK2_BAND_PEER_EARLY (1)       1: the routing kernel announces a call's rows as soon as they are in the slot, and
@@ -60,6 +63,7 @@ IDLE_S = float(os.environ.get("INK2_BAND_PEER_IDLE_S", "10"))
 WAIT_S = float(os.environ.get("INK2_BAND_PEER_WAIT_S", "10"))
 PREFETCH = int(os.environ.get("INK2_BAND_PEER_PREFETCH", "0"))
 EARLY = os.environ.get("INK2_BAND_PEER_EARLY", "1") == "1"
+MXFP8 = os.environ.get("INK2_BAND_PEER_MXFP8", "1") == "1"
 STATS_S = float(os.environ.get("INK2_BAND_PEER_STATS_S", "0"))
 BOX_LINE = 1024                         # the mailbox's first line in ink2/mega.py's host buffer of done words (128-byte
                                         # lines; the layers' done words are the first ones)
