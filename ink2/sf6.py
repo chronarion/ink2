@@ -1,7 +1,8 @@
 """INK2_SF6=1: the block scales of the NVFP4 experts in GPU memory as 6-bit codes (2.78% of an expert's bytes).
 
-An NVFP4 expert stores a scale byte (e4m3) per 16 weights: 1/9 of its bytes. Every such byte of the official
-checkpoint lies in 80..127 (exponent fields 10..15, no zero, no subnormal, no negative scale), so a byte b fits six bits
+An NVFP4 expert stores a scale byte (e4m3) per 16 weights: 1/9 of its bytes. Of the official checkpoint's 30.6
+billion such bytes (layers 0-39, all 384 experts) all but five lie in 72..126 (exponent fields 9..15; no zero, no
+subnormal, no negative scale; the five are in two experts of layer 10's gate / up tensor), so a byte b fits six bits
 as b - 64. The megakernel (mega/include/ink2_mega/sm100_nvfp4_mega.cuh, built with -DINK2_MEGA_SF6) loads the codes
 with a tensor map of the 6-bit type and the scale copy's 6-bit form widens them in tensor memory; a code read as e4m3
 is the scale times 2^-8, so the expert's sums come out times 2^-8 exactly, and the amax handed to the megakernel's

@@ -502,6 +502,7 @@ class SplitExperts(nn.Module):
                     c1 = min(c0 + 16, self.H)
                     plain[c0:c1].copy_(transform(loaded[self.perm[c0:c1]].to(dev, non_blocking=False)))
                 self.hot.uncode(proj, plain)
+                torch.cuda.empty_cache()            # (the codes' block goes back to the device)
                 if self.mega is not None:           # its tensor maps were built over the codes
                     from ink2 import mega as _mega
                     self.mega = _mega.LayerMega(self.hot, self.tail if self.W else self.cold, dev)
