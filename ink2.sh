@@ -159,7 +159,7 @@ if [ -z "${INK2_PLACEMENT:-}" ]; then
   if [ "$PROFILE" = fast ]; then
     INK2_PLACEMENT=$(place_pick 26.19 33.26 3.18 6.34 2.25 16 "156.4:$FAST_DIR/$FAST_PLACEMENT 137.5:$PL/fast-dspark-count137.json 124.7:$PL/fast-dspark-count124.json")
   elif [ "${BAND4:-0}" = 1 ]; then
-    INK2_PLACEMENT=$(place_pick 29.50 35.90 3.12 5.73 2.25 16 "171.8:$PL/band4-all-92-count172-dspark.json 163.9:$PL/band4-all-92-count164-dspark.json 153.8:$PL/band4-all-86-dspark.json 134.0:$PL/band4-all-92-count134-dspark.json 121.7:$PL/band4-all-92-count122-dspark.json")
+    INK2_PLACEMENT=$(place_pick 29.50 35.90 3.12 5.73 2.25 16 "171.6:$PL/band4-all-92-count172-dspark.json 163.9:$PL/band4-all-92-count164-dspark.json 153.8:$PL/band4-all-86-dspark.json 134.0:$PL/band4-all-92-count134-dspark.json 122.0:$PL/band4-all-92-count122-dspark.json")
   else
     INK2_PLACEMENT=$(place_pick 22.70 27.67 2.62 5.23 2.00 13 "183.9:$PL/gen-count184-s16.json 175.8:$PL/gen-count176-s16.json 166.1:$PL/gen-count167-s64.json 158.9:$PL/gen-count159-s64.json 153.8:$PL/gen-count154-s64.json 149.9:$PL/gen-count150-s16.json 138.6:$PL/gen-count138-s16.json")
   fi

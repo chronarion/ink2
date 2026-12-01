@@ -6,6 +6,8 @@ Blocks keep the number of distinct hot counts small: vLLM's route kernel compile
    python3 mkplace.py COUNTS.json HBM_GiB OUT.json [STEP=64]
    LAYOUT=native (default: NVFP4 layers 0-39, MXFP8 layers 40-47, as the official checkpoint) | nvfp4 | mxfp8
    (the bytes per expert of every layer, e.g. when an INK2_EXPERT_OVERRIDE serves layers 40-47 as NVFP4)
+   MX_SAME=OTHER.json: layers 40-47 as in OTHER, whatever the budget (with mkplace4.py's MX_SAME: every BAND4 placement
+   of a release then computes the same MXFP8 experts on the RTX, so they all give the same outputs)
    MX_MIN=OTHER.json: layers 40-47 keep at least OTHER's experts in GPU memory (for BAND4=1, where an MXFP8 expert
    that moves to the RTX is summed in another order: a new placement then moves none there, see mkplace4.py MX_KEEP)
 
@@ -34,7 +36,15 @@ if os.environ.get("MX_MIN"):          # layers 40-47 keep at least this placemen
     for l in range(40, L):
         hot[l] = int(M[str(l)]) // step * step
         used += b[l] * hot[l]
+SAME = os.environ.get("MX_SAME")      # layers 40-47 exactly as in this placement
+if SAME:
+    M = json.load(open(SAME))["hot"]
+    for l in range(40, L):
+        hot[l] = int(M[str(l)])
+        used += b[l] * hot[l]
 for v, l, s in sorted(blocks, key=lambda t: -t[0]):
+    if SAME and l >= 40:
+        continue
     if hot[l] == s and used + b[l] * step <= budget:
         hot[l] += step
         used += b[l] * step

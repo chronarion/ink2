@@ -12,6 +12,8 @@ experts are taken in that order while the RTX budget lasts, each costing its own
 A read saved is worth bytes / C2C rate and costs the same bytes of RTX memory, so the count alone ranks them, whatever
 the format ("all"). "nv" keeps layers 40-47 (MXFP8 in the official checkpoint) off the RTX. At most 256 per layer
 (rtx4/moe4i.cu). STEP rounds every W down to a multiple (the band's routing needs no compile key per W).
+MX_SAME=OTHER.json: layers 40-47 get exactly OTHER's band (BASE built with mkplace.py MX_SAME=OTHER); the budget's rest
+goes to NVFP4 experts.
 MX_KEEP=OTHER.json: in layers 40-47 the band takes only experts that OTHER (an earlier band placement) has on the
 RTX. An MXFP8 expert's sums are rounded in another order on the RTX than on the GB300, so with this (and a BASE built
 with mkplace.py's MX_MIN=OTHER) no MXFP8 expert is computed on the RTX that was not before; NVFP4 experts give the same
@@ -61,8 +63,13 @@ def fill(H, p, budget, rule, step=1):
         K = json.load(open(os.environ["MX_KEEP"]))
         for l in range(40, L):
             top[l] = int(K["hot"][str(l)]) + int(K.get("warm", {}).get(str(l), 0))
-    cand = sorted(((p[l][i], l, i) for l in range(L) for i in range(H[l], top[l]) if rule == "all" or l < 40), key=lambda t: (-t[0], t[1], t[2]))
     W, used = [0] * L, 0.0
+    if os.environ.get("MX_SAME"):     # layers 40-47: the band exactly as in this placement (same base hot counts there)
+        K = json.load(open(os.environ["MX_SAME"]))
+        for l in range(40, L):
+            assert H[l] == int(K["hot"][str(l)]), "MX_SAME: build BASE with mkplace.py MX_SAME too"
+            W[l] = int(K.get("warm", {}).get(str(l), 0)); used += SIZE[l] * W[l]; top[l] = H[l]
+    cand = sorted(((p[l][i], l, i) for l in range(L) for i in range(H[l], top[l]) if rule == "all" or l < 40), key=lambda t: (-t[0], t[1], t[2]))
     for q, l, i in cand:
         if i != H[l] + W[l] or W[l] >= min(NBMAX, E - H[l] - 1):
             continue                                              # a layer's experts are taken in its own order
