@@ -47,19 +47,46 @@ def _peer_include():
     raise RuntimeError("moe4i: peer.cuh not found (it is in the engine's rtx/ directory; INK2_RTX_INC names another place)")
 
 
+def build_key(source, include_dirs, flags):
+    """16 hex digits over the source, the local headers it includes (#include "...", followed through), the flags and
+    the torch build it is compiled against: the name of the build's own directory, so a binary is only ever loaded
+    for the text it was built from (the JIT build itself goes by file times, which a restored tree or a state
+    directory left by another version can get wrong)"""
+    import hashlib
+    import re
+    texts, todo = {}, [("", source)]
+    while todo:
+        name, path = todo.pop()
+        if name in texts:
+            continue
+        with open(path) as f:
+            texts[name] = f.read()
+        for inc in re.findall(r'^[ \t]*#[ \t]*include[ \t]+"([^"]+)"', texts[name], re.M):
+            for d in (os.path.dirname(path), *include_dirs):
+                if os.path.exists(os.path.join(d, inc)):
+                    todo.append((inc, os.path.join(d, inc)))
+                    break
+    h = hashlib.sha256()
+    for name in sorted(texts):
+        h.update(f"{name}\0{texts[name]}\0".encode())
+    h.update(" ".join([*flags, torch.__version__, str(torch.version.cuda)]).encode())
+    return h.hexdigest()[:16]
+
+
 def load(name=None, extra=(), build=None, fast=False):
-    """JIT build of moe4i.cu. fast: True or "fast": -DMOE4I_FAST (one MMA per 64 k, tensor-core fp32 accumulation);
-    "fasti": -DMOE4I_FASTI (one MMA per 64 k from a zero accumulator, integer sums: independent of the batch by
-    construction); False or "exact": the exact build"""
+    """JIT build of moe4i.cu, in a directory of `build` named by build_key(). fast: True or "fast": -DMOE4I_FAST (one
+    MMA per 64 k, tensor-core fp32 accumulation); "fasti": -DMOE4I_FASTI (one MMA per 64 k from a zero accumulator,
+    integer sums: independent of the batch by construction); False or "exact": the exact build"""
     from torch.utils.cpp_extension import load as _load
     flag = {True: "-DMOE4I_FAST", "fast": "-DMOE4I_FAST", "fasti": "-DMOE4I_FASTI"}.get(fast)
     extra = list(extra) + ([flag] if flag and flag not in extra else [])
     name = name or "moe4i" + "".join(f.replace("-D", "_").replace("=", "") for f in extra)
-    extra += os.environ.get("INK2_RTX_CFLAGS", "").split()       # (measurement builds: a build directory of their own)
-    bd = build or os.path.join(HERE, "build", name)
+    extra += os.environ.get("INK2_RTX_CFLAGS", "").split()       # (measurement builds)
+    src, inc = os.path.join(HERE, "moe4i.cu"), _peer_include()
+    bd = os.path.join(build or os.path.join(HERE, "build", name), build_key(src, inc, FLAGS + extra))
     os.makedirs(bd, exist_ok=True)
-    return _load(name=name, sources=[os.path.join(HERE, "moe4i.cu")], build_directory=bd, verbose=False,
-                 extra_cuda_cflags=FLAGS + extra, extra_include_paths=_peer_include())
+    return _load(name=name, sources=[src], build_directory=bd, verbose=False, extra_cuda_cflags=FLAGS + extra,
+                 extra_include_paths=inc)
 
 
 def peer_buffers(m, dev):

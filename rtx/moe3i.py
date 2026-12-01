@@ -24,15 +24,41 @@ FLAGS = ["-O3", "--use_fast_math", "-gencode=arch=compute_120a,code=sm_120a"]
 SHAPES = {"gate": (H, I), "up": (H, I), "down": (I, H)}          # (in, out)
 
 
+def build_key(source, include_dirs, flags):
+    """16 hex digits over the source, the local headers it includes (#include "...", followed through), the flags and
+    the torch build it is compiled against: the name of the build's own directory, so a binary is only ever loaded
+    for the text it was built from (the JIT build itself goes by file times, which a restored tree or a state
+    directory left by another version can get wrong)"""
+    import hashlib
+    import re
+    texts, todo = {}, [("", source)]
+    while todo:
+        name, path = todo.pop()
+        if name in texts:
+            continue
+        with open(path) as f:
+            texts[name] = f.read()
+        for inc in re.findall(r'^[ \t]*#[ \t]*include[ \t]+"([^"]+)"', texts[name], re.M):
+            for d in (os.path.dirname(path), *include_dirs):
+                if os.path.exists(os.path.join(d, inc)):
+                    todo.append((inc, os.path.join(d, inc)))
+                    break
+    h = hashlib.sha256()
+    for name in sorted(texts):
+        h.update(f"{name}\0{texts[name]}\0".encode())
+    h.update(" ".join([*flags, torch.__version__, str(torch.version.cuda)]).encode())
+    return h.hexdigest()[:16]
+
+
 def load(name="moe3i", extra=(), build=None):
-    """JIT build of moe3i.cu. INK2_RTX_CFLAGS: more compiler flags (measurement builds; use a build directory of their
-    own)"""
+    """JIT build of moe3i.cu, in a directory of `build` named by build_key(). INK2_RTX_CFLAGS: more compiler flags
+    (measurement builds)"""
     from torch.utils.cpp_extension import load as _load
     extra = list(extra) + os.environ.get("INK2_RTX_CFLAGS", "").split()
-    bd = build or os.path.join(HERE, "build", name)
+    src = os.path.join(HERE, "moe3i.cu")
+    bd = os.path.join(build or os.path.join(HERE, "build", name), build_key(src, [], FLAGS + extra))
     os.makedirs(bd, exist_ok=True)
-    return _load(name=name, sources=[os.path.join(HERE, "moe3i.cu")], build_directory=bd, verbose=False,
-                 extra_cuda_cflags=FLAGS + list(extra))
+    return _load(name=name, sources=[src], build_directory=bd, verbose=False, extra_cuda_cflags=FLAGS + extra)
 
 
 def peer_buffers(m, dev):
