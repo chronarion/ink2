@@ -165,7 +165,9 @@ says so if it is below what was asked.
 
 `KV_BITS=8` (8-bit keys and values, see [How it works](#how-it-works)) halves the memory a token takes, so a large
 cache costs far fewer experts: `long-rtx-fast` with `KV_BITS=8` keeps 9,824 experts in GPU memory, more than
-`rtx-fast` with 16 bits, and {LONGKV} tokens of KV cache. {LONGSPEED}
+`rtx-fast` with 16 bits, and 2.38M tokens of KV cache. In lil-bench's cells (30 s each, run the same day) it is as
+fast as `rtx-fast` with 16 bits (285 / 932 / 1,329 tokens per second for 1 / 8 / 16 requests against 269 / 940 /
+1,348) and runs the cell `rtx-fast` cannot, 16 requests at 128K tokens: 954 tokens per second.
 
 ## How it works
 
@@ -298,8 +300,12 @@ cache costs far fewer experts: `long-rtx-fast` with `KV_BITS=8` keeps 9,824 expe
   numbers, bit for bit (prompt log-probabilities, greedy texts, greedy continuations of prompts up to 159K tokens and
   the KL test's logits). The placement rule counts the smaller cache, and the memory it frees goes to experts: `gb300`
   keeps 10,464 experts in GPU memory instead of 9,680, `rtx` 9,968 instead of 8,960 and `rtx-fast` 11,296 instead of
-  9,376. {SPEED}. A larger `KV_STREAMS` gives the memory to context instead: with `gb300`'s 16-bit expert set
-  (`INK2_PLACEMENT=placement/gen-count182-s16.json`) the cache holds 1.97M tokens instead of 1.13M. What it costs: the
+  9,376. In lil-bench's cells (30 s each, run the same day) `gb300` then generates 163 / 627 / 863 tokens per second for
+  1 / 8 / 16 requests instead of 162 / 586 / 748, and 150 / 500 at 128K tokens of context instead of 143 / 456, with
+  room for 1.22M tokens instead of 1.14M; `rtx` and `rtx-fast` gain less (about the same at an empty context, up to 6%
+  at 128K tokens, 17% for `rtx` on unrelated conversations with 16 requests), and all three read prompts 2-9% faster. A
+  larger `KV_STREAMS` gives the memory to context instead: with `gb300`'s 16-bit expert set
+  (`INK2_PLACEMENT=placement/gen-count182-s16.json`) the cache holds 1.97M tokens instead of 1.14M. What it costs: the
   KL divergence of the next-token distributions from the 8-bit release stays within 0.0014 of the 16-bit cache's (see
   [Output quality](#output-quality)); the needle check finds all 7 needles in `gb300` (prompts of 129K, 513K and 996K
   tokens), as with 16 bits. `KV_BITS=16`, the default, keeps the keys and values as the model computes them; the
