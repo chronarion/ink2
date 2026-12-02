@@ -236,7 +236,7 @@ export INK2_MEGA_MXFP8=${INK2_MEGA_MXFP8:-1}
 # bytes (layer 10's gate / up tensor of the official checkpoint). 0: scale bytes everywhere.
 export INK2_SF6=${INK2_SF6:-$INK2_MEGA}
 # KV_BITS=8|16: the attention's keys and values in the KV cache in 8 bits (ink2/kv8.py: int8 codes with a power-of-two
-# scale per 32 values, 2.06 bytes per value with the scales: 0.516 of the 16-bit bytes per token) or in 16 bits (bf16,
+# scale per 32 values, 8.25 bits per value with the scales: 0.516 of the 16-bit bytes per token) or in 16 bits (bf16,
 # as the image stores them). With 8 bits decode steps read the keys and values through a widening kernel
 # (ink2/kv8attn.py: the image's attention on the dequantized values, bit for bit), prompt chunks through a bf16 copy of
 # the pages they attend to (ink2/kv8prompt.py); the placement rule below counts the smaller KV blocks and the copy's

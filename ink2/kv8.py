@@ -19,9 +19,12 @@ Pieces:
     padded page, so vLLM sizes the cache from the true bytes per token;
   - the store: the attention prologue's K / V store (ops/sconv.py `_kv_conv_tile`) recompiled from its own source with
     a quantizing store for uint8 caches; the drafter's writes go through `store_rows`;
-  - readers: INK2_KV8_READ=shim (development): every attention call dequantizes the pages it reads into a bf16
-    scratch and runs the image's kernels on it (prompt chunks: FA4; decode steps: the image's verify kernel; slow,
-    and decode needs piecewise CUDA graphs: the gather is dynamic).
+  - readers: INK2_KV8_READ=kernel (default; int8_32 only): decode, verify and draft steps through ink2/kv8attn.py (the
+    image's attention kernel with a loader that widens the codes in shared memory: bit for bit the image's kernel on
+    the dequantized values), prompt chunks through ink2/kv8prompt.py (the pages a chunk reads widened into a bf16
+    scratch, then the image's FA4 call on it); INK2_KV8_READ=shim (development; any scheme): decode steps dequantize
+    the pages they read into a bf16 scratch and run the image's verify kernel on it (slow; needs piecewise CUDA
+    graphs: the gather is dynamic), prompt chunks as above, the drafter's pages stay bf16.
 """
 import dataclasses
 import inspect
@@ -229,7 +232,7 @@ def _patch_prologue_store() -> None:
         raise RuntimeError("ink2.kv8: the attention prologue was compiled before the store patch")
 
 
-# ---- the shim reader (development) ------------------------------------------------------------------------------------
+# ---- readers: the prompt path (both modes), the shim decode reader (development) -------------------------------------
 def _gather(kv_cache, block_table, seq_lens):
     """the pages the requests' first seq_lens tokens sit on -> (bf16 scratch [P, H, N, C] view, remapped table)"""
     N = kv_cache.shape[2]
@@ -291,7 +294,7 @@ def _install_shim(decode=True):
 
 
 def _install_kernels():
-    """decode / draft-verify attention: the 8-bit kernel (ink2/kv8attn.py); prompt chunks: the shim (for now)"""
+    """decode / verify / draft attention: the 8-bit kernel (ink2/kv8attn.py); prompt chunks: ink2/kv8prompt.py"""
     from vllm.models.inkling2.ops import attention as OA
     from ink2 import kv8attn
     if SCHEME != "int8_32":
