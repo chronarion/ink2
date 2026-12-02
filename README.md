@@ -1,6 +1,6 @@
 # ink2: Inkling 2 Small on a DGX Station GB300
 
-> **Early release, likely buggy.** This is the seventh public version. It has been tested (see
+> **Early release, likely buggy.** This is the eighth public version. It has been tested (see
 > [Output quality](#output-quality)), but not under real traffic for long, and it runs a few patches on top of a
 > vLLM preview image. Please report problems as issues.
 
@@ -236,9 +236,11 @@ says so if it is below what was asked.
   kernel's preparation, such as loading the first part of its weights, overlaps them. The outputs are unchanged bit
   for bit.
 - **8-bit attention input projection (`rtx-fast`).** The attention's input projection, the largest weight matrix
-  of each layer (140 MB in 16 bits), is converted to 8 bits (FP8) when the model loads and computed with cuBLAS. Each
-  token reads half the bytes, the 3.3 GB saved go to the KV cache, and the next-token distributions move by about
-  0.0002 in KL divergence (within the measurement's noise, see [Output quality](#output-quality)).
+  of each layer (140 MB in 16 bits), is converted to 8 bits (FP8) when the model loads and computed with cuBLAS,
+  with cuBLAS's own algorithm for each call size (a choice by timing would differ from one start-up cache to the
+  next, and with it the numbers). Each token reads half the bytes, the 3.3 GB saved go to the KV cache, and the
+  next-token distributions move by about 0.0002 in KL divergence (within the measurement's noise, see
+  [Output quality](#output-quality)).
 - **Short-convolution state only where it is read again.** Inkling 2 runs a short convolution (4 tokens wide) on four
   streams in every layer. vLLM's preview keeps its inputs like attention keys and values, one 32 KB slot per token and
   layer, and reserves room for a whole prompt chunk per request in all 48 layers. But a convolution only ever looks
@@ -309,6 +311,8 @@ Checks run on this release (each profile; `gb300` / `rtx` / `rtx-fast`):
 - tool calls 2/2, with thinking on and off, in all three;
 - the new placements against the previous release's: prompt log-probabilities (8,511 positions) and greedy texts (12
   prompts) identical in `gb300` and `rtx-fast`, and `long-rtx-fast`'s greedy texts identical to `rtx-fast`'s;
+- `rtx-fast` started from two different state directories: greedy texts (12 prompts), prompt log-probabilities
+  (8,511 positions) and the answer to a 513K-token needle identical, token for token;
 - answers independent of request order: one stream 96/96 / 96/96 / 93/96, four streams 184/192 / 183/192 / 172/192
   (see [Limitations](#limitations));
 - short prompts answered beside 8 decoding requests (`bench/short_mixed_check.py`): 23/24 / 24/24 / 23/23 (in `gb300`
@@ -332,13 +336,14 @@ same mean log-likelihood.
   batch. A greedy answer at a near-tie can then change (the request-order check with four streams: 172/192, the
   `gb300` 184/192). The 3-bit copies also shift a few near-ties for good: one of the check's 24 short
   prompts (a countdown from 30 after a short preamble) always gets an answer the check does not accept.
-- In `rtx-fast` and `long-rtx-fast` the 8-bit attention input projection runs through cuBLAS, and FlashInfer picks
-  cuBLAS's algorithm for each size by timing it at the first start, keeping the choice in the state directory.
-  Different algorithms add in a different order, so two machines, or one machine with a fresh state directory, can
-  give slightly different numbers and, at a near-tie, a different greedy answer; the accuracy is the same either way.
-  (In a 513K-token needle the model's first word is a near three-way tie between the passphrase, an explanation and a
-  refusal; `long-rtx-fast` refused twice there in one check.) `INK2_QKVR_FP8=0` uses the 16-bit projection instead, at
-  a smaller KV cache; fixing the choice is planned.
+- After a very long prompt `long-rtx-fast` and `rtx-fast` can give different answers. On short prompts the two match
+  bit for bit (12 greedy texts, the log-probabilities of an 8,511-token prompt). After a 513K-token prompt their
+  next-token log-probabilities differ slightly, and in `long-rtx-fast` they also change while the set of experts in
+  GPU memory follows the text (`INK2_FOLLOW=0` keeps them fixed; in `rtx-fast` they stayed the same in every run). A
+  prompt resumed from a cached prefix is read in other chunks than a new one, which moves them by about as much.
+  This matters at near-ties only: in a 513K-token needle the model's first word is a near three-way tie between the
+  passphrase, an explanation that ends with it, and a refusal, and which one comes out can change with any of the
+  above.
 - `rtx`, `rtx-fast` and `long-rtx-fast` draft tokens with DSpark (see How it works). While it is on, vLLM refuses
   requests that set `min_p` or `logit_bias`; `SPEC=` turns it off (in `rtx-fast` it then keeps about 580 more experts in
   GPU memory instead).
@@ -449,6 +454,7 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `INK2_STAGE_MIN` | 2048 | prompt chunks of at least this many tokens use the staging buffer |
 | `INK2_PDL` | 1 | small kernels let the next kernel start early (0: off; the outputs are the same either way) |
 | `INK2_QKVR_FP8` | `rtx-fast`: 1, others: 0 | the attention's input projection in 8 bits (FP8), converted at load |
+| `INK2_QKVR_TACTIC` | default | which cuBLAS algorithm the 8-bit projection runs. `default`: cuBLAS's own choice for each call size, the same at every start. `tuned`: FlashInfer times the algorithms at the first start and keeps the winners in the state directory; no faster in the benchmark here, and two state directories can then compute slightly different numbers (the algorithms add in different orders) |
 | `INK2_CONVSTATE` | 1 | short-convolution state pages only where they are read again (0: vLLM's page per token) |
 | `INK2_CONVMIX` | `rtx-fast`: 1, others: 0 | 1: the image's fused short convolution + residual mix (two kernels per layer instead of four) |
 | `INK2_DRAFT_FP8` | 0 | 1: the drafter's dense layers in 8 bits (1.5 GB more KV cache, slightly fewer drafts accepted) |
