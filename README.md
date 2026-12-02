@@ -450,6 +450,7 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `INK2_MEGA_MXFP8` | 1 | layers 40-47 (8-bit experts) take it too (0: their kernel chain) |
 | `INK2_BAND_PEER` | as `INK2_MEGA` | `rtx-fast` and `rtx`: the RTX's experts as one kernel per decode step (0: launches per layer) |
 | `INK2_BAND_PEER_MXFP8` | 1 | the same for the RTX's 8-bit experts of layers 40-47 (`rtx`) |
+| `INK2_TIE` | ckpt | when two experts' selection values are exactly equal (about ten times in a 500K-token prompt), the one with the lower id in the checkpoint wins, as in the image itself; `position`: the lower position in the placement, as up to 1.5 (a long prompt's result could then depend on where the experts lay) |
 | `INK2_EMBED_HOST` | 1 | the input embedding table (1.73 GiB) lies in Grace memory and is read in place (the same rows bit for bit; a 16,384-token prompt chunk gathers its rows in 0.4 ms); 0 keeps it in GPU memory |
 | `INK2_SF6` | 1 (with `INK2_MEGA=1`) | the block scales of the 4-bit experts in GPU memory as 6-bit codes: an expert takes 2.8% less there, with the same outputs bit for bit (the decode kernel reads the codes as they are; prompt chunks unpack a layer's codes into one shared buffer first); 0: scale bytes |
 | `ALLOC_CONF` | `expandable_segments:True` | PyTorch's allocator options for the server (`PYTORCH_CUDA_ALLOC_CONF`): about 1.5 GiB more free GPU memory under load; empty: PyTorch's defaults |
@@ -483,6 +484,7 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `ink2/peer.py`, `rtx/peer.cuh` | the RTX's one-kernel-per-step mode: the mailbox and its protocol |
 | `ink2/stage.py` | prompt staging: the copies and the staged expert step |
 | `ink2/embed.py` | the input embedding table in Grace memory |
+| `ink2/tie.py` | equal selection values go to the lower checkpoint expert id |
 | `ink2/sf6.py`, `mega/sf6.cu` | 6-bit scale codes for the 4-bit experts in GPU memory: the rule, the pack and unpack kernels |
 | `ink2/band4.py`, `rtx4/moe4i.py`, `rtx4/moe4i.cu` | the RTX's kernel for the official 4- and 8-bit experts (`rtx`) |
 | `ink2/pdl.py` | lets three of the image's small kernels start their successor early |
