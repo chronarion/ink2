@@ -25,8 +25,18 @@ first key tile of a CTA loaded ahead of everything else, and no L2 prefetch (not
 
 Shared memory: 2 staging stages (33 KiB each: K and V codes of 128 keys and their exponents) + 2 key and 2 value
 tiles (32 KiB each) + Q (16 KiB), against 3 stages of bf16 K and V + Q in the image's kernel. Global reads are 0.52
-of the image's per key."""
+of the image's per key.
+
+The assembler: the unpack instruction needs PTX ISA 9.1 (ptxas 13.1). Triton's own ptxas knows it, but a serving
+process assembles with the CUDA toolkit's (FlashInfer points Triton at the `ptxas` on PATH), which may be older. This
+kernel is then assembled by Triton's own, and this kernel only (see _assembler); where neither knows the
+instruction, or with INK2_KV8_UNPACK=0, the converters use the fp32 sequence (_CVT32_ASM: the same values from a
+byte permute and an FMA per code, with 4 warps for the values too; long contexts then gain 1.1 to 1.2 times over the
+image's kernel instead of 1.3 to 1.5)."""
+import contextlib
+import functools
 import os
+import sys
 
 import torch
 
@@ -35,12 +45,14 @@ from vllm.models.inkling2.ops import attention as A
 from vllm.triton_utils import gl, gluon, triton
 
 _bw = gl.nvidia.blackwell
+_LOG = lambda m: sys.stderr.write(f"INK2_KV8 {m}\n")
 STAGES8 = int(os.environ.get("INK2_KV8_STAGES8", "2"))          # staging stages (8-bit K, V and exponents of a block)
 STAGES_K = int(os.environ.get("INK2_KV8_STAGES_K", "2"))        # bf16 key tiles
 STAGES_V = int(os.environ.get("INK2_KV8_STAGES_V", "2"))        # bf16 value tiles
 WARPS_K = int(os.environ.get("INK2_KV8_WARPS_K", "4"))          # warps of the key converter
-WARPS_V = int(os.environ.get("INK2_KV8_WARPS_V", "2"))          # warps of the value converter
+WARPS_V = int(os.environ.get("INK2_KV8_WARPS_V", "0"))          # of the value converter (0: 2, fp32 sequence: 4)
 CONV_REGS = int(os.environ.get("INK2_KV8_CONV_REGS", "96"))     # registers per thread of the converters
+UNPACK = os.environ.get("INK2_KV8_UNPACK", "1") != "0"          # 0: the fp32 conversion sequence in any case
 
 
 @gluon.jit
@@ -121,9 +133,10 @@ def _v8_load(kv_desc, e_desc, k8_smem, v8_smem, e_smem, raw_ready, raw_empty, Bl
 # (ue8m0), to two bf16. With s = exponent byte + 6 that is code x 2^e, exactly: for every code and every scale byte
 # below 255 the instruction gives the bf16 that fp32 arithmetic gives, subnormal and overflowing results included
 # (checked on the GPU, all 2^16 inputs). Exponent bytes above 248 (values of 2^121 and more, which no key or value
-# reaches) are not converted correctly. Operands: $0-$3 the 8 bf16 results; $4-$5 the 8 codes; $6-$13 the row's 4
-# exponent bytes (one int32 per value, the same); $14-$21 the byte-permute selector that puts the group's exponent
-# byte into both scale bytes (group x 0x11, the same).
+# reaches) are not converted correctly. The instruction is PTX ISA 9.1 (ptxas 13.1, sm_100a and later `a` targets).
+# Operands: $0-$3 the 8 bf16 results; $4-$5 the 8 codes; $6-$13 the row's 4 exponent bytes (one int32 per value, the
+# same); $14-$21 the byte-permute selector that puts the group's exponent byte into both scale bytes (group x 0x11,
+# the same).
 _CVT_ASM = gl.constexpr("""{
 .reg .b16 s, h<4>;
 .reg .b32 t<3>;
@@ -142,23 +155,38 @@ cvt.rn.scaled::n2::ue8m0.bf16x2.s2f6x2 $2, h2, s;
 cvt.rn.scaled::n2::ue8m0.bf16x2.s2f6x2 $3, h3, s;
 }""")
 _CVT_CON = gl.constexpr(",".join(["=r"] * 4 + ["r"] * 18))
+# The same conversion for assemblers without the unpack (same operands): the codes' bytes (offset by 128) under 2^23
+# give 2^23 + code + 128 as fp32 (byte permutes), one FMA with the exponent's power of two subtracts
+# (2^23 + 128) x 2^e exactly, and the pairs round to bf16 exactly (at most 8 significant bits). Exact for exponent
+# bytes 1 to 231 (values below 2^111).
+_CVT32_ASM = gl.constexpr(
+    "{\n.reg .b32 e, t<2>, b<8>;\n.reg .f32 s, c, f<8>;\n"
+    "prmt.b32 e, $6, $6, $14;\nand.b32 e, e, 255;\nshl.b32 e, e, 23;\nmov.b32 s, e;\nmul.rn.f32 c, s, 0fCB000080;\n"
+    "xor.b32 t0, $4, 0x80808080;\nxor.b32 t1, $5, 0x80808080;\n"
+    + "".join(f"prmt.b32 b{i}, t{i // 4}, 0x4B000000, 0x765{i % 4};\nmov.b32 f{i}, b{i};\n"
+              f"fma.rn.f32 f{i}, f{i}, s, c;\n" for i in range(8))
+    + "".join(f"cvt.rn.bf16x2.f32 ${i}, f{2 * i + 1}, f{2 * i};\n" for i in range(4)) + "}")
 
 
 @gluon.jit
-def _v8_widen(raw_smem, dst_smem, ew, gsel, L: gl.constexpr):
+def _v8_widen(raw_smem, dst_smem, ew, gsel, L: gl.constexpr, UNPACK: gl.constexpr):
     """int8 rows [R, D] in staging -> bf16 rows (code x 2^e per 32 values) in the MMA tile; ew: each row's 4 exponent
     bytes as one int32 ([R]), gsel: each column's group selector (group x 0x11, [D]); L gives each thread 8
     consecutive values of a row"""
     raw = raw_smem.load(L)
     e2, _ = gl.broadcast(ew[:, None], raw)
     g2, _ = gl.broadcast(gsel[None, :], raw)
-    x = gl.inline_asm_elementwise(_CVT_ASM, _CVT_CON, [raw, e2, g2], dtype=gl.bfloat16, is_pure=True, pack=8)
+    if UNPACK:
+        x = gl.inline_asm_elementwise(_CVT_ASM, _CVT_CON, [raw, e2, g2], dtype=gl.bfloat16, is_pure=True, pack=8)
+    else:
+        x = gl.inline_asm_elementwise(_CVT32_ASM, _CVT_CON, [raw, e2, g2], dtype=gl.bfloat16, is_pure=True, pack=8)
     dst_smem.store(x)
 
 
 @gluon.jit
 def _v8_convert(x8_smem, e_smem, x_smem, raw_ready, raw_empty, x_ready, x_empty, num_iters, PAGE: gl.constexpr,
-                BLOCK_N: gl.constexpr, D: gl.constexpr, STAGES8: gl.constexpr, SX: gl.constexpr, WHICH: gl.constexpr):
+                BLOCK_N: gl.constexpr, D: gl.constexpr, STAGES8: gl.constexpr, SX: gl.constexpr, WHICH: gl.constexpr,
+                UNPACK: gl.constexpr):
     """a converter partition: the keys (WHICH 0) or the values (WHICH 1) of every block, staging (8-bit codes and
     the pages' exponent words) -> bf16 tile; the staging stage is free again when both partitions have read it"""
     NW: gl.constexpr = gl.num_warps()
@@ -178,7 +206,8 @@ def _v8_convert(x8_smem, e_smem, x_smem, raw_ready, raw_empty, x_ready, x_empty,
         _bw.mbarrier.wait(x_empty.index(i % SX), (i // SX & 1) ^ 1)
         for t in gl.static_range(NP):
             ew = e_rows.index((s8 * NP + t) * 2 + WHICH).load(gl.SliceLayout(1, L))
-            _v8_widen(x8_smem.index(s8).slice(t * SUB, SUB), x_smem.index(i % SX).slice(t * SUB, SUB), ew, gsel, L)
+            _v8_widen(x8_smem.index(s8).slice(t * SUB, SUB), x_smem.index(i % SX).slice(t * SUB, SUB), ew, gsel, L,
+                      UNPACK)
         _bw.fence_async_shared()
         _bw.mbarrier.arrive(x_ready.index(i % SX), count=1)
         _bw.mbarrier.arrive(raw_empty.index(s8), count=1)
@@ -243,7 +272,7 @@ def _rel_verify8_kernel(
     PAGE: gl.constexpr, IS_LOCAL: gl.constexpr, BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr,
     FA_BLOCK: gl.constexpr, STAGES8: gl.constexpr, SK: gl.constexpr, SV: gl.constexpr, FUSE_GATE: gl.constexpr,
     DRAFT: gl.constexpr, WINDOW: gl.constexpr, WARPS_K: gl.constexpr, WARPS_V: gl.constexpr,
-    CONV_REGS: gl.constexpr,
+    CONV_REGS: gl.constexpr, UNPACK: gl.constexpr,
 ):
     """one split of one request and KV head over the 8-bit cache (see the module docstring); the per-split setup is
     the image's `_rel_verify_kernel`'s"""
@@ -336,13 +365,61 @@ def _rel_verify8_kernel(
             (_v8_mma, (q_smem, k_smem, v_smem, s_tmem, o_tmem, k_ready, k_empty, v_ready, v_empty, s_ready, p_ready,
                        o_done, o_final, q_ready, num_iters, BLOCK_M, BLOCK_N, SK, SV)),
             (_v8_convert, (k8_smem, e_smem, k_smem, raw_ready, raw_empty, k_ready, k_empty, num_iters, PAGE, BLOCK_N,
-                           D, STAGES8, SK, 0)),
+                           D, STAGES8, SK, 0, UNPACK)),
             (_v8_convert, (v8_smem, e_smem, v_smem, raw_ready, raw_empty, v_ready, v_empty, num_iters, PAGE, BLOCK_N,
-                           D, STAGES8, SV, 1)),
+                           D, STAGES8, SV, 1, UNPACK)),
         ],
         [1, 1, WARPS_K, WARPS_V],
         [24, 24, CONV_REGS, CONV_REGS],
     )
+
+
+_UNPACK_PTXAS = (13, 1)        # the first ptxas release with PTX ISA 9.1
+_OWN_PTXAS = os.path.join(os.path.dirname(triton.__file__), "backends", "nvidia", "bin", "ptxas-blackwell")
+_ASSEMBLER = {}                # device -> _assembler(its architecture)
+
+
+@contextlib.contextmanager
+def _ptxas(path):
+    """inside, Triton assembles Blackwell kernels with `path` (None: no change): set in Triton's knob object, not in
+    the environment. Only a compilation reads it, so wrapping every launch costs a dictionary write"""
+    if path is None:
+        yield
+        return
+    d = triton.knobs.nvidia.__dict__
+    old = d.get("ptxas_blackwell", d)
+    d["ptxas_blackwell"] = path
+    try:
+        yield
+    finally:
+        if old is d:
+            del d["ptxas_blackwell"]
+        else:
+            d["ptxas_blackwell"] = old
+
+
+@functools.cache
+def _assembler(arch):
+    """-> (the converters use the packed unpack, the ptxas this kernel is assembled with) for a GPU architecture
+    (103 = sm_103a): the process's assembler if it knows the instruction, else Triton's own; (False, None), the fp32
+    sequence with the process's assembler, if neither does"""
+    if not UNPACK:
+        return False, None
+    from triton.backends.nvidia.compiler import get_ptxas, get_ptxas_version
+    get_ptxas_version(arch)        # Triton caches it for its cache keys: they keep naming the process's assembler
+    cur = get_ptxas(arch)
+    for tool in (cur, triton.knobs.NvidiaTool.from_path(_OWN_PTXAS)):
+        if tool is not None and tuple(int(x) for x in tool.version.split(".")[:2]) >= _UNPACK_PTXAS:
+            with _ptxas(tool.path):
+                scoped = get_ptxas(arch).path == tool.path
+            if scoped:
+                if tool.path != cur.path:
+                    _LOG(f"decode kernel: assembled by Triton's own ptxas {tool.version} (the process's ptxas "
+                         f"{cur.version} does not know the packed unpack)")
+                return True, tool.path
+    _LOG(f"decode kernel: no ptxas 13.1 or later (the process's is {cur.version}): the converters use the fp32 "
+         f"sequence, long-context decoding is slower")
+    return False, None
 
 
 def decode_attention8(q, key_cache, value_cache, out, rel_gate_sinks, block_table, cache_seqlens, cu_seqlens_q,
@@ -387,15 +464,22 @@ def decode_attention8(q, key_cache, value_cache, out, rel_gate_sinks, block_tabl
     eblock = [2, min(page, A._FA4_BLOCK_N)]
     e_desc = gluon.nvidia.hopper.TensorDescriptor.from_tensor(
         e_tab, eblock, gl.NVMMASharedLayout(swizzle_byte_width=0, element_bitwidth=32, rank=2))
-    _rel_verify8_kernel[grid](
-        q, kv_desc, e_desc, rel_logits, block_table, cache_seqlens, cu_seqlens_q, o_part, lse_part, gate, sinks, out,
-        softmax_scale, q.stride(0), rel_logits.stride(0), block_table.stride(0), gate.stride(0), sinks.stride(0),
-        page_bytes // row, C, e_rows, e_row0, num_splits, num_tokens,
-        H=num_heads, HKV=num_kv_heads, D=head_dim, REL=extent, REL_PAD=extent + 2 * A._FA4_BLOCK_N, PAGE=page,
-        IS_LOCAL=window > 0, BLOCK_M=A._VERIFY_BLOCK_M, BLOCK_N=A._FA4_BLOCK_N, FA_BLOCK=A._FA4_BLOCK_N,
-        STAGES8=STAGES8, SK=STAGES_K, SV=STAGES_V, FUSE_GATE=fuse_gate, DRAFT=draft, WINDOW=window,
-        WARPS_K=WARPS_K, WARPS_V=WARPS_V, CONV_REGS=CONV_REGS, num_warps=4, launch_pdl=True,
-    )
+    asm = _ASSEMBLER.get(q.device)
+    if asm is None:
+        major, minor = torch.cuda.get_device_capability(q.device)
+        asm = _ASSEMBLER[q.device] = _assembler(10 * major + minor)
+    unpack, ptxas = asm
+    with _ptxas(ptxas):
+        _rel_verify8_kernel[grid](
+            q, kv_desc, e_desc, rel_logits, block_table, cache_seqlens, cu_seqlens_q, o_part, lse_part, gate, sinks,
+            out, softmax_scale, q.stride(0), rel_logits.stride(0), block_table.stride(0), gate.stride(0),
+            sinks.stride(0), page_bytes // row, C, e_rows, e_row0, num_splits, num_tokens,
+            H=num_heads, HKV=num_kv_heads, D=head_dim, REL=extent, REL_PAD=extent + 2 * A._FA4_BLOCK_N, PAGE=page,
+            IS_LOCAL=window > 0, BLOCK_M=A._VERIFY_BLOCK_M, BLOCK_N=A._FA4_BLOCK_N, FA_BLOCK=A._FA4_BLOCK_N,
+            STAGES8=STAGES8, SK=STAGES_K, SV=STAGES_V, FUSE_GATE=fuse_gate, DRAFT=draft, WINDOW=window,
+            WARPS_K=WARPS_K, WARPS_V=WARPS_V or (2 if unpack else 4), CONV_REGS=CONV_REGS, UNPACK=unpack,
+            num_warps=4, launch_pdl=True,
+        )
     if fuse_gate:
         out[num_actual_tokens:].zero_()
         return
