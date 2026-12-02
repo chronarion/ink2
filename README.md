@@ -5,9 +5,25 @@
 > vLLM preview image. Please report problems as issues.
 
 A server for Thinking Machines' [Inkling 2 Small](https://huggingface.co/thinkingmachines/Inkling-2-Small) that speaks
-the OpenAI API and runs on one DGX Station GB300. It uses vLLM's own Inkling 2 code. The model is about 390 GB as
-published and the GB300 has 252 GB of memory, so the experts the model uses most stay in GPU memory and the rest are
-spread over the rest of the machine. There are four profiles (`PROFILE=...`):
+the OpenAI API and runs on one DGX Station GB300, built around a custom MoE megakernel.
+
+Inkling 2 Small is a mixture-of-experts model: each of its 48 MoE layers has 384 experts, of which every token uses
+8. As published it is about 390 GB and the GB300 has 252 GB of memory, so the experts the model uses most stay in GPU
+memory, the next ones can run on the station's second GPU (the RTX PRO 6000), and the rest stay in the Grace CPU's
+memory, where the GPU reads them in place over NVLink-C2C.
+
+**The megakernel.** For every generated token, each MoE layer runs as one launch of a custom megakernel, our own
+version of DeepGEMM's mega-MoE kernel (DeepSeek's GPU matrix library) rebuilt for this split. Most of the GB300's
+processors work through the experts in GPU memory while a few are set aside to read the Grace-resident ones at the
+link's full speed, and the RTX's share is added the moment it arrives. Before, a chain of kernels waited on each other
+and the slow memory held up the fast one. The megakernel computes exactly what the model's own kernels compute: the
+outputs are the same bit for bit (prompt log-probabilities, greedy texts and the KL-divergence test's logits are
+identical with it on and off). With a new routing kernel and one kernel per step on the RTX, it made 1.4 generate
+10-25% faster than 1.3 at 1-16 requests. [How it works](#how-it-works) has the details.
+
+Around it is vLLM's own Inkling 2 code: prompts are read in 16,384-token chunks while the next layer's experts are
+copied into GPU memory ahead of time (about 19,600-27,300 tokens per second), and the set of experts kept in GPU
+memory follows the text being written. There are four profiles (`PROFILE=...`):
 
 - **`rtx-fast`** (the default): the fastest weights, about 250 / 900 / 1,290 tokens per second for 1 / 8 / 16
   requests. The next most used experts run on the station's second GPU, the RTX PRO 6000, as 3-bit copies, and the
@@ -25,13 +41,8 @@ spread over the rest of the machine. There are four profiles (`PROFILE=...`):
 - **`gb300`**: the official NVFP4 weights, unchanged, on the GB300 alone. About 136 tokens per second for one
   request, 530 in total for 8 and 700 for 16. It needs nothing but the model itself.
 
-In all of them the least used experts stay in the Grace CPU's memory, where the GPU reads them in place, and prompts
-are read at about 19,600-27,300 tokens per second. While serving, the set of experts kept in GPU memory follows the
-text being written. Since 1.4, each MoE layer of a generated token runs as one custom megakernel, our own version
-of DeepGEMM's mega-MoE kernel (DeepSeek's GPU matrix library): in one launch it computes the experts in GPU memory,
-reads the Grace-resident ones in place and adds the RTX's share, with the same outputs bit for bit as before (see
-[How it works](#how-it-works)). The names of 1.4 are still accepted: `PROFILE=standard` is
-`gb300`, `BAND4=1` is `rtx`, `PROFILE=fast` is `rtx-fast`.
+All four use the megakernel. The names of 1.4 are still accepted: `PROFILE=standard` is `gb300`, `BAND4=1` is `rtx`,
+`PROFILE=fast` is `rtx-fast`.
 
 ## Requirements
 
