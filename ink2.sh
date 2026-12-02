@@ -73,8 +73,8 @@ case $PROFILE_NAME in
                  KV_STREAMS=${KV_STREAMS:-2.06} ;;
 esac
 # SPEC=on: the profile's own drafting. rtx, rtx-fast and long-rtx-fast draft by default; gb300 only when asked, with 2
-# drafts for 1-4 requests and none above (12-02: one request about 25% faster, 8-16 requests 10-13% slower, the draft
-# model's memory taken from the experts in GPU memory by the placement rule below)
+# drafts for 1-4 requests and none above (12-02, full lil-bench: one request 27-33% faster, 8-16 requests 8-15% slower,
+# prompts 3% slower; the draft model's memory is taken from the experts in GPU memory by the placement rule below)
 if [ "${SPEC:-}" = on ]; then
   if [ "$PROFILE_NAME" = gb300 ]; then
     SPEC='{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic","num_speculative_tokens_per_batch_size":[[1,4,2],[5,32,0]]}'
