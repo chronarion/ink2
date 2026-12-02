@@ -41,8 +41,7 @@ memory follows the text being written. There are four profiles (`PROFILE=...`):
 - **`gb300`**: the official NVFP4 weights, unchanged, on the GB300 alone. About 136 tokens per second for one
   request, 530 in total for 8 and 700 for 16. It needs nothing but the model itself.
 
-All four use the megakernel. The names of 1.4 are still accepted: `PROFILE=standard` is `gb300`, `BAND4=1` is `rtx`,
-`PROFILE=fast` is `rtx-fast`.
+The names of 1.4 are still accepted: `PROFILE=standard` is `gb300`, `BAND4=1` is `rtx`, `PROFILE=fast` is `rtx-fast`.
 
 ## Requirements
 
