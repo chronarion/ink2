@@ -210,14 +210,15 @@ says so if it is below what was asked.
   and none from 17. The RTX computes the extra rows of a checking step at almost no extra cost, so drafting pays:
   about +60% for one request and +17% for eight in `rtx-fast`. `gb300` does not draft: there the extra rows each read
   more experts from Grace memory and cost as much as they gain.
-- **The expert set follows the text.** While serving, routing counts are kept for every expert (at no extra cost). Every 8 steps an expert that the current text uses a lot can replace a little-used one in
-  GPU memory (up to 16 per 8 steps in `gb300`, 4 in the other profiles), but only if it is likely to pay
-  back the copy, judged with error margins on two time scales and with the general-purpose counts as a prior. The most
-  generally useful experts are never replaced, and every swap is scored afterwards: swaps that do not pay make further
-  swaps rarer. In `rtx-fast`, the RTX's experts stay where they are; swaps happen between GPU memory and Grace memory.
-  In `rtx` an expert can also trade places between GPU memory and the RTX: its official bytes are copied to a spare
-  slot on the RTX first, and the swap takes effect between two steps, so no step sees a half-moved expert (thousands
-  of random swaps leave every output unchanged).
+- **The expert set follows the text.** While serving, routing counts are kept for every expert (at no extra cost).
+  Every 8 steps an expert that the current text uses a lot can replace a little-used one in GPU memory (up to 16 per 8
+  steps in `gb300`, 4 in the other profiles), but only if it is likely to pay back the copy, judged with error margins
+  on two time scales and with the general-purpose counts as a prior. The most generally useful experts are never
+  replaced, and every swap is scored afterwards: swaps that do not pay make further swaps rarer. In `rtx-fast`, the
+  RTX's experts stay where they are; swaps happen between GPU memory and Grace memory. In `rtx` an expert can also
+  trade places between GPU memory and the RTX: its official bytes are copied to a spare slot on the RTX first, and the
+  swap takes effect between two steps, so no step sees a half-moved expert (thousands of random swaps leave every
+  output unchanged).
 - **One sum, one rounding.** Each token's 8 expert outputs are added in fp32 in a fixed order and rounded once,
   whichever place holds an expert, so moving experts between GPU and Grace memory never changes the output. The RTX's
   kernel splits each expert's work across many warps and adds their partial sums as 64-bit integers (fixed point),
