@@ -108,5 +108,9 @@ run_case("full, chunk of 3000 at 9000", False, [3000], [12000])
 run_case("full, two requests", False, [1000, 2000], [6000, 2000])
 run_case("full, pieces: chunk of 3000 at 40000 (scratch 16384)", False, [3000], [43000], exact=False)
 run_case("full, pieces: two requests over the scratch", False, [700, 900], [30000, 26000], exact=False)
+run_case("full, request by request: two requests that fit the scratch alone, not together", False, [700, 900],
+         [10000, 9000], exact=False)
+run_case("window, request by request: 20 requests whose windows exceed the scratch together", True, [64] * 20,
+         [5000 + 37 * i for i in range(20)], exact=False)
 print("PASS" if ok else "FAIL")
 sys.exit(0 if ok else 1)
