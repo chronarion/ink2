@@ -337,6 +337,13 @@ same mean log-likelihood.
   batch. A greedy answer at a near-tie can then change (the request-order check with four streams: 172/192, the
   `gb300` 184/192). The 3-bit copies also shift a few near-ties for good: one of the check's 24 short
   prompts (a countdown from 30 after a short preamble) always gets an answer the check does not accept.
+- In `rtx-fast` and `long-rtx-fast` the 8-bit attention input projection runs through cuBLAS, and FlashInfer picks
+  cuBLAS's algorithm for each size by timing it at the first start, keeping the choice in the state directory.
+  Different algorithms add in a different order, so two machines, or one machine with a fresh state directory, can
+  give slightly different numbers and, at a near-tie, a different greedy answer; the accuracy is the same either way.
+  (Asked for the passphrase in a 513K-token needle, the model's first word is close to a three-way tie between the
+  passphrase, an explanation and a refusal, and `long-rtx-fast` refused twice in its check after 1.5 while `rtx-fast`
+  answered.) `INK2_QKVR_FP8=0` uses the 16-bit projection instead, at a smaller KV cache; fixing the choice is planned.
 - `rtx`, `rtx-fast` and `long-rtx-fast` draft tokens with DSpark (see How it works). While it is on, vLLM refuses
   requests that set `min_p` or `logit_bias`; `SPEC=` turns it off (in `rtx-fast` it then keeps about 580 more experts in
   GPU memory instead).
