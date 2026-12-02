@@ -10,6 +10,7 @@
 #   PROFILE=long-rtx-fast: rtx-fast with a KV cache of 2M tokens (16 requests of 128K each), paid for with
 #     experts in GPU memory (slower: 31 GiB fewer of them stay there)
 #   The names of 1.4 still work: PROFILE=standard (gb300), BAND4=1 (rtx), PROFILE=fast (rtx-fast).
+#   KV_BITS=8 (any profile; default 16): the KV cache's keys and values in 8 bits, the memory freed goes to experts
 #   ENTRY / ENTRY_ARGS (development): another entrypoint wrapping vllm, e.g. ENTRY=/nsys/bin/nsys
 #   ENTRY_ARGS="profile ... -o /prof/run vllm" with DOCKER_EXTRA mounting /opt/nvidia/nsight-systems at /nsys
 set -euo pipefail
