@@ -210,6 +210,13 @@ says so if it is below what was asked.
   and none from 17. The RTX computes the extra rows of a checking step at almost no extra cost, so drafting pays:
   about +60% for one request and +17% for eight in `rtx-fast`. `gb300` does not draft: there the extra rows each read
   more experts from Grace memory and cost as much as they gain.
+- **Checking only the drafts that are likely to count (`rtx-fast`, one request, optional).** Every checked draft
+  costs a row of the step, but its row only yields a token if all the drafts before it were accepted. The draft
+  model knows how sure it is, so with `INK2_DRAFT_CUT=1` it proposes up to 5 tokens for one request and the step
+  checks only the first few whose chance of being reached is high enough; the others get no row. The decision never
+  looks at the token it is about, only at how sure the draft model was, so the text keeps the full model's own
+  probabilities. It is a trade: ordinary conversations get about 4% faster, text the draft model finds hard gets
+  1-4% slower (the benchmark's essay prompt), so it is off by default.
 - **The expert set follows the text.** While serving, routing counts are kept for every expert (at no extra cost).
   Every 8 steps an expert that the current text uses a lot can replace a little-used one in GPU memory (up to 16 per 8
   steps in `gb300`, 4 in the other profiles), but only if it is likely to pay back the copy, judged with error margins
@@ -389,7 +396,11 @@ same mean log-likelihood.
   Transformers via Speculative Decoding](https://arxiv.org/abs/2211.17192); Chen et al., [Accelerating Large Language
   Model Decoding with Speculative Sampling](https://arxiv.org/abs/2302.01318); [DSpark: Confidence-Scheduled
   Speculative Decoding with Semi-Autoregressive Generation](https://arxiv.org/abs/2607.05147); draft length per batch
-  size as in TurboSpec (Liu et al., [arXiv:2406.14066](https://arxiv.org/abs/2406.14066)).
+  size as in TurboSpec (Liu et al., [arXiv:2406.14066](https://arxiv.org/abs/2406.14066)). Choosing how many drafts
+  to check from the draft model's own confidence follows SpecDec++ (Huang, Guo & Wang,
+  [arXiv:2405.19715](https://arxiv.org/abs/2405.19715)) and dynamic speculation lookahead (Mamou et al.,
+  [arXiv:2405.04304](https://arxiv.org/abs/2405.04304)); here (`INK2_DRAFT_CUT`) the rule is a fixed formula on
+  the top probability of each draft's distribution and cuts the rows of a step that is already drafted.
 - **8-bit attention projection**: the E4M3 format of Micikevicius et al., [FP8 Formats for Deep
   Learning](https://arxiv.org/abs/2209.05433), computed with cuBLAS through FlashInfer.
 - **The custom DeepGEMM megakernel**: DeepGEMM (DeepSeek,
@@ -431,7 +442,7 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `MAXBT` | 16384 | prompt tokens per step. More reads prompts faster and needs more memory: 16384 with its 3 GB staging buffer takes about 7.5 GiB more than 8192; with `MAXBT=8192` that memory goes to the experts instead (faster at 8-16 requests, prompts read about 30% slower) |
 | `KV_STREAMS` | 1.06 (`long-rtx-fast`: 2.06) | how many requests of `MAXLEN` tokens the KV cache should hold: `up` prints what it holds and says so if that is less (`KV_STRICT=1`: it then stops the server). Below one request vLLM does not start at all |
 | `GPU_MEM_UTIL` | 0.98 (`gb300` at `MAXBT` above 8192 with `ALLOC_CONF=`: 0.975) | share of GPU memory vLLM may use (it keeps its own margin for peaks on top of what it measures at the start) |
-| `SPEC` | `rtx-fast` and `rtx`: DSpark (3 / 1 / 0 drafts for 1 / 2-16 / 17+ requests); `gb300`: off | vLLM `--speculative-config` JSON; empty turns drafting off |
+| `SPEC` | `rtx-fast` and `rtx`: DSpark (3 / 1 / 0 drafts for 1 / 2-16 / 17+ requests; `rtx-fast` with `INK2_DRAFT_CUT=1`: up to 5 / 1 / 0); `gb300`: off | vLLM `--speculative-config` JSON; empty turns drafting off |
 | `EXTRA_ARGS` | | more `vllm serve` arguments |
 | `INK2_PLACEMENT` | the largest of the profile's files that leaves the KV cache `KV_STREAMS` requests of `MAXLEN` tokens, by the GPU's free memory at the start. On an idle DGX Station GB300: `gb300` `placement/gen-count182-s16.json`, `rtx` `placement/band4-all-92-count168-dspark.json` (with `MAXBT=8192` the 189 and 172 GiB files), `rtx-fast` `placement-dspark.json` in `FAST_DIR`, `long-rtx-fast` `placement/fast-dspark-count129.json` | which experts stay in GPU memory and on the RTX (JSON: per layer the experts most used first, how many stay in GPU memory and how many go to the RTX). The files differ only in where an expert's bytes lie. Setting it skips the rule |
 | `INK2_BAND` | (fast: `band/` in `FAST_DIR`) | the RTX's 3-bit expert files |
@@ -462,6 +473,10 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `INK2_CONVSTATE` | 1 | short-convolution state pages only where they are read again (0: vLLM's page per token) |
 | `INK2_CONVMIX` | `rtx-fast`: 1, others: 0 | 1: the image's fused short convolution + residual mix (two kernels per layer instead of four) |
 | `INK2_DRAFT_FP8` | 0 | 1: the drafter's dense layers in 8 bits (1.5 GB more KV cache, slightly fewer drafts accepted) |
+| `INK2_DRAFT_CUT` | 0 | 1 (`rtx-fast`): at one request the server drafts up to `INK2_DRAFT_CUT_DRAFTS` (5) tokens and a step checks only the drafts whose rows are likely to yield a token (`INK2_DRAFT_CUT_TAU`, 0.16: the smallest chance worth a row). Ordinary conversations about +4%, the benchmark's essay prompt -1 to -4%; with 4 drafts about even on both |
+| `INK2_DRAFT_TRIM` | 1 | the draft model samples only the positions a step can check (0: all 7; the outputs are the same either way) |
+| `INK2_ATTN_PAR` | `rtx-fast`: 1, others: 0 | 1: in the 8 full-attention layers the key and value projections run beside the query projection in steps of up to 8 rows (0: one after the other; the outputs are the same either way) |
+| `INK2_L2PUMP` | 0 | 1 (experiment): prefetch the next layer's 8-bit attention projection behind the megakernel (about +1.5% at one request; off because kernels of this kind have stalled a server, see `ink2/pump.py`) |
 | `INK2_BAND_EARLY` | 0 | 1 (`rtx-fast`): the RTX stages and rotates a step's rows while the routing kernel runs (about +1-2% at one request) |
 | `INK2_DEBUG` | 0 | 1: checks after every MoE stage outside CUDA graphs (names the stage of a GPU fault) |
 | `INK2_PROF_STEPS` | (off) | `start:stop`: cudaProfilerStart / Stop around those decode steps (development) |
