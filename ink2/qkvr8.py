@@ -29,12 +29,14 @@ from vllm.triton_utils import tl, triton
 
 ENABLE = os.environ.get("INK2_QKVR_FP8", "0") == "1"
 TACTIC = os.environ.get("INK2_QKVR_TACTIC", "default")
-# INK2_ATTN_PAR=1: in the full-attention layers (8 of 48), decode-sized calls run the key and the value projection
-# and their short-convolution tap projections on two side streams beside the query-side projection, instead of one
-# after the other behind it (about 27 us of small kernels per layer that wait for nothing but each other). The same
-# kernels on the same inputs: the same bits. Calls above INK2_ATTN_PAR_MAX rows (32) keep the single chain.
+# INK2_ATTN_PAR=1: in the full-attention layers (8 of 48), small calls run the key and the value projection and
+# their short-convolution tap projections on two side streams beside the query-side projection, instead of one
+# after the other behind it. The same kernels on the same inputs: the same bits. Measured 12-02 at one request:
+# +0.6% steps per second, +1.0% with 64K tokens of context (the three GEMMs share one memory system, so only the
+# small kernels' waits are saved); nothing at 8 and 16 requests, so calls above INK2_ATTN_PAR_MAX rows (8) keep the
+# single chain.
 PAR = os.environ.get("INK2_ATTN_PAR", "0") == "1"
-PAR_MAX = int(os.environ.get("INK2_ATTN_PAR_MAX", "32"))
+PAR_MAX = int(os.environ.get("INK2_ATTN_PAR_MAX", "8"))
 _PAR = {}
 _LOG = lambda m: sys.stderr.write(f"INK2_QKVR_FP8 {m}\n")
 
