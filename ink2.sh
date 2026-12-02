@@ -235,6 +235,15 @@ export INK2_MEGA_MXFP8=${INK2_MEGA_MXFP8:-1}
 # prompts read about 1% slower at the same expert set). A tensor with a scale outside the code range keeps its
 # bytes (layer 10's gate / up tensor of the official checkpoint). 0: scale bytes everywhere.
 export INK2_SF6=${INK2_SF6:-$INK2_MEGA}
+# KV_BITS=8|16: the attention's keys and values in the KV cache in 8 bits (ink2/kv8.py: int8 codes with a power-of-two
+# scale per 32 values, 2.06 bytes per value with the scales: 0.516 of the 16-bit bytes per token) or in 16 bits (bf16,
+# as the image stores them). With 8 bits decode steps read the keys and values through a widening kernel
+# (ink2/kv8attn.py: the image's attention on the dequantized values, bit for bit), prompt chunks through a bf16 copy of
+# the pages they attend to (ink2/kv8prompt.py, a 512 MiB scratch); the placement rule below counts the smaller KV
+# blocks, so the same KV_STREAMS floor leaves the freed memory to the experts.
+KV_BITS=${KV_BITS:-16}
+case "$KV_BITS" in 8|16) ;; *) echo "KV_BITS is 8 or 16"; exit 2 ;; esac
+export INK2_KV_BITS=$KV_BITS
 # Expert placement (placement/*.json: tools/mkplace.py, tools/mkplace4.py from decode routing counts). The more experts
 # stay in GPU memory, the fewer rows are read from Grace memory (the slowest part of a decode step at 8-16 requests),
 # and the less is left for the KV cache. Rule: the KV cache holds KV_STREAMS (1.06) requests of MAXLEN tokens, the rest
@@ -253,11 +262,16 @@ place_pick() {
   case "$mem" in [0-9]*,[0-9]*) ;; *) mem=255857,256703 ;; esac    # no answer: an idle DGX Station GB300's numbers
   awk -v free="${mem%,*}" -v total="${mem#*,}" -v util="$GPU_MEM_UTIL" -v bt="$MAXBT" -v len="$MAXLEN" \
       -v f8="$f8" -v f16="$f16" -v p8="$p8" -v p16="$p16" -v blk="$blk" -v db="$db" -v ks="${KV_STREAMS:-1.06}" \
-      -v sg="$INK2_STAGE_GB" -v sd="$STAGE_DEF" -v list="$list" -v emb="$INK2_EMBED_HOST" -v sf6="$INK2_SF6" 'BEGIN {
+      -v sg="$INK2_STAGE_GB" -v sd="$STAGE_DEF" -v list="$list" -v emb="$INK2_EMBED_HOST" -v sf6="$INK2_SF6" \
+      -v kvb="$KV_BITS" -v kvg="$([ "${INK2_KV8_SCHEME:-int8_32}" = int8_row ] && echo 1 || echo 4)" 'BEGIN {
     x = (bt > 8192) ? (bt - 8192) / 8192 : 0                    # between the two measured chunk sizes
     fixed = f8 + (f16 - f8) * x + (sg - sd) * 0.9313; peak = p8 + (p16 - p8) * x
     if (emb == 1) fixed -= 1.725
     if (sf6 == 1) fixed += 0.2
+    # 8-bit KV: a page of 64 tokens (one layer) takes 131,072 code bytes plus the exponents (kvg per row), padded to
+    # whole token rows of 2,048 bytes, instead of 262,144; the short-convolution state keeps blocks of 4 tokens (twice
+    # the blocks per request, padded to the same page); plus the prompt scratch
+    if (kvb == 8) { e = 1024 * kvg; e = (e % 2048) ? e - e % 2048 + 2048 : e; blk *= (131072 + e) / 262144; db *= 2; fixed += 0.62 }
     t = total / 1024 - 0.83; f = free / 1024 - 0.87             # what the server sees of nvidia-smi total and free (GiB)
     margin = 0.75 * peak; if (margin < 1) margin = 1
     allow = util * t; if (f - margin < allow) allow = f - margin
@@ -274,18 +288,22 @@ place_pick() {
 PL=/ink2engine/placement
 if [ -z "${INK2_PLACEMENT:-}" ]; then
   if [ "$PROFILE" = fast ]; then
-    INK2_PLACEMENT=$(place_pick 26.19 33.26 3.18 6.34 2.25 16 "156.4/152.6:$FAST_DIR/$FAST_PLACEMENT 137.5/134.1:$PL/fast-dspark-count137.json 128.7/125.5:$PL/fast-dspark-count129.json 124.7/121.6:$PL/fast-dspark-count124.json")
+    # with 8-bit KV the freed memory goes to experts behind the band (tools/mkplace_large.py); with 16 bits the fast
+    # profile keeps FAST_DIR's set and the KV cache takes the rest (its Grace tail is 0.6% of the rows)
+    FAST8=""
+    if [ "$KV_BITS" = 8 ]; then FAST8="192.5/187.6:$PL/fast-dspark-count188.json 188.5/183.8:$PL/fast-dspark-count184.json 180.2/175.7:$PL/fast-dspark-count176.json 171.9/167.6:$PL/fast-dspark-count168.json 163.9/159.8:$PL/fast-dspark-count160.json "; fi
+    INK2_PLACEMENT=$(place_pick 26.19 33.26 3.18 6.34 2.25 16 "${FAST8}156.4/152.6:$FAST_DIR/$FAST_PLACEMENT 137.5/134.1:$PL/fast-dspark-count137.json 128.7/125.5:$PL/fast-dspark-count129.json 124.7/121.6:$PL/fast-dspark-count124.json")
   elif [ "${BAND4:-0}" = 1 ]; then
-    INK2_PLACEMENT=$(place_pick 29.50 35.90 3.12 5.73 2.25 16 "171.6/168.5:$PL/band4-all-92-count172-dspark.json 168.4/165.4:$PL/band4-all-92-count168-dspark.json 163.9/160.9:$PL/band4-all-92-count164-dspark.json 153.8/151.0:$PL/band4-all-86-dspark.json 134.0/131.7:$PL/band4-all-92-count134-dspark.json 122.0/120.0:$PL/band4-all-92-count122-dspark.json")
+    INK2_PLACEMENT=$(place_pick 29.50 35.90 3.12 5.73 2.25 16 "191.4/187.8:$PL/band4-all-92-count188-dspark.json 187.4/183.9:$PL/band4-all-92-count184-dspark.json 183.4/180.0:$PL/band4-all-92-count180-dspark.json 179.1/175.8:$PL/band4-all-92-count176-dspark.json 171.6/168.5:$PL/band4-all-92-count172-dspark.json 168.4/165.4:$PL/band4-all-92-count168-dspark.json 163.9/160.9:$PL/band4-all-92-count164-dspark.json 153.8/151.0:$PL/band4-all-86-dspark.json 134.0/131.7:$PL/band4-all-92-count134-dspark.json 122.0/120.0:$PL/band4-all-92-count122-dspark.json")
   elif [ -n "${SPEC:-}" ]; then
     # gb300 with drafting (SPEC set; off by default): the draft model's weights, graphs and peak take about 7.6 GiB
     # more and its full-attention layer 12.5% more KV cache per token (12-02, 16,384-token chunks; the 8,192 numbers
     # are estimated from them), so the rule picks about 670 fewer experts (placement/gen-count169-s16.json: KV 1.080x).
     # Measured 12-02 with 2 drafts at 1-4 requests: lil quick cells +24 / 0 / -10 / -13% at 1 / 4 / 8 / 16 requests,
     # unrelated conversations +27 / 0 / -11 / -13%: a choice for one user, not the default
-    INK2_PLACEMENT=$(place_pick 29.99 34.96 3.12 5.73 2.25 16 "180.4/177.2:$PL/gen-count180-s16.json 175.8/172.6:$PL/gen-count176-s16.json 169.0/165.9:$PL/gen-count169-s16.json 166.1/163.1:$PL/gen-count167-s64.json 158.9/156.0:$PL/gen-count159-s64.json 153.8/151.0:$PL/gen-count154-s64.json 149.9/147.1:$PL/gen-count150-s16.json 138.6/136.0:$PL/gen-count138-s16.json")
+    INK2_PLACEMENT=$(place_pick 29.99 34.96 3.12 5.73 2.25 16 "205.9/202.1:$PL/gen-count206-s16.json 203.8/200.1:$PL/gen-count204-s16.json 201.9/198.3:$PL/gen-count202-s16.json 199.8/196.2:$PL/gen-count200-s16.json 197.7/194.1:$PL/gen-count198-s16.json 196.0/192.4:$PL/gen-count196-s16.json 193.8/190.3:$PL/gen-count194-s16.json 189.4/186.0:$PL/gen-count189-s16.json 183.9/180.6:$PL/gen-count184-s16.json 181.8/178.5:$PL/gen-count182-s16.json 180.4/177.2:$PL/gen-count180-s16.json 175.8/172.6:$PL/gen-count176-s16.json 169.0/165.9:$PL/gen-count169-s16.json 166.1/163.1:$PL/gen-count167-s64.json 158.9/156.0:$PL/gen-count159-s64.json 153.8/151.0:$PL/gen-count154-s64.json 149.9/147.1:$PL/gen-count150-s16.json 138.6/136.0:$PL/gen-count138-s16.json")
   else
-    INK2_PLACEMENT=$(place_pick 22.70 27.67 2.62 5.23 2.00 13 "189.4/186.0:$PL/gen-count189-s16.json 183.9/180.6:$PL/gen-count184-s16.json 181.8/178.5:$PL/gen-count182-s16.json 180.4/177.2:$PL/gen-count180-s16.json 175.8/172.6:$PL/gen-count176-s16.json 166.1/163.1:$PL/gen-count167-s64.json 158.9/156.0:$PL/gen-count159-s64.json 153.8/151.0:$PL/gen-count154-s64.json 149.9/147.1:$PL/gen-count150-s16.json 138.6/136.0:$PL/gen-count138-s16.json")
+    INK2_PLACEMENT=$(place_pick 22.70 27.67 2.62 5.23 2.00 13 "205.9/202.1:$PL/gen-count206-s16.json 203.8/200.1:$PL/gen-count204-s16.json 201.9/198.3:$PL/gen-count202-s16.json 199.8/196.2:$PL/gen-count200-s16.json 197.7/194.1:$PL/gen-count198-s16.json 196.0/192.4:$PL/gen-count196-s16.json 193.8/190.3:$PL/gen-count194-s16.json 189.4/186.0:$PL/gen-count189-s16.json 183.9/180.6:$PL/gen-count184-s16.json 181.8/178.5:$PL/gen-count182-s16.json 180.4/177.2:$PL/gen-count180-s16.json 175.8/172.6:$PL/gen-count176-s16.json 166.1/163.1:$PL/gen-count167-s64.json 158.9/156.0:$PL/gen-count159-s64.json 153.8/151.0:$PL/gen-count154-s64.json 149.9/147.1:$PL/gen-count150-s16.json 138.6/136.0:$PL/gen-count138-s16.json")
   fi
 fi
 export INK2_PLACEMENT

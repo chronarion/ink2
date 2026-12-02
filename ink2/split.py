@@ -881,7 +881,7 @@ def install():
             _peer.end()
             return out
         _model.Inkling2Model.forward = forward_peer
-    from ink2 import attn, convmix, convstate, debug, draft8, draftw, embed, follow, graceband, pdl, pump, qkvr8, tie
+    from ink2 import attn, convmix, convstate, debug, draft8, draftw, embed, follow, graceband, kv8, pdl, pump, qkvr8, tie
     tie.install()                        # before any routing kernel is compiled
     _stage.install()
     embed.install()
@@ -889,6 +889,7 @@ def install():
     draft8.install()
     draftw.install()
     convstate.install()                  # before pdl.install() (ink2/convstate.py)
+    kv8.install()                        # INK2_KV_BITS=8: before anything compiles the attention prologue
     attn.install()
     pdl.install()
     qkvr8.install()
