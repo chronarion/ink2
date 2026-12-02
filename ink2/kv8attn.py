@@ -117,7 +117,7 @@ def _rel_verify8_kernel(
     H: gl.constexpr, HKV: gl.constexpr, D: gl.constexpr, REL: gl.constexpr, REL_PAD: gl.constexpr,
     PAGE: gl.constexpr, IS_LOCAL: gl.constexpr, BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr,
     FA_BLOCK: gl.constexpr, STAGES8: gl.constexpr, STAGES: gl.constexpr, FUSE_GATE: gl.constexpr,
-    DRAFT: gl.constexpr, WINDOW: gl.constexpr, CONV_WARPS: gl.constexpr, CONV_REGS: gl.constexpr, G: gl.constexpr,
+    DRAFT: gl.constexpr, WINDOW: gl.constexpr, CONV_WARPS: gl.constexpr, CONV_REGS: gl.constexpr, EG: gl.constexpr,
 ):
     """one split of one request and KV head over the 8-bit cache (see the module docstring); the per-split setup is
     the image's `_rel_verify_kernel`'s, the MMA and softmax partitions are the image's"""
@@ -209,7 +209,7 @@ def _rel_verify8_kernel(
                              o_final, num_iters, BLOCK_M, BLOCK_N, STAGES)),
             (_v8_convert, (k8_smem, v8_smem, k_smem, v_smem, raw_ready, raw_empty, kv_ready, kv_empty, Cache,
                            BlockTable, req, kv_head, stride_bt, n_first, num_splits, num_iters, page_bytes, exp_off,
-                           HKV, PAGE, BLOCK_N, D, STAGES8, STAGES, G)),
+                           HKV, PAGE, BLOCK_N, D, STAGES8, STAGES, EG)),
         ],
         [1, 1, CONV_WARPS],
         [24, 24, CONV_REGS],
@@ -257,7 +257,7 @@ def decode_attention8(q, key_cache, value_cache, out, rel_gate_sinks, block_tabl
         H=num_heads, HKV=num_kv_heads, D=head_dim, REL=extent, REL_PAD=extent + 2 * A._FA4_BLOCK_N, PAGE=page,
         IS_LOCAL=window > 0, BLOCK_M=A._VERIFY_BLOCK_M, BLOCK_N=A._FA4_BLOCK_N, FA_BLOCK=A._FA4_BLOCK_N,
         STAGES8=STAGES8, STAGES=STAGES16, FUSE_GATE=fuse_gate, DRAFT=draft, WINDOW=window,
-        CONV_WARPS=CONV_WARPS, CONV_REGS=CONV_REGS, G=kv8.G, num_warps=4, launch_pdl=True,
+        CONV_WARPS=CONV_WARPS, CONV_REGS=CONV_REGS, EG=kv8.G, num_warps=4, launch_pdl=True,
     )
     if fuse_gate:
         out[num_actual_tokens:].zero_()
