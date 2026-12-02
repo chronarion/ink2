@@ -562,6 +562,10 @@ class SplitMoE(nn.Module):
             param.data.copy_(loaded[_perm].to(param.device))
         for p in (self.gate.weight, self.gate.bias):
             p.weight_loader = gate_loader        # (set_weight_attrs refuses to overwrite the default loader)
+        # equal selection keys go to the lower checkpoint id: the ids lie behind the gate bias (ink2/tie.py)
+        from ink2 import tie as _tie
+        if _tie.ENABLE:
+            _tie.attach(self, perm)
         self._warmed = False
         self.register_buffer("_count_acc", None, persistent=False)
         self.register_buffer("_count_band", None, persistent=False)
@@ -588,6 +592,8 @@ class SplitMoE(nn.Module):
         # keeps vLLM's memory profile the same with and without an RTX band.
         first = not self._warmed
         if not self._warmed:
+            from ink2 import tie as _tie
+            _tie.check(self, self.experts.perm)
             self.experts.hot.finish()
             self.experts.hot.expand()
             self.experts.hot.warm()
@@ -875,7 +881,8 @@ def install():
             _peer.end()
             return out
         _model.Inkling2Model.forward = forward_peer
-    from ink2 import attn, convmix, convstate, debug, draft8, embed, follow, graceband, pdl, qkvr8
+    from ink2 import attn, convmix, convstate, debug, draft8, embed, follow, graceband, pdl, qkvr8, tie
+    tie.install()                        # before any routing kernel is compiled
     _stage.install()
     embed.install()
     convmix.install()

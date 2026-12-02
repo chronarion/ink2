@@ -624,7 +624,12 @@ __device__ __forceinline__ void token(const Args& a, char* sm)
     const float sel = __fadd_rn(__fdiv_rn(1.f, __fadd_rn(1.f, exp_img(-logit))), bias);
     uint32_t hi = __float_as_uint(sel);
     hi ^= (hi & 0x80000000u) ? 0xffffffffu : 0x80000000u;
+#ifdef R5_TIE_CKPT
+    // equal values go to the lower checkpoint id: the positions' ids lie behind the bias (ink2/tie.py)
+    uint32_t lo = ((uint32_t) (E - ((const int*) a.bias)[E + t]) << 16) | (uint32_t) (E - t);
+#else
     uint32_t lo = (uint32_t) (E - t);
+#endif
     // each warp's 8 largest
     #pragma unroll 1
     for (int r = 0; r < TOPK; ++r)
@@ -661,7 +666,7 @@ __device__ __forceinline__ void token(const Args& a, char* sm)
             if (k0 == win) k0 = 0;
             if (k1 == win) k1 = 0;
             if (k2 == win) k2 = 0;
-            if (lane == r) pos = E - (int) l;
+            if (lane == r) pos = E - (int) (l & 0xffffu);
         }
         const bool inb = pick && !pad && pos >= a.band_lo && pos < a.band_hi;
         if (pick && !pad) pi = (pos >= a.a.lo && pos < a.a.hi) ? 0 : (pos >= a.c.lo && pos < a.c.hi) ? 1 : -1;

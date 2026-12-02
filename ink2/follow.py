@@ -209,7 +209,9 @@ class Follow:
                     t = a[s].clone(); a[s].copy_(b[j]); b[j].copy_(t)
                     if hot.sf6[name.split("_")[0]]:         # the megakernel path's amax of the expert now in slot s
                         getattr(hot, name.split("_")[0] + "_amax6")[s].copy_(a[s] * 256.0)
-            for t in (moe.gate.weight.data, moe.gate.bias.data, moe._count_acc, getattr(moe, "_count_band", None)):
+            # (the positions' checkpoint ids move with the bias: ink2/tie.py)
+            for t in (moe.gate.weight.data, moe.gate.bias.data, getattr(moe, "_tie_ids", None), moe._count_acc,
+                      getattr(moe, "_count_band", None)):
                 if t is not None:
                     x = t[s].clone(); t[s].copy_(t[c]); t[c].copy_(x)   # python-int indexing: kernels only, no sync
         except BaseException:

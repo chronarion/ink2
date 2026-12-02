@@ -167,7 +167,8 @@ def setup(device=None, build_dir=None):
     """build, load and allocate for `device` (default: the current one), once; returns the Kernel"""
     device = torch.device("cuda", torch.cuda.current_device()) if device is None else torch.device(device)
     if device not in _STATE:
-        k = _STATE[device] = Kernel(device, build_dir)
+        from ink2 import tie as _tie          # (equal selection keys to the lower checkpoint id: ink2/tie.py)
+        k = _STATE[device] = Kernel(device, build_dir, extra=("-DR5_TIE_CKPT",) if _tie.ENABLE else ())
         _LOG(f"routing kernel loaded on {torch.cuda.get_device_name(device)} ({device}): {k.routers} router blocks, "
              f"{k.threads} threads per block, {k.scratch.numel() >> 10} KiB of scratch")
     return _STATE[device]
