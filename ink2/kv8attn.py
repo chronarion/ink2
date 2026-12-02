@@ -2,9 +2,9 @@
 (ops/attention.py `_rel_verify_kernel`: one CTA per split, KV head and request, tcgen05 MMAs, relative logits, sinks,
 gates) with a widening loader. The TMA warp loads each block's 8-bit K and V rows and the pages' exponent words into
 staging shared memory; a converter partition (4 warps) widens the codes to bf16 (int8 code x 2^e per 32 values, exact:
-byte permutes and one FMA per value, see _CVT_ASM) into the shared-memory tiles the MMA warp reads; the image's MMA
-and softmax partitions run unchanged. The result is "the image's 16-bit kernel on the dequantized keys and values",
-bit for bit (the unit test runs both).
+one packed fixed-point unpack per two codes, see _CVT_ASM) into the shared-memory tiles the MMA warp reads; the
+image's MMA and softmax partitions run unchanged. The result is "the image's 16-bit kernel on the dequantized keys and
+values", bit for bit (the unit test runs both).
 
 Shared memory: 2 staging stages (33 KiB each: K and V of 128 keys and their exponents) + 2 bf16 stages (64 KiB each)
 + Q (16 KiB), against 3 bf16 stages + Q in the image's kernel. Global reads are 0.52 of the image's per key."""
@@ -24,12 +24,6 @@ STAGES16 = int(os.environ.get("INK2_KV8_STAGES16", "2"))
 CONV_WARPS = int(os.environ.get("INK2_KV8_CONV_WARPS", "4"))
 CONV_REGS = int(os.environ.get("INK2_KV8_CONV_REGS", "128"))
 PREFETCH = int(os.environ.get("INK2_KV8_PREFETCH", "6"))        # blocks of L2 prefetch ahead of the TMA (0: none)
-
-
-@gluon.jit
-def _p2(k):
-    """2^k as fp32 for integer k in [-126, 127], from the bits"""
-    return ((k + 127) << 23).to(gl.float32, bitcast=True)
 
 
 @gluon.jit
@@ -89,92 +83,44 @@ def _v8_load(kv_desc, e_desc, k8_smem, v8_smem, e_smem, raw_ready, raw_empty, Bl
                        n_first, num_splits, i, page_rows, head_cols, e_rows, e_row0, PAGE, BLOCK_N, D, STAGES8)
 
 
-# int8 codes x 2^e -> bf16, 16 values (one thread's run of one exponent group) per instance: the codes' bytes
-# (offset by 128) under 2^23 give 2^23 + code + 128 as fp32 (byte permutes), one FMA with the exponent's power of two
-# subtracts (2^23 + 128) * 2^e exactly, and the pairs round to bf16 exactly (at most 8 significant bits). Operands:
-# $0-$7 the 16 bf16 results; $8-$11 the 16 codes; $12-$27 the row's 4 exponent bytes (one int32 per value, the same);
-# $28-$43 the group's bit shift (the same).
+# int8 codes x 2^e -> bf16, 8 values (one thread's run of a row) per instance, with the packed fixed-point unpack
+# (cvt ... bf16x2.s2f6x2, SASS F2FP.BF16.S2_6.UNPACK_B: one instruction per two codes): the two int8 codes of a
+# 16-bit register as s2.6 fixed point (code x 2^-6), each times 2^(s - 127) of its byte s of the 16-bit scale operand
+# (ue8m0), to two bf16. With s = exponent byte + 6 that is code x 2^e, exactly: for every code and every scale byte
+# below 255 the instruction gives the bf16 that fp32 arithmetic gives, subnormal and overflowing results included
+# (checked on the GPU, all 2^16 inputs). Exponent bytes above 248 (values of 2^121 and more, which no key or value
+# reaches) are not converted correctly. Operands: $0-$3 the 8 bf16 results; $4-$5 the 8 codes; $6-$13 the row's 4
+# exponent bytes (one int32 per value, the same); $14-$21 the byte-permute selector that puts the group's exponent
+# byte into both scale bytes (group x 0x11, the same).
 _CVT_ASM = gl.constexpr("""{
-.reg .b32 e, t<4>, b<16>;
-.reg .f32 s, c, f<16>;
-shr.u32 e, $12, $28;
-and.b32 e, e, 255;
-shl.b32 e, e, 23;
-mov.b32 s, e;
-mul.rn.f32 c, s, 0fCB000080;
-xor.b32 t0, $8, 0x80808080;
-xor.b32 t1, $9, 0x80808080;
-xor.b32 t2, $10, 0x80808080;
-xor.b32 t3, $11, 0x80808080;
-prmt.b32 b0, t0, 0x4B000000, 0x7650;
-prmt.b32 b1, t0, 0x4B000000, 0x7651;
-prmt.b32 b2, t0, 0x4B000000, 0x7652;
-prmt.b32 b3, t0, 0x4B000000, 0x7653;
-prmt.b32 b4, t1, 0x4B000000, 0x7650;
-prmt.b32 b5, t1, 0x4B000000, 0x7651;
-prmt.b32 b6, t1, 0x4B000000, 0x7652;
-prmt.b32 b7, t1, 0x4B000000, 0x7653;
-prmt.b32 b8, t2, 0x4B000000, 0x7650;
-prmt.b32 b9, t2, 0x4B000000, 0x7651;
-prmt.b32 b10, t2, 0x4B000000, 0x7652;
-prmt.b32 b11, t2, 0x4B000000, 0x7653;
-prmt.b32 b12, t3, 0x4B000000, 0x7650;
-prmt.b32 b13, t3, 0x4B000000, 0x7651;
-prmt.b32 b14, t3, 0x4B000000, 0x7652;
-prmt.b32 b15, t3, 0x4B000000, 0x7653;
-mov.b32 f0, b0;
-mov.b32 f1, b1;
-mov.b32 f2, b2;
-mov.b32 f3, b3;
-mov.b32 f4, b4;
-mov.b32 f5, b5;
-mov.b32 f6, b6;
-mov.b32 f7, b7;
-mov.b32 f8, b8;
-mov.b32 f9, b9;
-mov.b32 f10, b10;
-mov.b32 f11, b11;
-mov.b32 f12, b12;
-mov.b32 f13, b13;
-mov.b32 f14, b14;
-mov.b32 f15, b15;
-fma.rn.f32 f0, f0, s, c;
-fma.rn.f32 f1, f1, s, c;
-fma.rn.f32 f2, f2, s, c;
-fma.rn.f32 f3, f3, s, c;
-fma.rn.f32 f4, f4, s, c;
-fma.rn.f32 f5, f5, s, c;
-fma.rn.f32 f6, f6, s, c;
-fma.rn.f32 f7, f7, s, c;
-fma.rn.f32 f8, f8, s, c;
-fma.rn.f32 f9, f9, s, c;
-fma.rn.f32 f10, f10, s, c;
-fma.rn.f32 f11, f11, s, c;
-fma.rn.f32 f12, f12, s, c;
-fma.rn.f32 f13, f13, s, c;
-fma.rn.f32 f14, f14, s, c;
-fma.rn.f32 f15, f15, s, c;
-cvt.rn.bf16x2.f32 $0, f1, f0;
-cvt.rn.bf16x2.f32 $1, f3, f2;
-cvt.rn.bf16x2.f32 $2, f5, f4;
-cvt.rn.bf16x2.f32 $3, f7, f6;
-cvt.rn.bf16x2.f32 $4, f9, f8;
-cvt.rn.bf16x2.f32 $5, f11, f10;
-cvt.rn.bf16x2.f32 $6, f13, f12;
-cvt.rn.bf16x2.f32 $7, f15, f14;
+.reg .b16 s, h<4>;
+.reg .b32 t<3>;
+prmt.b32 t2, $6, $6, $14;
+add.u32 t2, t2, 0x0606;
+cvt.u16.u32 s, t2;
+cvt.u16.u32 h0, $4;
+shr.u32 t0, $4, 16;
+cvt.u16.u32 h1, t0;
+cvt.u16.u32 h2, $5;
+shr.u32 t1, $5, 16;
+cvt.u16.u32 h3, t1;
+cvt.rn.scaled::n2::ue8m0.bf16x2.s2f6x2 $0, h0, s;
+cvt.rn.scaled::n2::ue8m0.bf16x2.s2f6x2 $1, h1, s;
+cvt.rn.scaled::n2::ue8m0.bf16x2.s2f6x2 $2, h2, s;
+cvt.rn.scaled::n2::ue8m0.bf16x2.s2f6x2 $3, h3, s;
 }""")
-_CVT_CON = gl.constexpr(",".join(["=r"] * 8 + ["r"] * 36))
+_CVT_CON = gl.constexpr(",".join(["=r"] * 4 + ["r"] * 18))
 
 
 @gluon.jit
-def _v8_widen(raw_smem, dst_smem, ew, gsh, L: gl.constexpr):
+def _v8_widen(raw_smem, dst_smem, ew, gsel, L: gl.constexpr):
     """int8 rows [R, D] in staging -> bf16 rows (code x 2^e per 32 values) in the MMA tile; ew: each row's 4 exponent
-    bytes as one int32 ([R]), gsh: each column's group shift (8 x group, [D]); L gives each thread 16 consecutive
-    values of a row"""
+    bytes as one int32 ([R]), gsel: each column's group selector (group x 0x11, [D]); L gives each thread 8
+    consecutive values of a row"""
     raw = raw_smem.load(L)
     e2, _ = gl.broadcast(ew[:, None], raw)
-    g2, _ = gl.broadcast(gsh[None, :], raw)
-    x = gl.inline_asm_elementwise(_CVT_ASM, _CVT_CON, [raw, e2, g2], dtype=gl.bfloat16, is_pure=True, pack=16)
+    g2, _ = gl.broadcast(gsel[None, :], raw)
+    x = gl.inline_asm_elementwise(_CVT_ASM, _CVT_CON, [raw, e2, g2], dtype=gl.bfloat16, is_pure=True, pack=8)
     dst_smem.store(x)
 
 
@@ -186,8 +132,10 @@ def _v8_convert(k8_smem, v8_smem, e_smem, k_smem, v_smem, raw_ready, raw_empty, 
     NW: gl.constexpr = gl.num_warps()
     SUB: gl.constexpr = min(PAGE, BLOCK_N)
     NP: gl.constexpr = BLOCK_N // SUB
-    L: gl.constexpr = gl.BlockedLayout([1, 16], [4, 8], [NW, 1], [1, 0])
-    gsh = (gl.arange(0, D, gl.SliceLayout(0, L)) // (D // 4)) * 8
+    # 8 values of a row per thread: a warp instruction then loads and stores whole rows (2 rows x 16 threads), which
+    # shared memory takes 1.7 times faster than the half rows of 16 values per thread (4 rows x 8 threads)
+    L: gl.constexpr = gl.BlockedLayout([1, 8], [256 // D, D // 8], [NW, 1], [1, 0])
+    gsel = (gl.arange(0, D, gl.SliceLayout(0, L)) // (D // 4)) * 0x11
     # the exponent staging as rows of SUB words (K row, V row per stage and page), indexable down to one row
     e_rows = e_smem._reinterpret(gl.int32, [STAGES8 * NP * 2, SUB], gl.SwizzledSharedLayout(1, 1, 1, order=[0]))
     for i in range(num_iters):
@@ -198,8 +146,8 @@ def _v8_convert(k8_smem, v8_smem, e_smem, k_smem, v_smem, raw_ready, raw_empty, 
         for t in gl.static_range(NP):
             ek = e_rows.index((s8 * NP + t) * 2).load(gl.SliceLayout(1, L))
             ev = e_rows.index((s8 * NP + t) * 2 + 1).load(gl.SliceLayout(1, L))
-            _v8_widen(k8_smem.index(s8).slice(t * SUB, SUB), k_smem.index(s).slice(t * SUB, SUB), ek, gsh, L)
-            _v8_widen(v8_smem.index(s8).slice(t * SUB, SUB), v_smem.index(s).slice(t * SUB, SUB), ev, gsh, L)
+            _v8_widen(k8_smem.index(s8).slice(t * SUB, SUB), k_smem.index(s).slice(t * SUB, SUB), ek, gsel, L)
+            _v8_widen(v8_smem.index(s8).slice(t * SUB, SUB), v_smem.index(s).slice(t * SUB, SUB), ev, gsel, L)
         _bw.mbarrier.arrive(raw_empty.index(s8), count=1)
         _bw.fence_async_shared()
         _bw.mbarrier.arrive(kv_ready.index(s), count=1)
