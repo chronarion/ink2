@@ -173,7 +173,7 @@ def _pieces(self, orig, md1, q, rel_logits, out, lse, ql, s):
     relative logits act) in the usual call, the keys before them in pieces through upstream FA4's non-causal kernel
     (vllm_flash_attn.cute: tml_fa4's non-causal paged kernel does not finish on this GPU; the full layers' relative
     logits are zero beyond their extent of 1,024), merged by log-sum-exp. The non-causal kernel compiles at its first
-    use (about a minute)."""
+    use (about 4 s in the unit test)."""
     from vllm.models.inkling2.ops import attention as OA
     from vllm.vllm_flash_attn.cute import flash_attn_varlen_func
     kv = self.kv_cache
