@@ -17,9 +17,10 @@ draft token's row with the drafter's position convention (the draft for verifica
 position, cache column i). Random int64 seeds, positions from ~100K, as the server's. Each case emits 8 tokens per
 sequence after a fixed context token, 2^18 sequences; tested: consecutive pairs at every position and the triples
 (1,2,3) and (4,5,6) against the exact chain (chi-square, cells pooled to >= 20 expected; p-values). Cases: block and
-token-wise at 3 drafts (the C1 width), block at 1 (C2-C16) and 7 drafts, temperature 0.7, a top-k-masked target
-(drafts may propose masked tokens), greedy (temperature 0: every sequence must be the argmax chain), and a NEGATIVE
-CONTROL (drafts drawn from one draft distribution, verified against another) that must be flagged.
+token-wise at 3 drafts (the C1 width), token-wise at 1 and 2 drafts (also over the model's vocabulary), block at 1
+(C2-C16) and 7 drafts, temperature 0.7, a top-k-masked target (drafts may propose masked tokens), greedy (temperature
+0: every sequence must be the argmax chain), and a NEGATIVE CONTROL (drafts drawn from one draft distribution, verified
+against another) that must be flagged.
 
    python3 test_block_dist.py [--quick | --long] [--skip-part1] [--only SUBSTRING]      exit 0: every case as expected
    (--long: 16x the sequences in part 2, 2^20 trials in part 1)
@@ -318,6 +319,9 @@ def main():
     cases = [
         ("block K3 T1", dict(use_block=True, K=3)),
         ("standard K3 T1", dict(use_block=False, K=3)),
+        ("standard K1 T1", dict(use_block=False, K=1)),
+        ("standard K2 T1", dict(use_block=False, K=2)),
+        ("standard K2 T1, the model's vocabulary (201,024)", dict(use_block=False, K=2, V=201024, num_seqs=1 << 16)),
         ("block K1 T1", dict(use_block=True, K=1)),
         ("block K7 T1", dict(use_block=True, K=7)),
         ("block K3 T0.7", dict(use_block=True, K=3, T=0.7)),

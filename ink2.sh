@@ -72,6 +72,16 @@ case $PROFILE_NAME in
                  # 2.06 requests of 1M tokens = 2,160,066 tokens: 16 requests of 128K each need 2,129,920
                  KV_STREAMS=${KV_STREAMS:-2.06} ;;
 esac
+# SPEC=on: the profile's own drafting. rtx, rtx-fast and long-rtx-fast draft by default; gb300 only when asked, with 2
+# drafts for 1-4 requests and none above (12-02: one request about 25% faster, 8-16 requests 10-13% slower, the draft
+# model's memory taken from the experts in GPU memory by the placement rule below)
+if [ "${SPEC:-}" = on ]; then
+  if [ "$PROFILE_NAME" = gb300 ]; then
+    SPEC='{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic","num_speculative_tokens_per_batch_size":[[1,4,2],[5,32,0]]}'
+  else
+    unset SPEC
+  fi
+fi
 if [ "$PROFILE" = fast ]; then
   FAST_DIR=${FAST_DIR:-$(ls -d /data/hf/hub/models--chronarion--Inkling-2-Small-ink2/snapshots/*/fast 2>/dev/null | head -1 || true)}
   if [ -n "${FAST_DIR:-}" ]; then FAST_WHY="FAST_DIR=$FAST_DIR does not have them"; else FAST_WHY="none is in the Hugging Face cache under /data/hf"; fi
@@ -267,6 +277,13 @@ if [ -z "${INK2_PLACEMENT:-}" ]; then
     INK2_PLACEMENT=$(place_pick 26.19 33.26 3.18 6.34 2.25 16 "156.4/152.6:$FAST_DIR/$FAST_PLACEMENT 137.5/134.1:$PL/fast-dspark-count137.json 128.7/125.5:$PL/fast-dspark-count129.json 124.7/121.6:$PL/fast-dspark-count124.json")
   elif [ "${BAND4:-0}" = 1 ]; then
     INK2_PLACEMENT=$(place_pick 29.50 35.90 3.12 5.73 2.25 16 "171.6/168.5:$PL/band4-all-92-count172-dspark.json 168.4/165.4:$PL/band4-all-92-count168-dspark.json 163.9/160.9:$PL/band4-all-92-count164-dspark.json 153.8/151.0:$PL/band4-all-86-dspark.json 134.0/131.7:$PL/band4-all-92-count134-dspark.json 122.0/120.0:$PL/band4-all-92-count122-dspark.json")
+  elif [ -n "${SPEC:-}" ]; then
+    # gb300 with drafting (SPEC set; off by default): the draft model's weights, graphs and peak take about 7.6 GiB
+    # more and its full-attention layer 12.5% more KV cache per token (12-02, 16,384-token chunks; the 8,192 numbers
+    # are estimated from them), so the rule picks about 670 fewer experts (placement/gen-count169-s16.json: KV 1.080x).
+    # Measured 12-02 with 2 drafts at 1-4 requests: lil quick cells +24 / 0 / -10 / -13% at 1 / 4 / 8 / 16 requests,
+    # unrelated conversations +27 / 0 / -11 / -13%: a choice for one user, not the default
+    INK2_PLACEMENT=$(place_pick 29.99 34.96 3.12 5.73 2.25 16 "180.4/177.2:$PL/gen-count180-s16.json 175.8/172.6:$PL/gen-count176-s16.json 169.0/165.9:$PL/gen-count169-s16.json 166.1/163.1:$PL/gen-count167-s64.json 158.9/156.0:$PL/gen-count159-s64.json 153.8/151.0:$PL/gen-count154-s64.json 149.9/147.1:$PL/gen-count150-s16.json 138.6/136.0:$PL/gen-count138-s16.json")
   else
     INK2_PLACEMENT=$(place_pick 22.70 27.67 2.62 5.23 2.00 13 "189.4/186.0:$PL/gen-count189-s16.json 183.9/180.6:$PL/gen-count184-s16.json 181.8/178.5:$PL/gen-count182-s16.json 180.4/177.2:$PL/gen-count180-s16.json 175.8/172.6:$PL/gen-count176-s16.json 166.1/163.1:$PL/gen-count167-s64.json 158.9/156.0:$PL/gen-count159-s64.json 153.8/151.0:$PL/gen-count154-s64.json 149.9/147.1:$PL/gen-count150-s16.json 138.6/136.0:$PL/gen-count138-s16.json")
   fi
