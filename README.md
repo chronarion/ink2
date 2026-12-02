@@ -27,8 +27,10 @@ spread over the rest of the machine. There are four profiles (`PROFILE=...`):
 
 In all of them the least used experts stay in the Grace CPU's memory, where the GPU reads them in place, and prompts
 are read at about 19,600-27,300 tokens per second. While serving, the set of experts kept in GPU memory follows the
-text being written. Since 1.4, each MoE layer of a generated token runs as one GPU kernel, with the same outputs bit
-for bit as before (see [How it works](#how-it-works)). The names of 1.4 are still accepted: `PROFILE=standard` is
+text being written. Since 1.4, each MoE layer of a generated token runs as one custom megakernel, our own version
+of DeepGEMM's mega-MoE kernel (DeepSeek's GPU matrix library): in one launch it computes the experts in GPU memory,
+reads the Grace-resident ones in place and adds the RTX's share, with the same outputs bit for bit as before (see
+[How it works](#how-it-works)). The names of 1.4 are still accepted: `PROFILE=standard` is
 `gb300`, `BAND4=1` is `rtx`, `PROFILE=fast` is `rtx-fast`.
 
 ## Requirements
@@ -161,16 +163,20 @@ says so if it is below what was asked.
   ones; one kernel per layer adds the three (next point). One kernel routes each token once for all three places (the
   router, its top 8 experts, the GPU parts' layouts and the RTX's hand-off), for calls of up to 32 tokens. Prompts
   (long calls) do not use the RTX: they read the Grace-resident copies of those experts instead.
-- **One kernel per layer for a decode step's experts (1.4).** Each MoE layer of a decode step used to run a chain of
-  kernels on the GB300: the matrix products of the experts in GPU memory, the same for the Grace-resident experts on a
-  second stream, the activation and its rounding to 4 bits in between, and a combine at the end. One kernel now does
-  all of it. Most of the GPU's processors work through the experts in GPU memory while a few are set aside to read
-  the Grace-resident experts over NVLink-C2C (a few readers get more out of the link than many), so the slower memory
-  no longer holds up the rest; each token's 8 expert outputs are added in the same order as before, and the RTX's
-  share is added as soon as it lands. Every product and rounding is the one the image's kernels compute, so the
-  outputs are the same bit for bit: prompt log-probabilities, greedy texts and the logits of the KL-divergence test
-  (all 36,848 positions) are identical with it on and off. It is built from DeepGEMM's mega-MoE kernel; layers 40-47
-  (8-bit experts) have their own version. `INK2_MEGA=0` returns to the chain.
+- **A custom DeepGEMM megakernel for every layer of a decode step (1.4).** Each MoE layer of a decode step used to run
+  a chain of kernels on the GB300: the matrix products of the experts in GPU memory, the same for the Grace-resident
+  experts on a second stream, the activation and its rounding to 4 bits in between, and a combine at the end. One
+  kernel now does all of it. Most of the GPU's processors work through the experts in GPU memory while a few are set
+  aside to read the Grace-resident experts over NVLink-C2C (a few readers get more out of the link than many), so the
+  slower memory no longer holds up the rest; each token's 8 expert outputs are added in the same order as before, and
+  the RTX's share is added as soon as it lands. Every product and rounding is the one the image's kernels compute, so
+  the outputs are the same bit for bit: prompt log-probabilities, greedy texts and the logits of the KL-divergence
+  test (all 36,848 positions) are identical with it on and off. It is our own version of DeepGEMM's NVFP4 mega-MoE
+  kernel (MIT; the copy vLLM's image ships): DeepGEMM's kernel spreads tokens over several GPUs and rounds in its own
+  way, so its dispatch between GPUs was taken out and four things were added: the lane of processors that reads the
+  Grace-resident experts in place, epilogues that compute the image's activation and its 4-bit rounding exactly, a
+  combine that adds each token's experts in the fixed order above, and the hand-over that adds the RTX's partial
+  result. Layers 40-47 (8-bit experts) have their own MXFP8 version. `INK2_MEGA=0` returns to the chain.
 - **The RTX's experts as one kernel per step (`rtx-fast` and `rtx`, 1.4).** The RTX used to get five kernel
   launches per layer, each started by a signal from the GB300. Now one kernel per decode step runs on the RTX for all
   layers: the routing kernel writes each layer's work into a mailbox in host memory, the RTX's kernel takes it as soon
@@ -394,12 +400,12 @@ same mean log-likelihood.
   size as in TurboSpec (Liu et al., [arXiv:2406.14066](https://arxiv.org/abs/2406.14066)).
 - **8-bit attention projection**: the E4M3 format of Micikevicius et al., [FP8 Formats for Deep
   Learning](https://arxiv.org/abs/2209.05433), computed with cuBLAS through FlashInfer.
-- **One kernel per layer** (1.4): DeepGEMM (DeepSeek, [deepseek-ai/DeepGEMM](https://github.com/deepseek-ai/DeepGEMM),
-  MIT; vLLM's fork in the image), whose NVFP4 mega-MoE kernel it is built from; MonoMoE (Gong et al.,
-  [arXiv:2609.04244](https://arxiv.org/abs/2609.04244)), one launch for routing, quantization, both projections,
-  activation and reduction in quantized MoE decoding; MPK (Cheng et al.,
-  [arXiv:2512.22219](https://arxiv.org/abs/2512.22219)), a kernel's work scheduled as tasks inside it; Comet (Zhang et
-  al., [arXiv:2502.19811](https://arxiv.org/abs/2502.19811)) and FlashMoE (Aimuyo, Oh & Singh,
+- **The custom DeepGEMM megakernel** (1.4): DeepGEMM (DeepSeek,
+  [deepseek-ai/DeepGEMM](https://github.com/deepseek-ai/DeepGEMM), MIT; vLLM's fork in the image), whose NVFP4
+  mega-MoE kernel it is built from; MonoMoE (Gong et al., [arXiv:2609.04244](https://arxiv.org/abs/2609.04244)), one
+  launch for routing, quantization, both projections, activation and reduction in quantized MoE decoding; MPK (Cheng
+  et al., [arXiv:2512.22219](https://arxiv.org/abs/2512.22219)), a kernel's work scheduled as tasks inside it; Comet
+  (Zhang et al., [arXiv:2502.19811](https://arxiv.org/abs/2502.19811)) and FlashMoE (Aimuyo, Oh & Singh,
   [arXiv:2506.04667](https://arxiv.org/abs/2506.04667)), part of a kernel's processors given to the slow resource
   while the rest compute.
 - **Prompt staging** (1.4): Pre-gated MoE (Hwang et al., [arXiv:2308.12066](https://arxiv.org/abs/2308.12066)), moving
