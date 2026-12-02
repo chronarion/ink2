@@ -5,10 +5,10 @@
 #   PROFILE=gb300: the official weights on the GB300 alone
 #   PROFILE=rtx: the same, and the next most used experts of every layer also go to the RTX PRO 6000 as their official
 #     bytes and are computed there with the GB300's numerics (ink2/band4.py, rtx4/); DSpark drafting
-#   PROFILE=rtx-fast: the RTX PRO 6000 holds 3-bit copies of the warm experts; GPTQ NVFP4 layers 40-47 and a larger
+#   PROFILE=rtx-fast (default): the RTX PRO 6000 holds 3-bit copies of the warm experts; GPTQ NVFP4 layers 40-47 and a larger
 #     hot set, from FAST_DIR (the "fast" folder of huggingface.co/chronarion/Inkling-2-Small-ink2); DSpark drafting
-#   PROFILE=long-rtx-fast (default): rtx-fast with a KV cache of 2M tokens (16 requests of 128K each), paid for with
-#     experts in GPU memory
+#   PROFILE=long-rtx-fast: rtx-fast with a KV cache of 2M tokens (16 requests of 128K each), paid for with
+#     experts in GPU memory (slower: 31 GiB fewer of them stay there)
 #   The names of 1.4 still work: PROFILE=standard (gb300), BAND4=1 (rtx), PROFILE=fast (rtx-fast).
 #   ENTRY / ENTRY_ARGS (development): another entrypoint wrapping vllm, e.g. ENTRY=/nsys/bin/nsys
 #   ENTRY_ARGS="profile ... -o /prof/run vllm" with DOCKER_EXTRA mounting /opt/nvidia/nsight-systems at /nsys
@@ -55,14 +55,14 @@ rtx_there() {       # the RTX PRO 6000 must be on this machine for the profiles 
 PROFILE_ASKED=${PROFILE:-}
 case "${PROFILE:-}:${BAND4:-0}" in :1) PROFILE_ASKED="BAND4=1" ;; standard:1) PROFILE_ASKED="standard BAND4=1" ;; esac
 case "${PROFILE:-}" in
-  "")            if [ "${BAND4:-0}" = 1 ]; then PROFILE_NAME=rtx; else PROFILE_NAME=long-rtx-fast; fi ;;
+  "")            if [ "${BAND4:-0}" = 1 ]; then PROFILE_NAME=rtx; else PROFILE_NAME=rtx-fast; fi ;;
   standard)      if [ "${BAND4:-0}" = 1 ]; then PROFILE_NAME=rtx; else PROFILE_NAME=gb300; fi ;;
   gb300)         if [ "${BAND4:-0}" = 1 ]; then echo "PROFILE=gb300 does not use the RTX; the profile with BAND4=1 is PROFILE=rtx"; exit 2; fi
                  PROFILE_NAME=gb300 ;;
   rtx)           PROFILE_NAME=rtx ;;
   fast|rtx-fast) PROFILE_NAME=rtx-fast ;;
   long-rtx-fast) PROFILE_NAME=long-rtx-fast ;;
-  *) echo "PROFILE is long-rtx-fast (default), rtx-fast, rtx or gb300"; exit 2 ;;
+  *) echo "PROFILE is rtx-fast (default), long-rtx-fast, rtx or gb300"; exit 2 ;;
 esac
 case $PROFILE_NAME in
   gb300)         PROFILE=standard; BAND4=0 ;;

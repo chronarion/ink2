@@ -10,7 +10,15 @@ weight| of its input's norm: that bound / 448 as the scale never saturates and k
 range. Measured 2026-11-14: projection 26.5 -> 14.6 us at one row (cold, quantize included); output error 3.8% vs fp32
 (bf16: 0.16%); KLD vs the MXFP8 teacher 0.02130 against 0.02110 for the bf16 control (paired +0.0002, inside the
 noise), with every prompt chunk in FP8. The drafter (DSpark) keeps its own bf16 layers. INK2_QKVR_FP8_MAX: calls above
-this many rows keep the bf16 path (default: none - the bf16 weight is gone)."""
+this many rows keep the bf16 path (default: none - the bf16 weight is gone).
+
+INK2_QKVR_TACTIC=default (default) | tuned. mm_fp8's cuBLAS runner is a tunable one: FlashInfer's autotuner times the
+cuBLASLt algorithms for each call size at the first start, keeps the winners in its cache (the state directory) and
+runs them from then on. The algorithms add in different orders, so two state directories whose timing runs picked
+differently computed different bits: greedy texts parted (8 of 12 prompts identical between two caches, 12-01) and a
+near-tie after a 513K prompt fell the other way. `default` takes the autotuner out for this op: every call runs
+cuBLAS's own choice for its shape (the runner's fallback), which does not depend on a timing run or on the cache.
+`tuned` is 1.5's behaviour."""
 import math
 import os
 import sys
@@ -20,6 +28,7 @@ import torch
 from vllm.triton_utils import tl, triton
 
 ENABLE = os.environ.get("INK2_QKVR_FP8", "0") == "1"
+TACTIC = os.environ.get("INK2_QKVR_TACTIC", "default")
 _LOG = lambda m: sys.stderr.write(f"INK2_QKVR_FP8 {m}\n")
 
 
@@ -66,6 +75,9 @@ def install():
     from vllm.models.inkling2 import attention as A
     from vllm.models.inkling2 import model as M
     max_rows = int(os.environ.get("INK2_QKVR_FP8_MAX", "0")) or None
+    if TACTIC not in ("default", "tuned"):
+        raise ValueError(f"INK2_QKVR_TACTIC is default or tuned, not {TACTIC!r}")
+    from flashinfer.autotuner import autotune
     orig_layer_init = M.Inkling2DecoderLayer.__init__
 
     def layer_init(self, *a, **kw):
@@ -91,7 +103,11 @@ def install():
         w8, alpha, inv = fp8
 
         def mm(x, rows, i):
-            return mm_fp8(_quant8(x, inv[i]), w8[rows], alpha[i], torch.bfloat16, backend="cublas")
+            if TACTIC == "tuned":
+                return mm_fp8(_quant8(x, inv[i]), w8[rows], alpha[i], torch.bfloat16, backend="cublas")
+            # (Python runs when a step's CUDA graph is captured, not when it is replayed: the context costs nothing)
+            with autotune(False, skip_ops={"fp8_gemm"}):
+                return mm_fp8(_quant8(x, inv[i]), w8[rows], alpha[i], torch.bfloat16, backend="cublas")
         if self.is_local:
             return list(mm(x_q, slice(None), 0).split(self.split_sizes, dim=-1)[:6])
         q_side, kv_size = sum(self.split_sizes[:4]), self.split_sizes[4]
@@ -108,5 +124,7 @@ def install():
         w.data = saved
     A.Inkling2Attention.process_weights_after_loading = process_weights_after_loading
     A.Inkling2Attention._project = _project
-    _LOG("input projection in FP8 (cuBLAS) for every call" if max_rows is None else
-         f"input projection in FP8 for calls of up to {max_rows} rows (bf16 weight kept)")
+    _LOG(("input projection in FP8 (cuBLAS) for every call" if max_rows is None else
+          f"input projection in FP8 for calls of up to {max_rows} rows (bf16 weight kept)")
+         + ("; cuBLAS's own algorithm for every call size (no autotuned tactic)" if TACTIC == "default" else
+            "; the algorithm per call size is FlashInfer's autotuned one (INK2_QKVR_TACTIC=tuned)"))
