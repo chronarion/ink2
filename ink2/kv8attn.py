@@ -1,15 +1,30 @@
 """INK2_KV_BITS=8, decode and draft-verify attention on the 8-bit cache: the image's split-KV attention kernel
 (ops/attention.py `_rel_verify_kernel`: one CTA per split, KV head and request, tcgen05 MMAs, relative logits, sinks,
-gates) with a widening loader. The TMA warp loads each block's 8-bit K and V rows and the pages' exponent words into
-staging shared memory; a converter partition (4 warps) widens the codes to bf16 (int8 code x 2^e per 32 values, exact:
-one packed fixed-point unpack per two codes, see _CVT_ASM) into the shared-memory tiles the MMA warp reads; the
-image's MMA and softmax partitions run unchanged. The result is "the image's 16-bit kernel on the dequantized keys and
-values", bit for bit (the unit test runs both).
+gates) with a widening loader. The result is "the image's 16-bit kernel on the dequantized keys and values", bit for
+bit (the unit test runs both): the MMAs are the image's, on the same operands and in the same order, and the softmax
+partition is the image's own function.
 
-Shared memory: 2 staging stages (33 KiB each: K and V of 128 keys and their exponents) + 2 bf16 stages (64 KiB each)
-+ Q (16 KiB), against 3 bf16 stages + Q in the image's kernel. Global reads are 0.52 of the image's per key."""
+Pipeline of a CTA (one split of one request and KV head; a block is 128 keys):
+  - the TMA warp loads a block's 8-bit K rows, V rows and the pages' exponent words into staging shared memory (the
+    keys with the exponents and the values arrive on their own barriers);
+  - two converter partitions, one for the keys (4 warps: the first S = Q K^T of a CTA waits for them) and one for
+    the values (2 warps), widen the codes to bf16 (int8 code x 2^e per 32 values, exact: one packed fixed-point
+    unpack per two codes, see _CVT_ASM) into the tiles the MMA warp reads, 8 values per thread so that a warp
+    instruction stores whole rows;
+  - keys and values have their own tile stages: a key tile is free again when its S = Q K^T is done, a value tile
+    when its O += P V is done, a staging stage when both converters have read it. No partition waits for another
+    one's work on a later block.
+
+What bounds the kernel at long context is shared memory: stores pass at 64 to 110 bytes per cycle for the whole SM,
+whatever the number of warps (64 with two 128-bit stores per thread, 110 with whole rows per warp instruction), and
+a block is 33 KiB of codes from the TMA plus 64 KiB of bf16 from the converters (the image's kernel: 64 KiB from the
+TMA, far below its memory bound). Hence the store layout, the two converters (shared memory is never idle), and no
+L2 prefetch (nothing shared memory could use).
+
+Shared memory: 2 staging stages (33 KiB each: K and V codes of 128 keys and their exponents) + 2 key and 2 value
+tiles (32 KiB each) + Q (16 KiB), against 3 stages of bf16 K and V + Q in the image's kernel. Global reads are 0.52
+of the image's per key."""
 import os
-import sys
 
 import torch
 
@@ -18,69 +33,70 @@ from vllm.models.inkling2.ops import attention as A
 from vllm.triton_utils import gl, gluon, triton
 
 _bw = gl.nvidia.blackwell
-_LOG = lambda m: sys.stderr.write(f"INK2_KV8 {m}\n")
-STAGES8 = int(os.environ.get("INK2_KV8_STAGES8", "2"))
-STAGES16 = int(os.environ.get("INK2_KV8_STAGES16", "2"))
-CONV_WARPS = int(os.environ.get("INK2_KV8_CONV_WARPS", "4"))
-CONV_REGS = int(os.environ.get("INK2_KV8_CONV_REGS", "128"))
-PREFETCH = int(os.environ.get("INK2_KV8_PREFETCH", "6"))        # blocks of L2 prefetch ahead of the TMA (0: none)
+STAGES8 = int(os.environ.get("INK2_KV8_STAGES8", "2"))          # staging stages (8-bit K, V and exponents of a block)
+STAGES_K = int(os.environ.get("INK2_KV8_STAGES_K", "2"))        # bf16 key tiles
+STAGES_V = int(os.environ.get("INK2_KV8_STAGES_V", "2"))        # bf16 value tiles
+WARPS_K = int(os.environ.get("INK2_KV8_WARPS_K", "4"))          # warps of the key converter
+WARPS_V = int(os.environ.get("INK2_KV8_WARPS_V", "2"))          # warps of the value converter
+CONV_REGS = int(os.environ.get("INK2_KV8_CONV_REGS", "96"))     # registers per thread of the converters
 
 
 @gluon.jit
-def _v8_load_block(kv_desc, e_desc, k8_smem, v8_smem, e_smem, raw_ready, BlockTable, req, kv_head, stride_bt, n_first,
-                   num_splits, i, page_rows, head_cols, e_rows, e_row0, PAGE: gl.constexpr, BLOCK_N: gl.constexpr,
-                   D: gl.constexpr, STAGES8: gl.constexpr):
-    """TMA-load the 8-bit K and V rows of the split's block i into staging stage i % STAGES8, a page at a time, and
-    each page's exponent words of this KV head (K row, V row: one int32 = 4 exponent bytes per key)"""
+def _v8_page(BlockTable, req, stride_bt, n_first, num_splits, i, T: gl.constexpr, PAGE: gl.constexpr,
+             BLOCK_N: gl.constexpr):
+    """the cache page of part T (0, 1) of the split's block i (a block on one page: that page)"""
+    SUB: gl.constexpr = min(PAGE, BLOCK_N)
+    TT: gl.constexpr = min(T, BLOCK_N // SUB - 1)
+    return gl.load(BlockTable + req * stride_bt + ((n_first + i * num_splits) * BLOCK_N + TT * SUB) // PAGE)
+
+
+@gluon.jit
+def _v8_load_block(kv_desc, e_desc, k8_smem, v8_smem, e_smem, raw_ready, page0, page1, kv_head, n_first, num_splits,
+                   i, page_rows, head_cols, e_rows, e_row0, PAGE: gl.constexpr, BLOCK_N: gl.constexpr,
+                   D: gl.constexpr, STAGES8: gl.constexpr, PART: gl.constexpr):
+    """TMA-load the 8-bit rows of the split's block i (on the cache pages page0, page1) into staging stage
+    i % STAGES8, a page at a time: the keys and each page's exponent words of this KV head (K row, V row: one
+    int32 = 4 exponent bytes per key; PART 0), the values (PART 1) or both (PART 2). The keys and the values arrive
+    on their own barriers (2 stage, 2 stage + 1): the key converter starts on a block's keys while its values are
+    still on the way"""
     SUB: gl.constexpr = min(PAGE, BLOCK_N)
     NP: gl.constexpr = BLOCK_N // SUB
-    block_table = BlockTable + req * stride_bt
+    gl.static_assert(NP <= 2)
     key = (n_first + i * num_splits) * BLOCK_N
     stage = i % STAGES8
-    _bw.mbarrier.expect(raw_ready.index(stage), 2 * BLOCK_N * D + NP * 2 * SUB * 4)
+    if PART != 1:
+        _bw.mbarrier.expect(raw_ready.index(2 * stage), BLOCK_N * D + NP * 2 * SUB * 4)
+    if PART != 0:
+        _bw.mbarrier.expect(raw_ready.index(2 * stage + 1), BLOCK_N * D)
     for t in gl.static_range(NP):
-        page = gl.load(block_table + (key + t * SUB) // PAGE)
+        if t == 0:
+            page = page0
+        else:
+            page = page1
         row = page * page_rows + (key + t * SUB) % PAGE
         col = kv_head * head_cols
-        _bw.tma.async_load(kv_desc, [row, col], raw_ready.index(stage), k8_smem.index(stage).slice(t * SUB, SUB))
-        _bw.tma.async_load(kv_desc, [row, col + D], raw_ready.index(stage), v8_smem.index(stage).slice(t * SUB, SUB))
-        _bw.tma.async_load(e_desc, [page * e_rows + e_row0 + 2 * kv_head, 0], raw_ready.index(stage),
-                           e_smem.index(stage * NP + t))
-
-
-_PREFETCH_ASM = gl.constexpr("prefetch.global.L2 [$1]; mov.u32 $0, 0;")
-
-
-@gluon.jit
-def _v8_prefetch(Cache, BlockTable, req, stride_bt, kv_head, key0, page_bytes, PAGE: gl.constexpr,
-                 BLOCK_N: gl.constexpr, HKV: gl.constexpr, D: gl.constexpr):
-    """L2 prefetch of one block's 8-bit K | V rows of this KV head (two 128-byte lines per key): with two staging
-    stages the TMA alone keeps too few bytes in flight to cover the memory latency"""
-    L1: gl.constexpr = gl.BlockedLayout([1], [32], [1], [0])
-    r = gl.arange(0, 2 * BLOCK_N, L1)
-    key = key0 + r // 2
-    page = gl.load(BlockTable + req * stride_bt + key // PAGE).to(gl.int64)
-    ptr = Cache + page * page_bytes + (key % PAGE) * (HKV * 2 * D) + kv_head * (2 * D) + (r % 2) * D
-    gl.inline_asm_elementwise(_PREFETCH_ASM, "=r,l", [ptr], dtype=gl.int32, is_pure=False, pack=1)
+        if PART != 1:
+            _bw.tma.async_load(kv_desc, [row, col], raw_ready.index(2 * stage),
+                               k8_smem.index(stage).slice(t * SUB, SUB))
+            _bw.tma.async_load(e_desc, [page * e_rows + e_row0 + 2 * kv_head, 0], raw_ready.index(2 * stage),
+                               e_smem.index(stage * NP + t))
+        if PART != 0:
+            _bw.tma.async_load(kv_desc, [row, col + D], raw_ready.index(2 * stage + 1),
+                               v8_smem.index(stage).slice(t * SUB, SUB))
 
 
 @gluon.jit
 def _v8_load(kv_desc, e_desc, k8_smem, v8_smem, e_smem, raw_ready, raw_empty, BlockTable, req, kv_head, stride_bt,
-             n_first, num_splits, num_pre, num_iters, page_rows, head_cols, e_rows, e_row0, Cache, page_bytes, seqlen_k,
-             PAGE: gl.constexpr, BLOCK_N: gl.constexpr, D: gl.constexpr, STAGES8: gl.constexpr, HKV: gl.constexpr,
-             PF: gl.constexpr):
-    """the TMA warp: the split's blocks after the first num_pre, with an L2 prefetch PF blocks ahead"""
-    for j in gl.static_range(PF):
-        if j < num_iters:
-            _v8_prefetch(Cache, BlockTable, req, stride_bt, kv_head, (n_first + j * num_splits) * BLOCK_N, page_bytes,
-                         PAGE, BLOCK_N, HKV, D)
+             n_first, num_splits, num_pre, num_iters, page_rows, head_cols, e_rows, e_row0, PAGE: gl.constexpr,
+             BLOCK_N: gl.constexpr, D: gl.constexpr, STAGES8: gl.constexpr):
+    """the TMA warp: the split's blocks after the first num_pre, as the staging stages come free (a block's page ids
+    are read before the wait for its stage)"""
     for i in range(num_pre, num_iters):
-        if i + PF < num_iters:
-            _v8_prefetch(Cache, BlockTable, req, stride_bt, kv_head, (n_first + (i + PF) * num_splits) * BLOCK_N,
-                         page_bytes, PAGE, BLOCK_N, HKV, D)
+        page0 = _v8_page(BlockTable, req, stride_bt, n_first, num_splits, i, 0, PAGE, BLOCK_N)
+        page1 = _v8_page(BlockTable, req, stride_bt, n_first, num_splits, i, 1, PAGE, BLOCK_N)
         _bw.mbarrier.wait(raw_empty.index(i % STAGES8), (i // STAGES8 & 1) ^ 1)
-        _v8_load_block(kv_desc, e_desc, k8_smem, v8_smem, e_smem, raw_ready, BlockTable, req, kv_head, stride_bt,
-                       n_first, num_splits, i, page_rows, head_cols, e_rows, e_row0, PAGE, BLOCK_N, D, STAGES8)
+        _v8_load_block(kv_desc, e_desc, k8_smem, v8_smem, e_smem, raw_ready, page0, page1, kv_head, n_first,
+                       num_splits, i, page_rows, head_cols, e_rows, e_row0, PAGE, BLOCK_N, D, STAGES8, 2)
 
 
 # int8 codes x 2^e -> bf16, 8 values (one thread's run of a row) per instance, with the packed fixed-point unpack
@@ -125,10 +141,10 @@ def _v8_widen(raw_smem, dst_smem, ew, gsel, L: gl.constexpr):
 
 
 @gluon.jit
-def _v8_convert(k8_smem, v8_smem, e_smem, k_smem, v_smem, raw_ready, raw_empty, kv_ready, kv_empty, num_iters,
-                PAGE: gl.constexpr, BLOCK_N: gl.constexpr, D: gl.constexpr, STAGES8: gl.constexpr,
-                STAGES: gl.constexpr):
-    """the converter partition: staging (8-bit codes and the pages' exponent words) -> bf16 tiles"""
+def _v8_convert(x8_smem, e_smem, x_smem, raw_ready, raw_empty, x_ready, x_empty, num_iters, PAGE: gl.constexpr,
+                BLOCK_N: gl.constexpr, D: gl.constexpr, STAGES8: gl.constexpr, SX: gl.constexpr, WHICH: gl.constexpr):
+    """a converter partition: the keys (WHICH 0) or the values (WHICH 1) of every block, staging (8-bit codes and
+    the pages' exponent words) -> bf16 tile; the staging stage is free again when both partitions have read it"""
     NW: gl.constexpr = gl.num_warps()
     SUB: gl.constexpr = min(PAGE, BLOCK_N)
     NP: gl.constexpr = BLOCK_N // SUB
@@ -140,31 +156,51 @@ def _v8_convert(k8_smem, v8_smem, e_smem, k_smem, v_smem, raw_ready, raw_empty, 
     e_rows = e_smem._reinterpret(gl.int32, [STAGES8 * NP * 2, SUB], gl.SwizzledSharedLayout(1, 1, 1, order=[0]))
     for i in range(num_iters):
         s8 = i % STAGES8
-        s = i % STAGES
-        _bw.mbarrier.wait(raw_ready.index(s8), i // STAGES8 & 1)
-        _bw.mbarrier.wait(kv_empty.index(s), (i // STAGES & 1) ^ 1)
+        _bw.mbarrier.wait(raw_ready.index(2 * s8), i // STAGES8 & 1)        # the keys and the exponent words
+        if WHICH == 1:
+            _bw.mbarrier.wait(raw_ready.index(2 * s8 + 1), i // STAGES8 & 1)
+        _bw.mbarrier.wait(x_empty.index(i % SX), (i // SX & 1) ^ 1)
         for t in gl.static_range(NP):
-            ek = e_rows.index((s8 * NP + t) * 2).load(gl.SliceLayout(1, L))
-            ev = e_rows.index((s8 * NP + t) * 2 + 1).load(gl.SliceLayout(1, L))
-            _v8_widen(k8_smem.index(s8).slice(t * SUB, SUB), k_smem.index(s).slice(t * SUB, SUB), ek, gsel, L)
-            _v8_widen(v8_smem.index(s8).slice(t * SUB, SUB), v_smem.index(s).slice(t * SUB, SUB), ev, gsel, L)
-        _bw.mbarrier.arrive(raw_empty.index(s8), count=1)
+            ew = e_rows.index((s8 * NP + t) * 2 + WHICH).load(gl.SliceLayout(1, L))
+            _v8_widen(x8_smem.index(s8).slice(t * SUB, SUB), x_smem.index(i % SX).slice(t * SUB, SUB), ew, gsel, L)
         _bw.fence_async_shared()
-        _bw.mbarrier.arrive(kv_ready.index(s), count=1)
+        _bw.mbarrier.arrive(x_ready.index(i % SX), count=1)
+        _bw.mbarrier.arrive(raw_empty.index(s8), count=1)
+
+
+@gluon.jit
+def _v8_mma(q_smem, k_smem, v_smem, s_tmem, o_tmem, k_ready, k_empty, v_ready, v_empty, s_ready, p_ready, o_done,
+            o_final, num_iters, BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr, SK: gl.constexpr, SV: gl.constexpr):
+    """the image's `_verify_mma` (S = Q K^T for block i, then O += P V for block i - 1: the same MMAs in the same
+    order) with separate key and value stages: a key tile is free again when its S is done, a value tile when its
+    P V is done"""
+    for i in range(num_iters + 1):
+        if i < num_iters:
+            _bw.mbarrier.wait(k_ready.index(i % SK), i // SK & 1)
+            _bw.tcgen05_mma(q_smem, k_smem.index(i % SK).permute((1, 0)), s_tmem.index(i % 2), use_acc=False,
+                            mbarriers=[s_ready.index(i % 2), k_empty.index(i % SK)])
+        if i > 0:
+            j = i - 1
+            _bw.mbarrier.wait(p_ready.index(j % 2), j // 2 & 1)
+            _bw.mbarrier.wait(v_ready.index(j % SV), j // SV & 1)
+            _bw.tcgen05_mma(A._verify_p(s_tmem, j % 2, BLOCK_M, BLOCK_N), v_smem.index(j % SV), o_tmem, use_acc=j > 0,
+                            mbarriers=[v_empty.index(j % SV), o_done])
+    _bw.tcgen05_commit(o_final)
 
 
 @gluon.jit
 def _rel_verify8_kernel(
-    Q, kv_desc, e_desc, Cache, Rel, BlockTable, SeqLens, CuSeqlensQ, OPart, LsePart, Gate, Sink, Y,
+    Q, kv_desc, e_desc, Rel, BlockTable, SeqLens, CuSeqlensQ, OPart, LsePart, Gate, Sink, Y,
     softmax_scale, stride_q_t, stride_rel_t, stride_bt, stride_gate, stride_sink, page_rows, head_cols, e_rows,
-    e_row0, page_bytes, num_splits, num_tokens,
+    e_row0, num_splits, num_tokens,
     H: gl.constexpr, HKV: gl.constexpr, D: gl.constexpr, REL: gl.constexpr, REL_PAD: gl.constexpr,
     PAGE: gl.constexpr, IS_LOCAL: gl.constexpr, BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr,
-    FA_BLOCK: gl.constexpr, STAGES8: gl.constexpr, STAGES: gl.constexpr, FUSE_GATE: gl.constexpr,
-    DRAFT: gl.constexpr, WINDOW: gl.constexpr, CONV_WARPS: gl.constexpr, CONV_REGS: gl.constexpr, PF: gl.constexpr,
+    FA_BLOCK: gl.constexpr, STAGES8: gl.constexpr, SK: gl.constexpr, SV: gl.constexpr, FUSE_GATE: gl.constexpr,
+    DRAFT: gl.constexpr, WINDOW: gl.constexpr, WARPS_K: gl.constexpr, WARPS_V: gl.constexpr,
+    CONV_REGS: gl.constexpr,
 ):
     """one split of one request and KV head over the 8-bit cache (see the module docstring); the per-split setup is
-    the image's `_rel_verify_kernel`'s, the MMA and softmax partitions are the image's"""
+    the image's `_rel_verify_kernel`'s"""
     G: gl.constexpr = H // HKV
     split = gl.program_id(0)
     kv_head = gl.program_id(1)
@@ -204,25 +240,31 @@ def _rel_verify8_kernel(
     v8_smem = gl.allocate_shared_memory(gl.uint8, [STAGES8, BLOCK_N, D], kv_desc.layout)
     SUB: gl.constexpr = min(PAGE, BLOCK_N)
     e_smem = gl.allocate_shared_memory(gl.int32, [STAGES8 * (BLOCK_N // SUB), 2, SUB], e_desc.layout)
-    k_smem = gl.allocate_shared_memory(gl.bfloat16, [STAGES, BLOCK_N, D], bf_layout)
-    v_smem = gl.allocate_shared_memory(gl.bfloat16, [STAGES, BLOCK_N, D], bf_layout)
+    k_smem = gl.allocate_shared_memory(gl.bfloat16, [SK, BLOCK_N, D], bf_layout)
+    v_smem = gl.allocate_shared_memory(gl.bfloat16, [SV, BLOCK_N, D], bf_layout)
     s_tmem = _bw.allocate_tensor_memory(gl.float32, [2, BLOCK_M, BLOCK_N], s_layout)
     o_tmem = _bw.allocate_tensor_memory(gl.float32, [BLOCK_M, D], o_layout)
     bar_layout: gl.constexpr = _bw.mbarrier.MBarrierLayout()
-    raw_ready = gl.allocate_shared_memory(gl.int64, [STAGES8, 1], bar_layout)
+    raw_ready = gl.allocate_shared_memory(gl.int64, [2 * STAGES8, 1], bar_layout)
     raw_empty = gl.allocate_shared_memory(gl.int64, [STAGES8, 1], bar_layout)
-    kv_ready = gl.allocate_shared_memory(gl.int64, [STAGES, 1], bar_layout)
-    kv_empty = gl.allocate_shared_memory(gl.int64, [STAGES, 1], bar_layout)
+    k_ready = gl.allocate_shared_memory(gl.int64, [SK, 1], bar_layout)
+    k_empty = gl.allocate_shared_memory(gl.int64, [SK, 1], bar_layout)
+    v_ready = gl.allocate_shared_memory(gl.int64, [SV, 1], bar_layout)
+    v_empty = gl.allocate_shared_memory(gl.int64, [SV, 1], bar_layout)
     s_ready = gl.allocate_shared_memory(gl.int64, [2, 1], bar_layout)
     p_ready = gl.allocate_shared_memory(gl.int64, [2, 1], bar_layout)
     o_done = gl.allocate_shared_memory(gl.int64, [1], bar_layout)
     o_final = gl.allocate_shared_memory(gl.int64, [1], bar_layout)
     for k in gl.static_range(STAGES8):
-        _bw.mbarrier.init(raw_ready.index(k), count=1)
-        _bw.mbarrier.init(raw_empty.index(k), count=1)
-    for k in gl.static_range(STAGES):
-        _bw.mbarrier.init(kv_ready.index(k), count=1)
-        _bw.mbarrier.init(kv_empty.index(k), count=1)
+        _bw.mbarrier.init(raw_ready.index(2 * k), count=1)
+        _bw.mbarrier.init(raw_ready.index(2 * k + 1), count=1)
+        _bw.mbarrier.init(raw_empty.index(k), count=2)                      # one arrival per converter partition
+    for k in gl.static_range(SK):
+        _bw.mbarrier.init(k_ready.index(k), count=1)
+        _bw.mbarrier.init(k_empty.index(k), count=1)
+    for k in gl.static_range(SV):
+        _bw.mbarrier.init(v_ready.index(k), count=1)
+        _bw.mbarrier.init(v_empty.index(k), count=1)
     for k in gl.static_range(2):
         _bw.mbarrier.init(s_ready.index(k), count=1)
         _bw.mbarrier.init(p_ready.index(k), count=1)
@@ -230,14 +272,18 @@ def _rel_verify8_kernel(
     _bw.mbarrier.init(o_final, count=1)
     _bw.fence_async_shared()
     gl.barrier()
-    # cached key blocks (before the new tokens) load while the producer of Q and the new keys (PDL) finishes
+    # cached key blocks (before the new tokens) load while the producer of Q and the new keys (PDL) finishes, their
+    # keys first
     num_old = gl.maximum(gl.cdiv(past // BLOCK_N - n_first, num_splits), 0)
     num_pre = gl.minimum(gl.minimum(num_old, num_iters), STAGES8)
-    for i in gl.static_range(STAGES8):
-        if i < num_pre:
-            _v8_load_block(kv_desc, e_desc, k8_smem, v8_smem, e_smem, raw_ready, BlockTable, req, kv_head,
-                           stride_bt, n_first, num_splits, i, page_rows, head_cols, e_rows, e_row0, PAGE, BLOCK_N, D,
-                           STAGES8)
+    for part in gl.static_range(2):
+        for i in gl.static_range(STAGES8):
+            if i < num_pre:
+                _v8_load_block(kv_desc, e_desc, k8_smem, v8_smem, e_smem, raw_ready,
+                               _v8_page(BlockTable, req, stride_bt, n_first, num_splits, i, 0, PAGE, BLOCK_N),
+                               _v8_page(BlockTable, req, stride_bt, n_first, num_splits, i, 1, PAGE, BLOCK_N),
+                               kv_head, n_first, num_splits, i, page_rows, head_cols, e_rows, e_row0, PAGE, BLOCK_N,
+                               D, STAGES8, part)
     gl.inline_asm_elementwise("griddepcontrol.wait; // $0", "=r", [], dtype=gl.int32, is_pure=False, pack=1)
     q = gl.load(q_ptrs + offs_d[None, :], mask=row_valid[:, None], other=0.0)
     q_smem = gl.allocate_shared_memory(gl.bfloat16, [BLOCK_M, D], smem_layout, q)
@@ -252,14 +298,16 @@ def _rel_verify8_kernel(
                                  BLOCK_N, FA_BLOCK, FUSE_GATE, DRAFT, WINDOW)),
             (_v8_load, (kv_desc, e_desc, k8_smem, v8_smem, e_smem, raw_ready, raw_empty, BlockTable, req, kv_head,
                         stride_bt, n_first, num_splits, num_pre, num_iters, page_rows, head_cols, e_rows, e_row0,
-                        Cache, page_bytes, seqlen_k, PAGE, BLOCK_N, D, STAGES8, HKV, PF)),
-            (A._verify_mma, (q_smem, k_smem, v_smem, s_tmem, o_tmem, kv_ready, kv_empty, s_ready, p_ready, o_done,
-                             o_final, num_iters, BLOCK_M, BLOCK_N, STAGES)),
-            (_v8_convert, (k8_smem, v8_smem, e_smem, k_smem, v_smem, raw_ready, raw_empty, kv_ready, kv_empty,
-                           num_iters, PAGE, BLOCK_N, D, STAGES8, STAGES)),
+                        PAGE, BLOCK_N, D, STAGES8)),
+            (_v8_mma, (q_smem, k_smem, v_smem, s_tmem, o_tmem, k_ready, k_empty, v_ready, v_empty, s_ready, p_ready,
+                       o_done, o_final, num_iters, BLOCK_M, BLOCK_N, SK, SV)),
+            (_v8_convert, (k8_smem, e_smem, k_smem, raw_ready, raw_empty, k_ready, k_empty, num_iters, PAGE, BLOCK_N,
+                           D, STAGES8, SK, 0)),
+            (_v8_convert, (v8_smem, e_smem, v_smem, raw_ready, raw_empty, v_ready, v_empty, num_iters, PAGE, BLOCK_N,
+                           D, STAGES8, SV, 1)),
         ],
-        [1, 1, CONV_WARPS],
-        [24, 24, CONV_REGS],
+        [1, 1, WARPS_K, WARPS_V],
+        [24, 24, CONV_REGS, CONV_REGS],
     )
 
 
@@ -306,13 +354,13 @@ def decode_attention8(q, key_cache, value_cache, out, rel_gate_sinks, block_tabl
     e_desc = gluon.nvidia.hopper.TensorDescriptor.from_tensor(
         e_tab, eblock, gl.NVMMASharedLayout(swizzle_byte_width=0, element_bitwidth=32, rank=2))
     _rel_verify8_kernel[grid](
-        q, kv_desc, e_desc, kv_cache, rel_logits, block_table, cache_seqlens, cu_seqlens_q, o_part, lse_part, gate,
-        sinks, out, softmax_scale, q.stride(0), rel_logits.stride(0), block_table.stride(0), gate.stride(0),
-        sinks.stride(0), page_bytes // row, C, e_rows, e_row0, page_bytes, num_splits, num_tokens,
+        q, kv_desc, e_desc, rel_logits, block_table, cache_seqlens, cu_seqlens_q, o_part, lse_part, gate, sinks, out,
+        softmax_scale, q.stride(0), rel_logits.stride(0), block_table.stride(0), gate.stride(0), sinks.stride(0),
+        page_bytes // row, C, e_rows, e_row0, num_splits, num_tokens,
         H=num_heads, HKV=num_kv_heads, D=head_dim, REL=extent, REL_PAD=extent + 2 * A._FA4_BLOCK_N, PAGE=page,
         IS_LOCAL=window > 0, BLOCK_M=A._VERIFY_BLOCK_M, BLOCK_N=A._FA4_BLOCK_N, FA_BLOCK=A._FA4_BLOCK_N,
-        STAGES8=STAGES8, STAGES=STAGES16, FUSE_GATE=fuse_gate, DRAFT=draft, WINDOW=window,
-        CONV_WARPS=CONV_WARPS, CONV_REGS=CONV_REGS, PF=PREFETCH, num_warps=4, launch_pdl=True,
+        STAGES8=STAGES8, SK=STAGES_K, SV=STAGES_V, FUSE_GATE=fuse_gate, DRAFT=draft, WINDOW=window,
+        WARPS_K=WARPS_K, WARPS_V=WARPS_V, CONV_REGS=CONV_REGS, num_warps=4, launch_pdl=True,
     )
     if fuse_gate:
         out[num_actual_tokens:].zero_()
