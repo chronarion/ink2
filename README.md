@@ -163,6 +163,10 @@ requests) makes the start-up rule pick a smaller set of experts from `placement/
 `MAXBT=8192` leaves more memory for both at slower prompt reading. `ink2.sh` prints the cache's size at the start and
 says so if it is below what was asked.
 
+`KV_BITS=8` (8-bit keys and values, see [How it works](#how-it-works)) halves the memory a token takes, so a large
+cache costs far fewer experts: `long-rtx-fast` with `KV_BITS=8` keeps 9,824 experts in GPU memory, more than
+`rtx-fast` with 16 bits, and {LONGKV} tokens of KV cache. {LONGSPEED}
+
 ## How it works
 
 - **Three places for expert weights (`rtx-fast`).** Each of the 48 MoE layers has 384 experts. The ones the model
@@ -282,6 +286,24 @@ says so if it is below what was asked.
   profile's placements that still leaves the KV cache its room, from the GPU's free memory, and `KV_STRICT=1` refuses
   to start below it. Placements grow in steps of 16 experts per layer: `gb300` keeps 9,680 experts in GPU memory,
   `rtx` 8,960 plus a 92 GB band on the RTX.
+- **8-bit keys and values (`KV_BITS=8`, optional).** For every token, each layer keeps a key and a value of 128 numbers
+  per attention head in the KV cache, as 16-bit numbers. With `KV_BITS=8` they are stored as 8-bit whole numbers with
+  one power-of-two scale for every 32 of them (the 8-bit integer format of the MX specification, with the scale chosen
+  so that no number is clipped): 8.25 bits per number instead of 16, so a token's keys and values take 52% of the
+  memory. A power-of-two scale keeps every stored number an exact 16-bit number, so the kernels widen them back without
+  rounding. Decode steps, the draft model's included, read the cache through their own attention kernel: it widens the
+  8-bit numbers in the GPU's on-chip memory and from there computes exactly what the 16-bit kernel computes on those
+  values. Prompt chunks first widen the pages they read into a 16-bit buffer (one layer of a full-length request: 4 GiB
+  at 1M tokens) and run the usual prompt kernel on it. So the outputs are those of a 16-bit cache that holds the rounded
+  numbers, bit for bit (prompt log-probabilities, greedy texts, greedy continuations of prompts up to 159K tokens and
+  the KL test's logits). The placement rule counts the smaller cache, and the memory it frees goes to experts: `gb300`
+  keeps 10,464 experts in GPU memory instead of 9,680, `rtx` 9,968 instead of 8,960 and `rtx-fast` 11,296 instead of
+  9,376. {SPEED}. A larger `KV_STREAMS` gives the memory to context instead: with `gb300`'s 16-bit expert set
+  (`INK2_PLACEMENT=placement/gen-count182-s16.json`) the cache holds 1.97M tokens instead of 1.13M. What it costs: the
+  KL divergence of the next-token distributions from the 8-bit release stays within 0.0014 of the 16-bit cache's (see
+  [Output quality](#output-quality)); the needle check finds all 7 needles in `gb300` (prompts of 129K, 513K and 996K
+  tokens), as with 16 bits. `KV_BITS=16`, the default, keeps the keys and values as the model computes them; the
+  bit-for-bit checks elsewhere in this README were run with it.
 - **Prompt reading.** Reading a prompt streams most of the model's experts from Grace memory once per chunk of 16,384
   tokens, so the link to Grace memory sets the speed. While a layer's attention runs, the GPU's copy engines bring the
   next layer's most used Grace-resident experts into a 3 GB buffer in GPU memory, and the prompt's expert step
@@ -326,6 +348,13 @@ that every step goes through the band (smaller steps than above, hence the sligh
 The chunk size changes the order of a few sums: an 8,512-token
 prompt read in one chunk instead of two moves a token's log-probability by 0.002 on average, with the same most likely
 token at 8,502 of 8,511 positions.
+
+With `KV_BITS=8` (8-bit keys and values, see [How it works](#how-it-works)), whole windows give 0.0177 for `gb300`
+and 0.0216 for `rtx-fast` (same top token 96.20% and 95.91%), as close as with 16 bits; in 32-token steps the 8-bit
+cache adds about 0.001: 0.0190 for `gb300` and `rtx` (16 bits: 0.0177) and 0.0218 for `rtx-fast` (16 bits: 0.0210;
+same top token 96.03%, 95.99% and 95.75%). Measured against the 16-bit server itself, it moves the next-token
+distributions about as much as reading the prompts in other chunks does: KL 0.015 between the 16-bit and the 8-bit
+`gb300` server, 0.014 between the 16-bit `gb300` server reading in whole windows and in 32-token steps.
 
 Checks run on this release (each profile; `gb300` / `rtx` / `rtx-fast`):
 
@@ -429,6 +458,8 @@ same mean log-likelihood.
   the top probability of each draft's distribution and cuts the rows of a step that is already drafted.
 - **8-bit attention projection**: the E4M3 format of Micikevicius et al., [FP8 Formats for Deep
   Learning](https://arxiv.org/abs/2209.05433), computed with cuBLAS through FlashInfer.
+- **8-bit keys and values**: the shared power-of-two scale per block of 32 numbers is the microscaling (MX) format of
+  Rouhani et al., [Microscaling Data Formats for Deep Learning](https://arxiv.org/abs/2310.10537).
 - **The custom DeepGEMM megakernel**: DeepGEMM (DeepSeek,
   [deepseek-ai/DeepGEMM](https://github.com/deepseek-ai/DeepGEMM), MIT; vLLM's fork in the image), whose NVFP4
   mega-MoE kernel it is built from; MonoMoE (Gong et al., [arXiv:2609.04244](https://arxiv.org/abs/2609.04244)), one
@@ -474,10 +505,12 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `MAXSEQS` | 32 | maximum requests decoded together |
 | `MAXBT` | 16384 | prompt tokens per step. More reads prompts faster and needs more memory: 16384 with its 3 GB staging buffer takes about 7.5 GiB more than 8192; with `MAXBT=8192` that memory goes to the experts instead (faster at 8-16 requests, prompts read about 30% slower) |
 | `KV_STREAMS` | 1.06 (`long-rtx-fast`: 2.06) | how many requests of `MAXLEN` tokens the KV cache should hold: `up` prints what it holds and says so if that is less (`KV_STRICT=1`: it then stops the server). Below one request vLLM does not start at all |
+| `KV_BITS` | 16 | `8`: the keys and values in the KV cache as 8-bit numbers with a power-of-two scale per 32 numbers (`ink2/kv8.py`): 52% of the memory per token, which the placement rule gives to experts (a larger `KV_STREAMS` gives it to context); `16`: the model's own 16-bit numbers |
+| `INK2_KV8_PROMPT_TOKENS` | `MAXLEN` | with `KV_BITS=8`: how many tokens the 16-bit buffer for prompt chunks holds (one layer, 4,096 bytes per token). Smaller saves that memory; a longer context is then read in pieces whose sums run in another order |
 | `GPU_MEM_UTIL` | 0.98 (`gb300` at `MAXBT` above 8192 with `ALLOC_CONF=`: 0.975) | share of GPU memory vLLM may use (it keeps its own margin for peaks on top of what it measures at the start) |
 | `SPEC` | `rtx-fast` and `rtx`: DSpark (3 / 1 / 0 drafts for 1 / 2-16 / 17+ requests; `rtx-fast` with `INK2_DRAFT_CUT=1`: up to 5 / 1 / 0); `gb300`: off | vLLM `--speculative-config` JSON; empty turns drafting off; `on` is the profile's own drafting (`gb300`: 2 drafts for 1-4 requests, none above, and a smaller expert set that leaves room for the draft model) |
 | `EXTRA_ARGS` | | more `vllm serve` arguments |
-| `INK2_PLACEMENT` | the largest of the profile's files that leaves the KV cache `KV_STREAMS` requests of `MAXLEN` tokens, by the GPU's free memory at the start. On an idle DGX Station GB300: `gb300` `placement/gen-count182-s16.json` (with drafting `gen-count169-s16.json`), `rtx` `placement/band4-all-92-count168-dspark.json` (with `MAXBT=8192` the 189 and 172 GiB files), `rtx-fast` `placement-dspark.json` in `FAST_DIR`, `long-rtx-fast` `placement/fast-dspark-count129.json` | which experts stay in GPU memory and on the RTX (JSON: per layer the experts most used first, how many stay in GPU memory and how many go to the RTX). The files differ only in where an expert's bytes lie. Setting it skips the rule |
+| `INK2_PLACEMENT` | the largest of the profile's files that leaves the KV cache `KV_STREAMS` requests of `MAXLEN` tokens, by the GPU's free memory at the start. On an idle DGX Station GB300: `gb300` `placement/gen-count182-s16.json` (with drafting `gen-count169-s16.json`), `rtx` `placement/band4-all-92-count168-dspark.json` (with `MAXBT=8192` the 189 and 172 GiB files), `rtx-fast` `placement-dspark.json` in `FAST_DIR`, `long-rtx-fast` `placement/fast-dspark-count129.json`; with `KV_BITS=8` larger ones (see the placement files below) | which experts stay in GPU memory and on the RTX (JSON: per layer the experts most used first, how many stay in GPU memory and how many go to the RTX). The files differ only in where an expert's bytes lie. Setting it skips the rule |
 | `INK2_BAND` | (fast: `band/` in `FAST_DIR`) | the RTX's 3-bit expert files |
 | `INK2_BAND_MAX`, `INK2_BAND_MIN_T` | 64 (`rtx`: 32), 1 | calls of this many tokens use the RTX (longer ones read the Grace-resident copies) |
 | `INK2_EXPERT_OVERRIDE` | (fast: `gptq40/` in `FAST_DIR`) | per-layer expert weights that replace the checkpoint's (layers 40-47) |
@@ -544,9 +577,13 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `rtx/moe3i.py`, `rtx/moe3i.cu` | the RTX's 3-bit trellis expert kernel (built at the first start) |
 | `inc/` | links to CUDA headers inside the image that its default include path lacks (for the kernel builds) |
 | `tools/mkplace.py`, `mkplace4.py`, `mkplace_small.py`, `plsize.py` | a placement from routing counts and a GPU memory budget; the RTX band of `rtx`; a smaller GPU set around a band that stays (`long-rtx-fast`); what a placement takes in GPU memory |
+| `ink2/kv8.py`, `ink2/kv8attn.py`, `ink2/kv8prompt.py` | `KV_BITS=8`: the 8-bit cache's layout and its store; the decode and draft attention kernel that widens it; the prompt chunks' 16-bit buffer |
+| `tools/test_kv8_store.py`, `test_kv8_decode.py`, `test_kv8_prompt.py` | `KV_BITS=8`'s tests: the store against a reference, the decode and prompt paths against the image's kernels on the widened numbers (bit for bit) |
+| `tools/mkplace_large.py` | a larger GPU set around a band that stays (`rtx-fast` with `KV_BITS=8`) |
 | `placement/gen-count182-s16.json`, `gen-count189-s16.json` | `gb300`'s placements: 9,680 experts in GPU memory (the default with 16,384-token prompt chunks; 182 GiB as bytes, 178.5 GiB with 6-bit scale codes) and 10,096 (with `MAXBT=8192`) |
 | `placement/gen-count180-s16.json`, `gen-count176-s16.json`, `gen-count184-s16.json` | the next smaller ones |
 | `placement/gen-count169-s16.json` | `gb300` with drafting (`SPEC=on`): 9,008 experts, which leave room for the draft model |
+| `placement/gen-count187-s16.json`, `gen-count194-s16.json` ... `gen-count206-s16.json`, `band4-all-92-count176-dspark.json` ... `count188`, `fast-dspark-count160.json` ... `count188` | larger sets for `KV_BITS=8`. On an idle station the rule takes `gen-count196-s16.json` for `gb300` (10,464 experts), `gen-count187-s16.json` with drafting (9,968), `band4-all-92-count182-dspark.json` for `rtx` (9,968 and the 92 GB band), `fast-dspark-count184.json` for `rtx-fast` (11,296; the band stays `rtx-fast`'s) and `fast-dspark-count160.json` for `long-rtx-fast` (9,824) |
 | `placement/gen-count167-s64.json`, `gen-count159-s64.json`, `gen-count154-s64.json`, `gen-count150-s16.json`, `gen-count138-s16.json` | smaller ones, taken when the GPU has less free memory or `KV_STREAMS` asks for a larger KV cache |
 | `placement/band4-all-92-count168-dspark.json`, `band4-all-92-count172-dspark.json`, `band4-all-92-count164-dspark.json`, `band4-*-86*.json` | the same for `rtx`: experts in GPU memory (168 GiB as bytes; 172 with `MAXBT=8192`) and on the RTX (92 GB) |
 | `placement/band4-all-92-count134-dspark.json`, `band4-all-92-count122-dspark.json` | smaller ones for `rtx` (a larger KV cache) |
