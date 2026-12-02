@@ -233,7 +233,7 @@ says so if it is below what was asked.
   prompts read 50-69% faster than in 1.4. The larger chunk alone gains nothing; with the larger buffer the link to
   Grace memory stays busy while attention runs. `MAXBT=8192` keeps 1.4's chunks and gives the memory to experts.
 - **The memory goes where it pays (1.5).** The KV cache keeps room for one request at the full 1M tokens plus 6%
-  (`KV_STREAMS`); vLLM may use 0.98 of the GPU's memory (0.975 for `gb300` with 16,384-token chunks, measured to leave
+  (`KV_STREAMS`); vLLM may use 0.98 of the GPU's memory (measured to leave
   at least 2 GiB free under load), and everything else holds experts. At the start `ink2.sh` picks the largest of the
   profile's placements that still leaves the KV cache its room, from the GPU's free memory, and `KV_STRICT=1` refuses
   to start below it. Placements now grow in steps of 16 experts per layer (before: 64): `gb300` keeps 176 GiB of
@@ -409,10 +409,10 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `MAXSEQS` | 32 | maximum requests decoded together |
 | `MAXBT` | 16384 | prompt tokens per step. More reads prompts faster and needs more memory: 16384 with its 3 GB staging buffer takes about 7.5 GiB more than 8192; with `MAXBT=8192` that memory goes to the experts instead (faster at 8-16 requests, prompts read about 30% slower) |
 | `KV_STREAMS` | 1.06 (`long-rtx-fast`: 2.06) | how many requests of `MAXLEN` tokens the KV cache should hold: `up` prints what it holds and says so if that is less (`KV_STRICT=1`: it then stops the server). Below one request vLLM does not start at all |
-| `GPU_MEM_UTIL` | 0.98 (`gb300` at `MAXBT` above 8192: 0.975) | share of GPU memory vLLM may use (it keeps its own margin for peaks on top of what it measures at the start) |
+| `GPU_MEM_UTIL` | 0.98 (`gb300` at `MAXBT` above 8192 with `ALLOC_CONF=`: 0.975) | share of GPU memory vLLM may use (it keeps its own margin for peaks on top of what it measures at the start) |
 | `SPEC` | `rtx-fast` and `rtx`: DSpark (3 / 1 / 0 drafts for 1 / 2-16 / 17+ requests); `gb300`: off | vLLM `--speculative-config` JSON; empty turns drafting off |
 | `EXTRA_ARGS` | | more `vllm serve` arguments |
-| `INK2_PLACEMENT` | the largest of the profile's files that leaves the KV cache `KV_STREAMS` requests of `MAXLEN` tokens, by the GPU's free memory at the start. On an idle DGX Station GB300: `gb300` `placement/gen-count176-s16.json`, `rtx` `placement/band4-all-92-count164-dspark.json` (with `MAXBT=8192` the 184 and 172 GiB files), `rtx-fast` `placement-dspark.json` in `FAST_DIR`, `long-rtx-fast` `placement/fast-dspark-count124.json` | which experts stay in GPU memory and on the RTX (JSON: per layer the experts most used first, how many stay in GPU memory and how many go to the RTX). The files differ only in where an expert's bytes lie. Setting it skips the rule |
+| `INK2_PLACEMENT` | the largest of the profile's files that leaves the KV cache `KV_STREAMS` requests of `MAXLEN` tokens, by the GPU's free memory at the start. On an idle DGX Station GB300: `gb300` `placement/gen-count182-s16.json`, `rtx` `placement/band4-all-92-count168-dspark.json` (with `MAXBT=8192` the 189 and 172 GiB files), `rtx-fast` `placement-dspark.json` in `FAST_DIR`, `long-rtx-fast` `placement/fast-dspark-count129.json` | which experts stay in GPU memory and on the RTX (JSON: per layer the experts most used first, how many stay in GPU memory and how many go to the RTX). The files differ only in where an expert's bytes lie. Setting it skips the rule |
 | `INK2_BAND` | (fast: `band/` in `FAST_DIR`) | the RTX's 3-bit expert files |
 | `INK2_BAND_MAX`, `INK2_BAND_MIN_T` | 64 (`rtx`: 32), 1 | calls of this many tokens use the RTX (longer ones read the Grace-resident copies) |
 | `INK2_EXPERT_OVERRIDE` | (fast: `gptq40/` in `FAST_DIR`) | per-layer expert weights that replace the checkpoint's (layers 40-47) |
@@ -429,6 +429,9 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `INK2_MEGA_MXFP8` | 1 | layers 40-47 (8-bit experts) take it too (0: their kernel chain) |
 | `INK2_BAND_PEER` | as `INK2_MEGA` | `rtx-fast` and `rtx`: the RTX's experts as one kernel per decode step (0: launches per layer) |
 | `INK2_BAND_PEER_MXFP8` | 1 | the same for the RTX's 8-bit experts of layers 40-47 (`rtx`) |
+| `INK2_EMBED_HOST` | 1 | the input embedding table (1.73 GiB) lies in Grace memory and is read in place (the same rows bit for bit; a 16,384-token prompt chunk gathers its rows in 0.4 ms); 0 keeps it in GPU memory |
+| `INK2_SF6` | 1 (with `INK2_MEGA=1`) | the block scales of the 4-bit experts in GPU memory as 6-bit codes: an expert takes 2.8% less there, with the same outputs bit for bit (the decode kernel reads the codes as they are; prompt chunks unpack a layer's codes into one shared buffer first); 0: scale bytes |
+| `ALLOC_CONF` | `expandable_segments:True` | PyTorch's allocator options for the server (`PYTORCH_CUDA_ALLOC_CONF`): about 1.5 GiB more free GPU memory under load; empty: PyTorch's defaults |
 | `INK2_STAGE_GB` | 3.0 (1.5 per 8,192 tokens of `MAXBT`; at `MAXBT=8192` and below 1.5, `rtx-fast`: 1.0) | the prompt staging buffer in GB (0: off) |
 | `INK2_STAGE_MIN` | 2048 | prompt chunks of at least this many tokens use the staging buffer |
 | `INK2_PDL` | 1 | small kernels let the next kernel start early (0: off; the outputs are the same either way) |
@@ -457,6 +460,8 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `ink2/route5.py`, `mega/route5.cu` | the routing kernel of 1.4 |
 | `ink2/peer.py`, `rtx/peer.cuh` | the RTX's one-kernel-per-step mode: the mailbox and its protocol |
 | `ink2/stage.py` | prompt staging: the copies and the staged expert step |
+| `ink2/embed.py` | the input embedding table in Grace memory |
+| `ink2/sf6.py`, `mega/sf6.cu` | 6-bit scale codes for the 4-bit experts in GPU memory: the rule, the pack and unpack kernels |
 | `ink2/band4.py`, `rtx4/moe4i.py`, `rtx4/moe4i.cu` | the RTX's kernel for the official 4- and 8-bit experts (`rtx`) |
 | `ink2/pdl.py` | lets three of the image's small kernels start their successor early |
 | `ink2/qkvr8.py` | the 8-bit attention input projection (`rtx-fast`) |
@@ -466,12 +471,13 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `ink2/debug.py` | `INK2_DEBUG` checks |
 | `rtx/moe3i.py`, `rtx/moe3i.cu` | the RTX's 3-bit trellis expert kernel (built at the first start) |
 | `inc/` | links to CUDA headers inside the image that its default include path lacks (for the kernel builds) |
-| `tools/mkplace.py`, `mkplace4.py`, `mkplace_small.py` | a placement from routing counts and a GPU memory budget; the RTX band of `rtx`; a smaller GPU set around a band that stays (`long-rtx-fast`) |
-| `placement/gen-count176-s16.json`, `gen-count184-s16.json` | `gb300`'s placements: 176 GiB of experts in GPU memory (the default with 16,384-token prompt chunks) and 184 GiB (with `MAXBT=8192`) |
+| `tools/mkplace.py`, `mkplace4.py`, `mkplace_small.py`, `plsize.py` | a placement from routing counts and a GPU memory budget; the RTX band of `rtx`; a smaller GPU set around a band that stays (`long-rtx-fast`); what a placement takes in GPU memory |
+| `placement/gen-count182-s16.json`, `gen-count189-s16.json` | `gb300`'s placements: 9,680 experts in GPU memory (the default with 16,384-token prompt chunks; 182 GiB as bytes, 178.5 GiB with 6-bit scale codes) and 10,096 (with `MAXBT=8192`) |
+| `placement/gen-count180-s16.json`, `gen-count176-s16.json`, `gen-count184-s16.json` | the next smaller ones (176 and 184 GiB were 1.5's defaults) |
 | `placement/gen-count167-s64.json`, `gen-count159-s64.json`, `gen-count154-s64.json`, `gen-count150-s16.json`, `gen-count138-s16.json` | smaller ones, taken when the GPU has less free memory or `KV_STREAMS` asks for a larger KV cache (167 GiB was 1.4's default) |
-| `placement/band4-all-92-count164-dspark.json`, `band4-all-92-count172-dspark.json`, `band4-*-86*.json` | the same for `rtx`: experts in GPU memory (164 / 172 GiB, 1.4: 154) and on the RTX (92 GB, 1.4: 86) |
+| `placement/band4-all-92-count168-dspark.json`, `band4-all-92-count172-dspark.json`, `band4-all-92-count164-dspark.json`, `band4-*-86*.json` | the same for `rtx`: experts in GPU memory (168 GiB as bytes; 172 with `MAXBT=8192`; 1.5: 164, 1.4: 154) and on the RTX (92 GB, 1.4: 86) |
 | `placement/band4-all-92-count134-dspark.json`, `band4-all-92-count122-dspark.json` | smaller ones for `rtx` (a larger KV cache) |
-| `placement/fast-dspark-count124.json`, `fast-dspark-count137.json` | `long-rtx-fast`'s placements (125 GiB of experts in GPU memory; 137 GiB with `MAXBT=8192`); the RTX band is `rtx-fast`'s |
+| `placement/fast-dspark-count129.json`, `fast-dspark-count137.json`, `fast-dspark-count124.json` | `long-rtx-fast`'s placements (129 GiB of experts in GPU memory as bytes; 137 GiB with `MAXBT=8192`; 125 GiB was 1.5's default); the RTX band is `rtx-fast`'s |
 | `placement/counts-gen.json` | routing counts of 267K generated tokens (a general corpus) |
 | `bench/qa.py`, `api_check.py`, `tools_check.py`, `order_check.py`, `burst_check.py`, `short_mixed_check.py`, `gsm8k_acc.py`, `needle.py`, `longcheck.py`, `logprob_check.py` | correctness checks |
 | `bench/mixed_bench.py`, `quick.sh`, `lil_full.sh`, `route_corpus.py` | benchmarks and the routing-count corpus driver |
