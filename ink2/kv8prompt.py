@@ -54,24 +54,27 @@ def _widen_pages(Cache, Src, Dst, page_bytes, exp_off, N: tl.constexpr, HKV: tl.
 
 
 class _Scratch:
-    """the bf16 scratch pages (page 0 stays zero: entries outside a request's range point there)"""
+    """the bf16 scratch: one flat buffer, viewed as pages of the cache's block size when used (page 0 stays zero:
+    entries outside a request's range point there)"""
 
     def __init__(self):
         self.buf = None
 
     def get(self, pages, N, H, C, device):
-        if self.buf is None or self.buf.shape[0] < pages:
-            cap = max(pages, -(-CAP_TOKENS // N) + 1)
-            self.buf = torch.zeros(cap, N, H, C, dtype=torch.bfloat16, device=device)
-        return self.buf
+        need = pages * N * H * C
+        if self.buf is None or self.buf.numel() < need:
+            cap = max(need, (CAP_TOKENS + 256) * H * C)       # a context of CAP_TOKENS: its pages + the zero page
+            self.buf = torch.zeros(cap, dtype=torch.bfloat16, device=device)
+        return self.buf[:need].view(pages, N, H, C)
 
 
 SCRATCH = _Scratch()
 
 
-def reserve(N, H, C, device):
-    """allocate the scratch at load time, so vLLM's memory plan counts it"""
-    SCRATCH.get(-(-CAP_TOKENS // N) + 1, N, H, C, device)
+def reserve(H, C, device):
+    """allocate the scratch at load time (CAP_TOKENS tokens of one layer and two pages of up to 128 tokens; the block
+    size is not known yet), so vLLM's memory plan counts it"""
+    SCRATCH.get(1, 1, H, C, device)
 
 
 def widen(kv_cache, src_pages, first, scratch):

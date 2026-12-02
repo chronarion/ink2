@@ -262,9 +262,7 @@ def _install_shim(decode=True):
     def process_weights_after_loading(self):
         orig_pw(self)
         if kv8prompt.SCRATCH.buf is None:
-            from vllm.config import get_current_vllm_config
-            bs = get_current_vllm_config().cache_config.block_size or 64
-            kv8prompt.reserve(bs, self.num_kv_heads, 2 * self.head_dim, self.q_scale.device)
+            kv8prompt.reserve(self.num_kv_heads, 2 * self.head_dim, self.q_scale.device)
             _LOG(f"prompt scratch: {kv8prompt.CAP_TOKENS:,} tokens of one layer in bf16 "
                  f"({kv8prompt.SCRATCH.buf.numel() * 2 / 2**20:.0f} MiB)")
     A.Inkling2Attention.process_weights_after_loading = process_weights_after_loading
