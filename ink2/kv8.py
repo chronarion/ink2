@@ -9,8 +9,9 @@ cache's contents, and every dequantized value is a bf16 number: a reader that wi
 16-bit attention computes exactly "16-bit attention on the dequantized keys and values".
 
 Page layout (the image's LBNHC cache: per layer and block, tokens outermost): [N tokens][H heads][K 128 | V 128] code
-bytes (the image's [B, H, N, C] view with C = 256), then the exponent bytes [N][H][K, V][G] (G = 1 or 4 per row, byte
-= e + 127), padded to whole token rows (vLLM's page_size_padded). A page of 64 tokens and 8 heads: 131,072 + 4,096 bytes
+bytes (the image's [B, H, N, C] view with C = 256), then the exponent bytes [H][K, V][N][G] (G = 1 or 4 per row, byte
+= e + 127: each head's 2 x 256 bytes are contiguous, one TMA box), padded to whole token rows (vLLM's
+page_size_padded). A page of 64 tokens and 8 heads: 131,072 + 4,096 bytes
 (int8_32, mxfp8) or + 2,048 (int8_row), against 262,144 in bf16.
 
 Pieces:
@@ -98,8 +99,8 @@ def _ink2_kv8_put(dst, base, y, kv_slot, BLOCK, stride_blk, stride_n, head, kv, 
     ok = kv_slot >= 0
     tl.store(dst, codes, mask=ok[:, None])
     safe = tl.maximum(kv_slot, 0).to(tl.int64)
-    sp = (base + (safe // BLOCK) * stride_blk + BLOCK * stride_n + (safe % BLOCK) * (NH * 2 * G) + head * (2 * G)
-          + kv * G)
+    sp = (base + (safe // BLOCK) * stride_blk + BLOCK * stride_n + head * (2 * BLOCK * G) + kv * (BLOCK * G)
+          + (safe % BLOCK) * G)
     gi = tl.arange(0, G)
     tl.store(sp[:, None] + gi[None, :], (e + 127).to(tl.uint8), mask=ok[:, None])
 
@@ -182,7 +183,7 @@ def dequant_pages(kv_cache: torch.Tensor, pages: torch.Tensor) -> torch.Tensor:
     P = raw.shape[0]
     data = N * H * C
     codes = raw[:, :data].reshape(P, N, H, 2, D)
-    eb = raw[:, data:data + N * H * 2 * G].reshape(P, N, H, 2, G)
+    eb = raw[:, data:data + N * H * 2 * G].reshape(P, H, 2, N, G).permute(0, 3, 1, 2, 4)
     return decode_ref(codes, eb).reshape(P, N, H, C)
 
 
@@ -295,8 +296,8 @@ def _install_kernels():
     """decode / draft-verify attention: the 8-bit kernel (ink2/kv8attn.py); prompt chunks: the shim (for now)"""
     from vllm.models.inkling2.ops import attention as OA
     from ink2 import kv8attn
-    if not INT8:
-        raise RuntimeError("INK2_KV8_READ=kernel reads the int8 schemes only")
+    if SCHEME != "int8_32":
+        raise RuntimeError("INK2_KV8_READ=kernel reads the int8_32 scheme only (INK2_KV8_READ=shim reads any)")
     orig = OA._decode_attention
 
     def _decode_attention(q, key_cache, value_cache, out, rel_gate_sinks, *args):

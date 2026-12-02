@@ -239,11 +239,15 @@ export INK2_SF6=${INK2_SF6:-$INK2_MEGA}
 # scale per 32 values, 2.06 bytes per value with the scales: 0.516 of the 16-bit bytes per token) or in 16 bits (bf16,
 # as the image stores them). With 8 bits decode steps read the keys and values through a widening kernel
 # (ink2/kv8attn.py: the image's attention on the dequantized values, bit for bit), prompt chunks through a bf16 copy of
-# the pages they attend to (ink2/kv8prompt.py, a 512 MiB scratch); the placement rule below counts the smaller KV
-# blocks, so the same KV_STREAMS floor leaves the freed memory to the experts.
+# the pages they attend to (ink2/kv8prompt.py); the placement rule below counts the smaller KV blocks and the copy's
+# scratch, so the same KV_STREAMS floor leaves the freed memory to the experts.
 KV_BITS=${KV_BITS:-16}
 case "$KV_BITS" in 8|16) ;; *) echo "KV_BITS is 8 or 16"; exit 2 ;; esac
 export INK2_KV_BITS=$KV_BITS
+# the prompt path's bf16 scratch holds one layer's whole context (MAXLEN tokens: 4 GiB at 1M), so every prompt chunk
+# reads its keys in one FA4 call; a smaller INK2_KV8_PROMPT_TOKENS saves that memory and computes longer contexts in
+# pieces (ink2/kv8prompt.py)
+if [ "$KV_BITS" = 8 ]; then export INK2_KV8_PROMPT_TOKENS=${INK2_KV8_PROMPT_TOKENS:-$MAXLEN}; fi
 # Expert placement (placement/*.json: tools/mkplace.py, tools/mkplace4.py from decode routing counts). The more experts
 # stay in GPU memory, the fewer rows are read from Grace memory (the slowest part of a decode step at 8-16 requests),
 # and the less is left for the KV cache. Rule: the KV cache holds KV_STREAMS (1.06) requests of MAXLEN tokens, the rest
@@ -263,15 +267,16 @@ place_pick() {
   awk -v free="${mem%,*}" -v total="${mem#*,}" -v util="$GPU_MEM_UTIL" -v bt="$MAXBT" -v len="$MAXLEN" \
       -v f8="$f8" -v f16="$f16" -v p8="$p8" -v p16="$p16" -v blk="$blk" -v db="$db" -v ks="${KV_STREAMS:-1.06}" \
       -v sg="$INK2_STAGE_GB" -v sd="$STAGE_DEF" -v list="$list" -v emb="$INK2_EMBED_HOST" -v sf6="$INK2_SF6" \
-      -v kvb="$KV_BITS" -v kvg="$([ "${INK2_KV8_SCHEME:-int8_32}" = int8_row ] && echo 1 || echo 4)" 'BEGIN {
+      -v kvb="$KV_BITS" -v kvg="$([ "${INK2_KV8_SCHEME:-int8_32}" = int8_row ] && echo 1 || echo 4)" \
+      -v pst="${INK2_KV8_PROMPT_TOKENS:-0}" 'BEGIN {
     x = (bt > 8192) ? (bt - 8192) / 8192 : 0                    # between the two measured chunk sizes
     fixed = f8 + (f16 - f8) * x + (sg - sd) * 0.9313; peak = p8 + (p16 - p8) * x
     if (emb == 1) fixed -= 1.725
     if (sf6 == 1) fixed += 0.2
     # 8-bit KV: a page of 64 tokens (one layer) takes 131,072 code bytes plus the exponents (kvg per row), padded to
     # whole token rows of 2,048 bytes, instead of 262,144; the short-convolution state keeps blocks of 4 tokens (twice
-    # the blocks per request, padded to the same page); plus the prompt scratch
-    if (kvb == 8) { e = 1024 * kvg; e = (e % 2048) ? e - e % 2048 + 2048 : e; blk *= (131072 + e) / 262144; db *= 2; fixed += 0.62 }
+    # the blocks per request, padded to the same page); plus the prompt scratch (4,096 bytes per token of one layer)
+    if (kvb == 8) { e = 1024 * kvg; e = (e % 2048) ? e - e % 2048 + 2048 : e; blk *= (131072 + e) / 262144; db *= 2; fixed += pst * 4096 / 1073741824 + 0.12 }
     t = total / 1024 - 0.83; f = free / 1024 - 0.87             # what the server sees of nvidia-smi total and free (GiB)
     margin = 0.75 * peak; if (margin < 1) margin = 1
     allow = util * t; if (f - margin < allow) allow = f - margin

@@ -6,13 +6,13 @@ preallocated bf16 scratch (code x 2^e, exact), and FA4 runs unchanged on the scr
 the result is FA4 on the dequantized keys and values, bit for bit. The page lists come from the host's copies of the
 sequence lengths, so there is no device synchronization.
 
-The scratch holds INK2_KV8_PROMPT_TOKENS (default 131,072) tokens of one layer (512 MiB). A full-attention call whose
-context does not fit is computed in pieces: the near keys (the chunk and the 1,023 keys before it, where the causal
-mask and the relative logits act) in one FA4 call as usual, the keys before them in pieces of the scratch's size
-without mask or bias (the full layers' relative logits are zero beyond their extent), and the pieces' outputs merged
-by their log-sum-exp in fp32. Each piece runs the image's own kernel (causal, sheared relative logits): its keys plus
-as many zero keys as the call's query rows, masked by a synthetic bias, so that every query sees exactly the piece's
-keys (see _pieces). That changes the order of a few sums (not the inputs) for contexts beyond the scratch."""
+The scratch holds INK2_KV8_PROMPT_TOKENS tokens of one layer (ink2.sh: MAXLEN, 4 GiB at 1,048,576), so every prompt
+call reads its whole context in one FA4 call, bit for bit the 16-bit computation on the dequantized values. With a
+smaller scratch (a setting, to save memory) a full-attention call whose context does not fit is computed in pieces:
+the near keys (the chunk and the 1,023 keys before it, where the causal mask and the relative logits act) in one FA4
+call as usual, the keys before them in pieces of the scratch's size without mask or bias (the full layers' relative
+logits are zero beyond their extent), and the pieces' outputs merged by their log-sum-exp in fp32; that changes the
+order of a few sums, and the pieces' kernel (upstream FA4, non-causal) compiles at its first use."""
 import os
 
 import numpy as np
@@ -22,8 +22,8 @@ from ink2 import kv8
 from ink2.kv8 import _p2
 from vllm.triton_utils import tl, triton
 
-CAP_TOKENS = int(os.environ.get("INK2_KV8_PROMPT_TOKENS", "131072"))
-Q_SUB = int(os.environ.get("INK2_KV8_PROMPT_QSUB", "1024"))     # query rows per far-piece call (at most 1,152)
+CAP_TOKENS = int(os.environ.get("INK2_KV8_PROMPT_TOKENS", "1048576"))
+Q_SUB = int(os.environ.get("INK2_KV8_PROMPT_QSUB", "4096"))     # query rows per far-piece call
 
 
 @triton.jit
@@ -40,11 +40,11 @@ def _widen_pages(Cache, Src, Dst, page_bytes, exp_off, N: tl.constexpr, HKV: tl.
     d = tl.arange(0, D)
     row = (tok * (HKV * 2 * D) + hk * D)[:, None] + d[None, :]
     codes = tl.load(Cache + src * page_bytes + row)
+    erow = Cache + src * page_bytes + exp_off + (hk // 2) * (2 * N * G) + (hk % 2) * (N * G) + tok * G   # [H][K, V][N][G]
     if G == 1:
-        e = tl.load(Cache + src * page_bytes + exp_off + tok * (HKV * 2) + hk).to(tl.int32)[:, None]
+        e = tl.load(erow).to(tl.int32)[:, None]
     else:
-        e = tl.load(Cache + src * page_bytes + exp_off + (tok * (HKV * 2 * G) + hk * G)[:, None]
-                    + (d // (D // G))[None, :]).to(tl.int32)
+        e = tl.load(erow[:, None] + (d // (D // G))[None, :]).to(tl.int32)
     s = _p2(e - 127)
     if INT8:
         x = codes.to(tl.int8, bitcast=True).to(tl.float32) * s
@@ -165,37 +165,14 @@ def _one_request(md, num_decodes, i, tok, ql, s):
         num_decode_tokens=0, num_decode_reqs=0, num_prefill_reqs=1, num_prefill_tokens=ql)
 
 
-_FAR_BIAS = {}
-
-
-def _far_bias(qs, h, cols, device):
-    """the sheared relative logits of a far-piece call (see _pieces): 0 for the piece's keys, -inf for the qs dummy
-    keys after them. In the image's sheared layout, column c of a query in a 128-row tile whose keys end at n_max
-    holds the key c + (n_max - cols / 128) * 128, with n_max = (past + tile_end + 127) // 128; with the piece's length
-    P a multiple of 128 (past = P) that key is below P exactly when c < cols - 128 * ceil(tile_end / 128), whatever
-    P is, so one table per query count serves every piece."""
-    key = (qs, h, cols, str(device))
-    t = _FAR_BIAS.get(key)
-    if t is None:
-        i = torch.arange(qs + 128, device=device)
-        tile_end = torch.clamp((i // 128 + 1) * 128, max=qs)
-        lim = cols - 128 * ((tile_end + 127) // 128)
-        c = torch.arange(cols, device=device)
-        row = torch.where(c[None, :] < lim[:, None], 0.0, float("-inf")).to(torch.bfloat16)
-        t = row[:, None, :].expand(qs + 128, h, cols).contiguous()
-        _FAR_BIAS.clear()
-        _FAR_BIAS[key] = t
-    return t
-
-
 def _pieces(self, orig, md1, q, rel_logits, out, lse, ql, s):
-    """one full-attention request whose context exceeds the scratch: the near keys in the usual call, the keys before
-    them in pieces; each piece's call is the image's causal sheared-bias kernel over the piece's keys plus as many
-    zero keys as the query rows of the call, which a synthetic bias masks (-inf): every query then sees exactly the
-    piece's keys, unmasked and without bias, as it would in one call over the whole context (the full layers'
-    relative logits are zero beyond their extent of 1,024)"""
-    from vllm.models.inkling.nvidia.ops.fa4_rel_attention import bucket_max_seqlen_q
+    """one full-attention request whose context exceeds the scratch: the near keys (where the causal mask and the
+    relative logits act) in the usual call, the keys before them in pieces through upstream FA4's non-causal kernel
+    (vllm_flash_attn.cute: tml_fa4's non-causal paged kernel does not finish on this GPU; the full layers' relative
+    logits are zero beyond their extent of 1,024), merged by log-sum-exp. The non-causal kernel compiles at its first
+    use (about a minute)."""
     from vllm.models.inkling2.ops import attention as OA
+    from vllm.vllm_flash_attn.cute import flash_attn_varlen_func
     kv = self.kv_cache
     B, H, N, C = kv.shape
     D = C // 2
@@ -210,36 +187,29 @@ def _pieces(self, orig, md1, q, rel_logits, out, lse, ql, s):
     _call_scratch(self, orig, md_near, q, rel_logits, out, lse, splits, sched, 0, [near], [0])
     if st == 0:
         return
-    qs_max = min(Q_SUB, 1152)                           # the dummy keys must lie in the bias's last 10 key blocks
-    cols = rel_logits.shape[2]
     dev = q.device
-    P = (-(-CAP_TOKENS // N) * N - (qs_max + N)) // 128 * 128       # piece keys; dummy pages fit in the scratch too
+    P = -(-CAP_TOKENS // N) * N // 128 * 128
     for a in range(0, st, P):
         b = min(st, a + P)
         npg = (b - a) // N
         scratch = SCRATCH.get(npg + 1, N, H, C, kv.device)
         widen(kv, md1.block_table[0, a // N:a // N + npg].contiguous(), 0, scratch)
-        for q0 in range(0, ql, qs_max):
-            q1 = min(ql, q0 + qs_max)
-            qs = q1 - q0
-            nd = -(-qs // N)                                         # dummy pages: scratch page 0 (zeros)
-            pt = torch.zeros(1, npg + nd, dtype=torch.int32, device=dev)
-            pt[0, :npg] = torch.arange(1, npg + 1, dtype=torch.int32, device=dev)
-            o_p = torch.empty(qs, HQ, D, dtype=torch.float32, device=dev)
-            l_p = torch.empty(HQ, qs, dtype=torch.float32, device=dev)
-            sp, sc = OA.plan_attention(False, np.array([qs]), np.array([b - a + qs]), HQ, H)
-            OA._INKLING2_FA4_REL_ATTENTION_KERNEL(
-                q[q0:q1], scratch[..., :D], scratch[..., D:], block_table=pt,
-                cache_seqlens=torch.tensor([b - a + qs], dtype=torch.int32, device=dev),
-                cu_seqlens_q=torch.tensor([0, qs], dtype=torch.int32, device=dev),
-                max_seqlen_q=bucket_max_seqlen_q(qs), softmax_scale=self.scaling, window_size=(-1, -1),
-                sheared_bias=_far_bias(qs, HQ, cols, dev), num_splits=sp, use_scheduler=sc, out=o_p, lse=l_p)
-            # merge (out, lse) with the piece's (o_p, l_p), in place
+        pt = torch.arange(1, npg + 1, dtype=torch.int32, device=dev)[None, :]
+        seqused = torch.tensor([b - a], dtype=torch.int32, device=dev)
+        for q0 in range(0, ql, Q_SUB):
+            q1 = min(ql, q0 + Q_SUB)
+            o16 = torch.empty(q1 - q0, HQ, D, dtype=q.dtype, device=dev)
+            _, l_p = flash_attn_varlen_func(
+                q=q[q0:q1], k=scratch[..., :D], v=scratch[..., D:],
+                cu_seqlens_q=torch.tensor([0, q1 - q0], dtype=torch.int32, device=dev), seqused_k=seqused,
+                max_seqlen_q=q1 - q0, page_table=pt, softmax_scale=self.scaling, causal=False, num_splits=1,
+                return_lse=True, out=o16)
+            # merge (out, lse) with the piece's (o16, l_p), in place
             lo_ = lse[:, q0:q1]
             m = torch.maximum(lo_, l_p)
             m = torch.where(torch.isinf(m), torch.zeros_like(m), m)
             w0 = torch.exp(lo_ - m)
             w1 = torch.exp(l_p - m)
             tot = w0 + w1
-            out[q0:q1].mul_((w0 / tot).t()[:, :, None]).add_(o_p.mul_((w1 / tot).t()[:, :, None]))
+            out[q0:q1].mul_((w0 / tot).t()[:, :, None]).add_(o16.float().mul_((w1 / tot).t()[:, :, None]))
             lse[:, q0:q1] = m + torch.log(tot)
