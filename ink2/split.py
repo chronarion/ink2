@@ -729,7 +729,7 @@ def install():
             _peer.end()
             return out
         _model.Inkling2Model.forward = forward_peer
-    from ink2 import attn, convmix, convstate, debug, draft8, draftw, follow, graceband, pdl, qkvr8
+    from ink2 import attn, convmix, convstate, debug, draft8, draftw, follow, graceband, pdl, pump, qkvr8
     _stage.install()
     convmix.install()
     draft8.install()
@@ -738,6 +738,7 @@ def install():
     attn.install()
     pdl.install()
     qkvr8.install()
+    pump.install()                       # after qkvr8.install() (it wraps the projection)
     follow.install_runner_hook()
     graceband.install_runner_check()
     debug.install_profiler_steps()
