@@ -13,13 +13,15 @@ Pipeline of a CTA (one split of one request and KV head; a block is 128 keys):
     instruction stores whole rows;
   - keys and values have their own tile stages: a key tile is free again when its S = Q K^T is done, a value tile
     when its O += P V is done, a staging stage when both converters have read it. No partition waits for another
-    one's work on a later block.
+    one's work on a later block;
+  - the loader and the converters start before the PDL wait and work on the cached blocks while the producer of Q
+    and of the step's keys finishes; the softmax warps load Q after the wait, the MMA warp waits for it.
 
 What bounds the kernel at long context is shared memory: stores pass at 64 to 110 bytes per cycle for the whole SM,
 whatever the number of warps (64 with two 128-bit stores per thread, 110 with whole rows per warp instruction), and
 a block is 33 KiB of codes from the TMA plus 64 KiB of bf16 from the converters (the image's kernel: 64 KiB from the
-TMA, far below its memory bound). Hence the store layout, the two converters (shared memory is never idle), and no
-L2 prefetch (nothing shared memory could use).
+TMA, far below its memory bound). Hence the store layout, the two converters (shared memory is never idle), the
+first key tile of a CTA loaded ahead of everything else, and no L2 prefetch (nothing shared memory could use).
 
 Shared memory: 2 staging stages (33 KiB each: K and V codes of 128 keys and their exponents) + 2 key and 2 value
 tiles (32 KiB each) + Q (16 KiB), against 3 stages of bf16 K and V + Q in the image's kernel. Global reads are 0.52
@@ -89,8 +91,22 @@ def _v8_load_block(kv_desc, e_desc, k8_smem, v8_smem, e_smem, raw_ready, page0, 
 def _v8_load(kv_desc, e_desc, k8_smem, v8_smem, e_smem, raw_ready, raw_empty, BlockTable, req, kv_head, stride_bt,
              n_first, num_splits, num_pre, num_iters, page_rows, head_cols, e_rows, e_row0, PAGE: gl.constexpr,
              BLOCK_N: gl.constexpr, D: gl.constexpr, STAGES8: gl.constexpr):
-    """the TMA warp: the split's blocks after the first num_pre, as the staging stages come free (a block's page ids
-    are read before the wait for its stage)"""
+    """the TMA warp. The kernel's start loaded the keys of the first cached block (the first S = Q K^T waits for
+    nothing else, and nothing else competes for shared memory while they are converted); here follow its values
+    and the other cached blocks, then (after the PDL wait: they may hold the step's new keys) the split's other
+    blocks as the staging stages come free (a block's page ids are read before the wait for its stage)"""
+    if num_pre > 0:
+        _v8_load_block(kv_desc, e_desc, k8_smem, v8_smem, e_smem, raw_ready,
+                       _v8_page(BlockTable, req, stride_bt, n_first, num_splits, 0, 0, PAGE, BLOCK_N),
+                       _v8_page(BlockTable, req, stride_bt, n_first, num_splits, 0, 1, PAGE, BLOCK_N), kv_head,
+                       n_first, num_splits, 0, page_rows, head_cols, e_rows, e_row0, PAGE, BLOCK_N, D, STAGES8, 1)
+    for i in gl.static_range(1, STAGES8):
+        if i < num_pre:
+            _v8_load_block(kv_desc, e_desc, k8_smem, v8_smem, e_smem, raw_ready,
+                           _v8_page(BlockTable, req, stride_bt, n_first, num_splits, i, 0, PAGE, BLOCK_N),
+                           _v8_page(BlockTable, req, stride_bt, n_first, num_splits, i, 1, PAGE, BLOCK_N), kv_head,
+                           n_first, num_splits, i, page_rows, head_cols, e_rows, e_row0, PAGE, BLOCK_N, D, STAGES8, 2)
+    gl.inline_asm_elementwise("griddepcontrol.wait; // $0", "=r", [], dtype=gl.int32, is_pure=False, pack=1)
     for i in range(num_pre, num_iters):
         page0 = _v8_page(BlockTable, req, stride_bt, n_first, num_splits, i, 0, PAGE, BLOCK_N)
         page1 = _v8_page(BlockTable, req, stride_bt, n_first, num_splits, i, 1, PAGE, BLOCK_N)
@@ -170,10 +186,12 @@ def _v8_convert(x8_smem, e_smem, x_smem, raw_ready, raw_empty, x_ready, x_empty,
 
 @gluon.jit
 def _v8_mma(q_smem, k_smem, v_smem, s_tmem, o_tmem, k_ready, k_empty, v_ready, v_empty, s_ready, p_ready, o_done,
-            o_final, num_iters, BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr, SK: gl.constexpr, SV: gl.constexpr):
+            o_final, q_ready, num_iters, BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr, SK: gl.constexpr,
+            SV: gl.constexpr):
     """the image's `_verify_mma` (S = Q K^T for block i, then O += P V for block i - 1: the same MMAs in the same
     order) with separate key and value stages: a key tile is free again when its S is done, a value tile when its
     P V is done"""
+    _bw.mbarrier.wait(q_ready, 0)
     for i in range(num_iters + 1):
         if i < num_iters:
             _bw.mbarrier.wait(k_ready.index(i % SK), i // SK & 1)
@@ -186,6 +204,34 @@ def _v8_mma(q_smem, k_smem, v_smem, s_tmem, o_tmem, k_ready, k_empty, v_ready, v
             _bw.tcgen05_mma(A._verify_p(s_tmem, j % 2, BLOCK_M, BLOCK_N), v_smem.index(j % SV), o_tmem, use_acc=j > 0,
                             mbarriers=[v_empty.index(j % SV), o_done])
     _bw.tcgen05_commit(o_final)
+
+
+@gluon.jit
+def _v8_softmax(Q, q_smem, q_ready, stride_q_t, s_tmem, o_tmem, s_ready, p_ready, o_done, o_final, Rel, OPart,
+                LsePart, Gate, Sink, Y, stride_gate, stride_sink, q_start, q_len, seqlen_k, pos0, kv_head, split,
+                num_splits, num_tokens, n_first, n_bias, num_iters, fa_mask_left, fa_mask_right, softmax_scale,
+                stride_rel_t, rel_base, H: gl.constexpr, G: gl.constexpr, D: gl.constexpr, REL: gl.constexpr,
+                REL_PAD: gl.constexpr, IS_LOCAL: gl.constexpr, BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr,
+                FA_BLOCK: gl.constexpr, FUSE_GATE: gl.constexpr, DRAFT: gl.constexpr, WINDOW: gl.constexpr):
+    """the default partition: after the PDL wait (the producer of Q and of the step's keys is done), Q of this
+    request and KV head (rows of tokens x GQA group, zero beyond the queries) into its tile, as the image's kernel
+    loads it before it starts its partitions; then the image's softmax"""
+    gl.inline_asm_elementwise("griddepcontrol.wait; // $0", "=r", [], dtype=gl.int32, is_pure=False, pack=1)
+    q_layout: gl.constexpr = gl.BlockedLayout([1, 8], [4, 8], [gl.num_warps(), 1], [1, 0])
+    rows = gl.arange(0, BLOCK_M, gl.SliceLayout(1, q_layout))
+    offs_d = gl.arange(0, D, gl.SliceLayout(0, q_layout))
+    tok = rows // G
+    row_valid = (rows < BLOCK_M // G * G) & (tok < q_len)
+    token = (q_start + tok).to(gl.int64)
+    q_ptrs = Q + token[:, None] * stride_q_t + (kv_head * G + rows % G)[:, None] * D
+    q_smem.store(gl.load(q_ptrs + offs_d[None, :], mask=row_valid[:, None], other=0.0))
+    _bw.fence_async_shared()
+    _bw.mbarrier.arrive(q_ready, count=1)
+    A._verify_softmax(s_tmem, o_tmem, s_ready, p_ready, o_done, o_final, Rel, OPart, LsePart, Gate, Sink, Y,
+                      stride_gate, stride_sink, q_start, q_len, seqlen_k, pos0, kv_head, split, num_splits,
+                      num_tokens, n_first, n_bias, num_iters, fa_mask_left, fa_mask_right, softmax_scale,
+                      stride_rel_t, rel_base, H, G, D, REL, REL_PAD, IS_LOCAL, BLOCK_M, BLOCK_N, FA_BLOCK, FUSE_GATE,
+                      DRAFT, WINDOW)
 
 
 @gluon.jit
@@ -225,14 +271,6 @@ def _rel_verify8_kernel(
     num_iters = gl.maximum(gl.cdiv(gl.cdiv(seqlen_k, BLOCK_N) - n_first, num_splits), 0)
 
     smem_layout: gl.constexpr = gl.NVMMASharedLayout(swizzle_byte_width=128, element_bitwidth=16)
-    q_layout: gl.constexpr = gl.BlockedLayout([1, 8], [4, 8], [gl.num_warps(), 1], [1, 0])
-    rows = gl.arange(0, BLOCK_M, gl.SliceLayout(1, q_layout))
-    offs_d = gl.arange(0, D, gl.SliceLayout(0, q_layout))
-    tok = rows // G
-    row_valid = (rows < BLOCK_M // G * G) & (tok < q_len)
-    token = (q_start + tok).to(gl.int64)
-    q_ptrs = Q + token[:, None] * stride_q_t + (kv_head * G + rows % G)[:, None] * D
-
     s_layout: gl.constexpr = _bw.TensorMemoryLayout((BLOCK_M, BLOCK_N), col_stride=1)
     o_layout: gl.constexpr = _bw.TensorMemoryLayout((BLOCK_M, D), col_stride=1)
     bf_layout: gl.constexpr = gl.NVMMASharedLayout.get_default_for([BLOCK_N, D], gl.bfloat16)
@@ -242,6 +280,7 @@ def _rel_verify8_kernel(
     e_smem = gl.allocate_shared_memory(gl.int32, [STAGES8 * (BLOCK_N // SUB), 2, SUB], e_desc.layout)
     k_smem = gl.allocate_shared_memory(gl.bfloat16, [SK, BLOCK_N, D], bf_layout)
     v_smem = gl.allocate_shared_memory(gl.bfloat16, [SV, BLOCK_N, D], bf_layout)
+    q_smem = gl.allocate_shared_memory(gl.bfloat16, [BLOCK_M, D], smem_layout)
     s_tmem = _bw.allocate_tensor_memory(gl.float32, [2, BLOCK_M, BLOCK_N], s_layout)
     o_tmem = _bw.allocate_tensor_memory(gl.float32, [BLOCK_M, D], o_layout)
     bar_layout: gl.constexpr = _bw.mbarrier.MBarrierLayout()
@@ -255,6 +294,7 @@ def _rel_verify8_kernel(
     p_ready = gl.allocate_shared_memory(gl.int64, [2, 1], bar_layout)
     o_done = gl.allocate_shared_memory(gl.int64, [1], bar_layout)
     o_final = gl.allocate_shared_memory(gl.int64, [1], bar_layout)
+    q_ready = gl.allocate_shared_memory(gl.int64, [1], bar_layout)
     for k in gl.static_range(STAGES8):
         _bw.mbarrier.init(raw_ready.index(2 * k), count=1)
         _bw.mbarrier.init(raw_ready.index(2 * k + 1), count=1)
@@ -270,37 +310,31 @@ def _rel_verify8_kernel(
         _bw.mbarrier.init(p_ready.index(k), count=1)
     _bw.mbarrier.init(o_done, count=1)
     _bw.mbarrier.init(o_final, count=1)
+    _bw.mbarrier.init(q_ready, count=1)
     _bw.fence_async_shared()
     gl.barrier()
-    # cached key blocks (before the new tokens) load while the producer of Q and the new keys (PDL) finishes, their
-    # keys first
+    # Cached key blocks (before the new tokens) are loaded and converted while the producer of Q and of the new keys
+    # (PDL) finishes: the keys of the first one from here, the rest by the TMA warp, and the partitions start now.
     num_old = gl.maximum(gl.cdiv(past // BLOCK_N - n_first, num_splits), 0)
     num_pre = gl.minimum(gl.minimum(num_old, num_iters), STAGES8)
-    for part in gl.static_range(2):
-        for i in gl.static_range(STAGES8):
-            if i < num_pre:
-                _v8_load_block(kv_desc, e_desc, k8_smem, v8_smem, e_smem, raw_ready,
-                               _v8_page(BlockTable, req, stride_bt, n_first, num_splits, i, 0, PAGE, BLOCK_N),
-                               _v8_page(BlockTable, req, stride_bt, n_first, num_splits, i, 1, PAGE, BLOCK_N),
-                               kv_head, n_first, num_splits, i, page_rows, head_cols, e_rows, e_row0, PAGE, BLOCK_N,
-                               D, STAGES8, part)
-    gl.inline_asm_elementwise("griddepcontrol.wait; // $0", "=r", [], dtype=gl.int32, is_pure=False, pack=1)
-    q = gl.load(q_ptrs + offs_d[None, :], mask=row_valid[:, None], other=0.0)
-    q_smem = gl.allocate_shared_memory(gl.bfloat16, [BLOCK_M, D], smem_layout, q)
-    _bw.fence_async_shared()
+    if num_pre > 0:
+        _v8_load_block(kv_desc, e_desc, k8_smem, v8_smem, e_smem, raw_ready,
+                       _v8_page(BlockTable, req, stride_bt, n_first, num_splits, 0, 0, PAGE, BLOCK_N),
+                       _v8_page(BlockTable, req, stride_bt, n_first, num_splits, 0, 1, PAGE, BLOCK_N), kv_head,
+                       n_first, num_splits, 0, page_rows, head_cols, e_rows, e_row0, PAGE, BLOCK_N, D, STAGES8, 0)
 
     gl.warp_specialize(
         [
-            (A._verify_softmax, (s_tmem, o_tmem, s_ready, p_ready, o_done, o_final, Rel, OPart, LsePart, Gate, Sink,
-                                 Y, stride_gate, stride_sink, q_start, q_len, seqlen_k, pos0, kv_head, split,
-                                 num_splits, num_tokens, n_first, n_bias, num_iters, fa_mask_left, fa_mask_right,
-                                 softmax_scale, stride_rel_t, rel_base, H, G, D, REL, REL_PAD, IS_LOCAL, BLOCK_M,
-                                 BLOCK_N, FA_BLOCK, FUSE_GATE, DRAFT, WINDOW)),
+            (_v8_softmax, (Q, q_smem, q_ready, stride_q_t, s_tmem, o_tmem, s_ready, p_ready, o_done, o_final, Rel,
+                           OPart, LsePart, Gate, Sink, Y, stride_gate, stride_sink, q_start, q_len, seqlen_k, pos0,
+                           kv_head, split, num_splits, num_tokens, n_first, n_bias, num_iters, fa_mask_left,
+                           fa_mask_right, softmax_scale, stride_rel_t, rel_base, H, G, D, REL, REL_PAD, IS_LOCAL,
+                           BLOCK_M, BLOCK_N, FA_BLOCK, FUSE_GATE, DRAFT, WINDOW)),
             (_v8_load, (kv_desc, e_desc, k8_smem, v8_smem, e_smem, raw_ready, raw_empty, BlockTable, req, kv_head,
                         stride_bt, n_first, num_splits, num_pre, num_iters, page_rows, head_cols, e_rows, e_row0,
                         PAGE, BLOCK_N, D, STAGES8)),
             (_v8_mma, (q_smem, k_smem, v_smem, s_tmem, o_tmem, k_ready, k_empty, v_ready, v_empty, s_ready, p_ready,
-                       o_done, o_final, num_iters, BLOCK_M, BLOCK_N, SK, SV)),
+                       o_done, o_final, q_ready, num_iters, BLOCK_M, BLOCK_N, SK, SV)),
             (_v8_convert, (k8_smem, e_smem, k_smem, raw_ready, raw_empty, k_ready, k_empty, num_iters, PAGE, BLOCK_N,
                            D, STAGES8, SK, 0)),
             (_v8_convert, (v8_smem, e_smem, v_smem, raw_ready, raw_empty, v_ready, v_empty, num_iters, PAGE, BLOCK_N,
