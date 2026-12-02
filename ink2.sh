@@ -85,14 +85,28 @@ if [ "$PROFILE" = fast ]; then
   export INK2_BAND=${INK2_BAND:-$FAST_DIR/band} INK2_EXPERT_OVERRIDE=${INK2_EXPERT_OVERRIDE:-$FAST_DIR/gptq40}
   # the attention's input projection in FP8 (ink2/qkvr8.py: KLD +0.0002, frees 3.3 GB for the KV cache); 0 keeps bf16
   export INK2_QKVR_FP8=${INK2_QKVR_FP8:-1}
+  # the full-attention layers' key and value projections beside the query side, on two side streams, in calls of up
+  # to 8 rows (ink2/qkvr8.py): the same kernels on the same inputs; +0.6% at 1 request, +1.0% with 64K tokens of
+  # context (12-02); 0: one chain
+  export INK2_ATTN_PAR=${INK2_ATTN_PAR:-1}
   # DSpark (the draft model in the checkpoint) is on: 3 drafts at 1 request, 1 at 2-16, none above (quick lil cells, 11-14:
   # 197 / 723 / 995 vs 181 / 619 / 945 with 2 / 1 (2-4) / 0); its placement leaves GPU memory for the drafter.
   # SPEC= (empty) turns it off; while it is on, vLLM refuses min_p and logit_bias.
+  # INK2_DRAFT_CUT=1 (off by default): at 1 request the server drafts up to INK2_DRAFT_CUT_DRAFTS (5) and the draft
+  # step keeps only the drafts whose rows are likely to yield a token, judged by how sure the drafter is
+  # (ink2/dcut.py; the output distribution is unchanged: the rule never looks at the draft it decides about).
+  # Measured 12-01 / 12-02 at 1 request against 3 drafts, all verified: with at most 5 drafts unrelated conversations
+  # +3.5 to +5% and lil's essay prompt -1 to -4% (its drafts are rarely accepted past the third, and the wider step
+  # costs 3%); with at most 4, +1.6% on the essay prompt, +0.3% on conversations, -1.6% with 64K tokens of context.
+  # A trade, not a gain: for conversational traffic. 2-16 requests are not touched.
+  export INK2_DRAFT_CUT=${INK2_DRAFT_CUT:-0}
+  if [ "$INK2_DRAFT_CUT" = 1 ]; then FAST_W1=${INK2_DRAFT_CUT_DRAFTS:-5}; else FAST_W1=3; fi
+  case "$FAST_W1" in [1-7]) ;; *) echo "INK2_DRAFT_CUT_DRAFTS is 1-7 (the most drafts of a step at 1 request)"; exit 2 ;; esac
   # The drafts are checked one by one (vLLM's default). Checking them as one block ("rejection_sample_method":"block";
   # Sun et al. 2024) samples the same distribution on this image, but accepts only 0.9% more tokens per step at 1
   # request, here and with BAND4=1 (12-01, one boot each: lil -0.7 / +1.2%, unrelated conversations +1.7 / +0.7%;
   # with one draft, 2-16 requests, the two rules are the same): not the default.
-  SPEC=${SPEC-'{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic","num_speculative_tokens_per_batch_size":[[1,1,3],[2,16,1],[17,32,0]]}'}
+  SPEC=${SPEC-'{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic","num_speculative_tokens_per_batch_size":[[1,1,'$FAST_W1'],[2,16,1],[17,32,0]]}'}
   if [ -n "$SPEC" ]; then FAST_PLACEMENT=placement-dspark.json; else FAST_PLACEMENT=placement.json; fi
   # with drafting the placement is picked by the free GPU memory (place_pick below; the files in placement/ keep
   # fewer experts in GPU memory and the band as it is, for a larger KV cache)

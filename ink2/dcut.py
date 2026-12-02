@@ -15,15 +15,25 @@ The drafts after the cut become -1. vLLM's own machinery takes it from there: a 
 its request (the token after the last kept draft is sampled from the target's distribution, as a bonus token is), and
 before the forward the rows of -1 drafts are marked as padding, which gives them no experts (the routing kernel
 skips padded rows; their attention runs on a placeholder token and nothing reads its results). So a step can draft
-more than before (ink2.sh: 5 instead of 3 at one request) and pays the rows only where the drafter is sure.
+more than before (ink2.sh: up to INK2_DRAFT_CUT_DRAFTS = 5 instead of 3 at one request) and pays the rows only
+where the drafter is sure.
 
-Measured 12-01 at one request against 3 drafts, all verified: unrelated conversations +3.5%, lil's essay prompt
--4%. The wider step costs 3.6% whatever the text (two more draft positions to sample, two padded rows, the two
-kernels here), and what comes back depends on how often the drafts past the third are accepted: on the essay prompt
-almost never (a fourth draft is reached and accepted in 7% of the steps). The drafter's confidence also holds only
-about a third of what there is to know about a draft's acceptance (the rest is the target's), and a step that ends
-at a cut starts the next one behind an unsure position, where first drafts are accepted less often (0.58 against
-0.61). Hence off by default: for conversational traffic.
+Measured 12-01 / 12-02 at one request against 3 drafts, all verified (the default without the cut):
+
+    at most 5 drafts   unrelated conversations +3.5% (separate servers) to +5% (one server, the settings switched
+                       through the control file); lil's essay prompt -1% (one server, 16K tokens per setting) to
+                       -4% (separate servers, quick cells)
+    at most 4 drafts   the essay prompt +1.6% (quick cells; +2.2% in the one-server comparison), unrelated
+                       conversations +0.3%, the essay prompt with 64K tokens of context -1.6%
+    at most 3 drafts   the essay prompt -3%, conversations +1.5% (one server)
+
+A wider step costs whatever the text (per draft of the cap one more position to sample, 0.045 ms, and one more
+row in the graph, 0.05-0.07 ms; the two kernels here 0.03 ms; a step is 7.9 ms), and what comes back depends on
+how often the drafts past the third are accepted: on the essay prompt a fourth draft is reached and accepted in 7%
+of the steps, on conversations in 24%. The drafter's confidence holds only about a third of what there is to know
+about a draft's acceptance (the rest is the target's; a rule that knew the true chances would gain 6% and 13%),
+and a step that ends at a cut starts the next one behind an unsure position, where first drafts are accepted less
+often. So it is a trade between kinds of text, not a gain, and it is off by default: for conversational traffic.
 
 The output distribution is unchanged, because the rule never looks at the token it decides about. Whether draft i
 is verified depends on the drafts 0..i-1 (the prefix when position i is reached: the drafter's distributions are
