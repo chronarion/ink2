@@ -132,8 +132,9 @@ def _v8_load(kv_desc, e_desc, k8_smem, v8_smem, e_smem, raw_ready, raw_empty, Bl
 # 16-bit register as s2.6 fixed point (code x 2^-6), each times 2^(s - 127) of its byte s of the 16-bit scale operand
 # (ue8m0), to two bf16. With s = exponent byte + 6 that is code x 2^e, exactly: for every code and every scale byte
 # below 255 the instruction gives the bf16 that fp32 arithmetic gives, subnormal and overflowing results included
-# (checked on the GPU, all 2^16 inputs). Exponent bytes above 248 (values of 2^121 and more, which no key or value
-# reaches) are not converted correctly. The instruction is PTX ISA 9.1 (ptxas 13.1, sm_100a and later `a` targets).
+# (checked on the GPU, all 2^16 inputs). Exponent bytes above 248 (a group whose largest value is above 127 x 2^121,
+# the last 0.4% below the largest bf16: no key or value comes near) are not converted correctly. The instruction is
+# PTX ISA 9.1 (ptxas 13.1, sm_100a and later `a` targets); tools/test_kv8_cvt.py checks both sequences.
 # Operands: $0-$3 the 8 bf16 results; $4-$5 the 8 codes; $6-$13 the row's 4 exponent bytes (one int32 per value, the
 # same); $14-$21 the byte-permute selector that puts the group's exponent byte into both scale bytes (group x 0x11,
 # the same).
