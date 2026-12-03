@@ -420,8 +420,10 @@ up() {
   log "starting: profile $PROFILE_NAME${SPEC:+ + speculative decoding}, ${KV_BITS}-bit KV cache, port $PORT, max model length $MAXLEN, placement ${INK2_PLACEMENT:-none (INK2_HOT ${INK2_HOT:-192})}"
   # every INK2_* variable of this shell goes into the container (below): all of them on one line, so a leftover one shows
   log "INK2 variables: $(env | grep "^INK2_[A-Z0-9_]*=" | sort | tr '\n' ' ')"
+  # --ulimit core=0: a crash would otherwise write a core file as large as the pinned host memory (hundreds of GB)
   docker run -d --name $NAME --restart no $GPUS --ipc host --network host \
-    --cap-add SYS_NICE --cap-add IPC_LOCK --ulimit memlock=-1 --ulimit stack=67108864 --security-opt label=disable \
+    --cap-add SYS_NICE --cap-add IPC_LOCK --ulimit memlock=-1 --ulimit stack=67108864 --ulimit core=0 \
+    --security-opt label=disable \
     -v /data/hf:/data/hf:ro -v $E:/ink2engine:ro -e PYTHONPATH=/ink2engine ${DOCKER_EXTRA:-} \
     -v $STATE/vllm:/root/.cache/vllm -v $STATE/triton:/root/.triton -v $STATE/flashinfer:/root/.cache/flashinfer \
     $(env | grep -o "^INK2_[A-Z0-9_]*" | sed "s/^/-e /" | tr "\n" " ") \
