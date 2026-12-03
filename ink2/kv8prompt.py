@@ -7,13 +7,16 @@ the result is FA4 on the dequantized keys and values, bit for bit. The page list
 sequence lengths, so there is no device synchronization.
 
 The scratch holds INK2_KV8_PROMPT_TOKENS tokens of one layer (ink2.sh: MAXLEN, 4 GiB at 1,048,576), so every prompt
-call reads its whole context in one FA4 call, bit for bit the 16-bit computation on the dequantized values. With a
-smaller scratch (a setting, to save memory) a full-attention call whose context does not fit is computed in pieces:
-the near keys (the chunk and the 1,023 keys before it, where the causal mask and the relative logits act) in one FA4
-call as usual, the keys before them in pieces of the scratch's size without mask or bias (the full layers' relative
-logits are zero beyond their extent), and the pieces' outputs merged by their log-sum-exp in fp32; that changes the
-order of a few sums, and the pieces' kernel (upstream FA4, non-causal) compiles at its first use."""
+call reads its whole context in one FA4 call, bit for bit the 16-bit computation on the dequantized values. It lies in
+the block that the MoE's kept buffers also use (ink2/arena.py; they write over its zero page, which every call
+clears). With a smaller scratch (a setting, to save memory) a full-attention call whose context does not fit is
+computed in pieces: the near keys (the chunk and the 1,023 keys before it, where the causal mask and the relative
+logits act) in one FA4 call as usual, the keys before them in pieces of the scratch's size without mask or bias (the
+full layers' relative logits are zero beyond their extent), and the pieces' outputs merged by their log-sum-exp in
+fp32; that changes the order of a few sums, and the pieces' kernel (upstream FA4, non-causal) compiles at its first
+use."""
 import os
+import sys
 
 import numpy as np
 import torch
@@ -23,6 +26,7 @@ from ink2.kv8 import _p2
 from vllm.triton_utils import tl, triton
 
 CAP_TOKENS = int(os.environ.get("INK2_KV8_PROMPT_TOKENS", "1048576"))
+ORIG_FA4 = None                 # the image's Inkling2Attention._fa4_attention (ink2/kv8.py sets it)
 Q_SUB = int(os.environ.get("INK2_KV8_PROMPT_QSUB", "4096"))     # query rows per far-piece call
 
 
@@ -54,27 +58,48 @@ def _widen_pages(Cache, Src, Dst, page_bytes, exp_off, N: tl.constexpr, HKV: tl.
 
 
 class _Scratch:
-    """the bf16 scratch: one flat buffer, viewed as pages of the cache's block size when used (page 0 stays zero:
-    entries outside a request's range point there)"""
+    """the bf16 scratch: one flat buffer, viewed as pages of the cache's block size when used (page 0 reads zero:
+    entries outside a request's range point there). With INK2_ARENA (ink2/arena.py) it lies in the block it shares
+    with the MoE's buffers, which write over page 0: `shared` is then set, and every call zeroes page 0 first."""
 
     def __init__(self):
         self.buf = None
+        self.hc = None
+        self.shared = False
 
     def get(self, pages, N, H, C, device):
         need = pages * N * H * C
         if self.buf is None or self.buf.numel() < need:
             cap = max(need, (CAP_TOKENS + 256) * H * C)       # a context of CAP_TOKENS: its pages + the zero page
+            if self.buf is not None:
+                sys.stderr.write(f"INK2_KV8 the prompt scratch grows to {cap * 2 / 2**20:.0f} MiB of its own\n")
             self.buf = torch.zeros(cap, dtype=torch.bfloat16, device=device)
+            self.shared = False
         return self.buf[:need].view(pages, N, H, C)
 
 
 SCRATCH = _Scratch()
 
 
+def scratch_bytes():
+    """bytes of the scratch (CAP_TOKENS tokens of one layer and two pages of up to 128 tokens; the block size is not
+    known yet); 0 before reserve()"""
+    if SCRATCH.hc is None:
+        return 0
+    H, C = SCRATCH.hc
+    return (CAP_TOKENS + 256) * H * C * 2
+
+
 def reserve(H, C, device):
-    """allocate the scratch at load time (CAP_TOKENS tokens of one layer and two pages of up to 128 tokens; the block
-    size is not known yet), so vLLM's memory plan counts it"""
-    SCRATCH.get(1, 1, H, C, device)
+    """allocate the scratch at load time, so vLLM's memory plan counts it: in the shared block (ink2/arena.py), or of
+    its own"""
+    from ink2 import arena
+    SCRATCH.hc = (H, C)
+    if arena.ENABLE:
+        SCRATCH.buf = arena.scratch(device).view(torch.bfloat16)
+        SCRATCH.shared = True
+    else:
+        SCRATCH.get(1, 1, H, C, device)
 
 
 def widen(kv_cache, src_pages, first, scratch):
@@ -105,12 +130,15 @@ def _ranges(self, md, num_decodes, num_reqs):
     return out
 
 
-def _call_scratch(self, orig, md, q, rel_logits, out, lse, num_splits, use_scheduler, num_decodes, reqs, rows):
-    """one FA4 call over the requests `rows` (indices into reqs; all prefill rows when it is all of them)"""
+def widened(self, md, num_decodes, reqs, rows):
+    """the pages of prefill requests `rows` (indices into reqs) widened into the scratch: (the scratch as the layer's
+    cache view, the block table with those requests' rows pointing into it)"""
     kv = self.kv_cache
     B, H, N, C = kv.shape
     total = sum(reqs[i][4] - reqs[i][3] for i in rows)
     scratch = SCRATCH.get(total + 1, N, H, C, kv.device)
+    if SCRATCH.shared:
+        scratch[0].zero_()                          # (the MoE's buffers wrote over it since the last call)
     num_reqs = md.seq_lens.shape[0]
     bt = md.block_table
     src = torch.cat([bt[num_decodes + i, reqs[i][3]:reqs[i][4]] for i in rows])
@@ -123,8 +151,15 @@ def _call_scratch(self, orig, md, q, rel_logits, out, lse, num_splits, use_sched
         o += hi - lo
     full = bt.clone()
     full[num_decodes:num_reqs] = torch.from_numpy(new_rows).to(bt.device, non_blocking=True)
+    return scratch.permute(0, 2, 1, 3), full
+
+
+def _call_scratch(self, orig, md, q, rel_logits, out, lse, num_splits, use_scheduler, num_decodes, reqs, rows):
+    """one FA4 call over the requests `rows` (indices into reqs; all prefill rows when it is all of them)"""
+    kv = self.kv_cache
+    view, full = widened(self, md, num_decodes, reqs, rows)
     try:
-        self.kv_cache = scratch.permute(0, 2, 1, 3)
+        self.kv_cache = view
         orig(self, kv8.dataclasses.replace(md, block_table=full), q, rel_logits, out, lse, num_splits, use_scheduler,
              num_decodes)
     finally:

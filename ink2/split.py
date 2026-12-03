@@ -845,6 +845,8 @@ class SplitMoE(nn.Module):
 def install():
     """replace Inkling2MoE in the decoder layers (the layer id comes from the constructing decoder layer)"""
     from vllm.models.inkling2 import model as _model
+    from ink2 import peak
+    peak.install()                       # (it recompiles Inkling2Model.forward: before anything below wraps it)
     orig_init = _model.Inkling2DecoderLayer.__init__
 
     def __init__(self, config, layer_id, quant_config, prefix):
@@ -883,11 +885,14 @@ def install():
         _model.Inkling2Model.forward = forward_peer
     from ink2 import attn, convmix, convstate, debug, draft8, draftw, embed, follow, graceband, kv8, pdl, pump, qkvr8, tie
     tie.install()                        # before any routing kernel is compiled
+    from ink2 import attnsub
+    attnsub.install()                    # before stage.install() (it wraps the attention step it finds)
     _stage.install()
     embed.install()
     convmix.install()
     draft8.install()
     draftw.install()
+    draftw.install_graphs()
     convstate.install()                  # before pdl.install() (ink2/convstate.py)
     kv8.install()                        # INK2_KV_BITS=8: before anything compiles the attention prologue
     attn.install()

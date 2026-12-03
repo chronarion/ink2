@@ -253,6 +253,7 @@ def _install_shim(decode=True):
     from vllm.models.inkling2 import attention as A
     from ink2 import kv8prompt
     orig_fa4 = A.Inkling2Attention._fa4_attention
+    kv8prompt.ORIG_FA4 = orig_fa4               # (ink2/attnsub.py calls it on pages it has widened itself)
 
     def _fa4_attention(self, md, q, rel_logits, out, lse, num_splits, use_scheduler, num_decodes):
         if self.kv_cache.dtype != torch.uint8:
@@ -267,7 +268,8 @@ def _install_shim(decode=True):
         if kv8prompt.SCRATCH.buf is None:
             kv8prompt.reserve(self.num_kv_heads, 2 * self.head_dim, self.q_scale.device)
             _LOG(f"prompt scratch: {kv8prompt.CAP_TOKENS:,} tokens of one layer in bf16 "
-                 f"({kv8prompt.SCRATCH.buf.numel() * 2 / 2**20:.0f} MiB)")
+                 f"({kv8prompt.SCRATCH.buf.numel() * 2 / 2**20:.0f} MiB"
+                 + (", in the block it shares with the MoE's buffers)" if kv8prompt.SCRATCH.shared else ")"))
     A.Inkling2Attention.process_weights_after_loading = process_weights_after_loading
     if not decode:
         return

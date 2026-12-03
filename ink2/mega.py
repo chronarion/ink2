@@ -26,7 +26,8 @@ layout route5 writes, the activation, each pick's output; the two formats' buffe
 before the next one's begins).
 With prompt staging (INK2_STAGE_GB, ink2/stage.py) they lie in the staging path's GEMM workspace, which prompt chunks
 use and decode steps never do (both run on the forward's stream, one after the other), so the KV cache does not
-change; without staging they are allocated at vLLM's first forward.
+change; the 8-bit KV cache's prompt scratch, which shares that block (ink2/arena.py), begins after them. Without
+staging they lie in that block before the scratch, or are allocated at vLLM's first forward.
 
   INK2_MEGA (0)           1: on (needs INK2_ROUTE5=1)
   INK2_MEGA_MXFP8 (1)     0: layers with MXFP8 experts keep today's path
@@ -104,6 +105,17 @@ def buffers(device, nvfp4=True):
             gemm = ws[0].view(-1).view(torch.uint8)
             if gemm.numel() >= need and gemm.data_ptr() % 1024 == 0 and gemm.device == device:
                 mem, where = gemm[:need], "in the staging path's GEMM workspace (prompt chunks only)"
+        from ink2 import arena as _arena
+        if mem is not None and _arena.ENABLE and _arena._A["buf"] is not None:
+            # the workspace lies in the block it shares with the prompt scratch (ink2/arena.py): the buffers must end
+            # before the scratch begins (a prompt chunk's attention fills the scratch between two layers' calls)
+            if mem.data_ptr() == _arena._A["buf"].data_ptr() and need > _arena._A["scratch_off"] \
+                    and _arena._A["scratch_bytes"]:
+                mem, where = None, "allocated"
+        elif mem is None and _arena.ENABLE and _arena._A["buf"] is not None:
+            v = _arena.mega_view(device, need)
+            if v is not None and v.data_ptr() % 1024 == 0:
+                mem, where = v, "in the block the prompt scratch also uses (before the scratch)"
         if mem is None:
             mem = torch.empty(need, dtype=torch.uint8, device=device)
         bufs = {}

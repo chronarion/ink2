@@ -7,9 +7,9 @@
 #     bytes and are computed there with the GB300's numerics (ink2/band4.py, rtx4/); DSpark drafting
 #   PROFILE=rtx-fast (default): the RTX PRO 6000 holds 3-bit copies of the warm experts; GPTQ NVFP4 layers 40-47 and a larger
 #     hot set, from FAST_DIR (the "fast" folder of huggingface.co/chronarion/Inkling-2-Small-ink2); DSpark drafting;
-#     with the 8-bit KV cache 2.7M tokens of context (16 requests of 128K each fit)
-#   PROFILE=long-rtx-fast: with the 8-bit KV cache the same as rtx-fast; with KV_BITS=16, rtx-fast with a KV cache of 2M
-#     tokens, paid for with experts in GPU memory (31 GiB fewer of them stay there)
+#     with the 8-bit KV cache 3.1M tokens of context (16 requests of 128K each fit)
+#   PROFILE=long-rtx-fast: with the 8-bit KV cache the same as rtx-fast; with KV_BITS=16, rtx-fast with a KV cache of
+#     2.35M tokens, paid for with experts in GPU memory (27 GiB fewer of them stay there)
 #   The names of 1.4 still work: PROFILE=standard (gb300), BAND4=1 (rtx), PROFILE=fast (rtx-fast).
 #   KV_BITS=16 (any profile; default 8): the KV cache's keys and values in 16 bits instead of 8; nothing else changes
 #   ENTRY / ENTRY_ARGS (development): another entrypoint wrapping vllm, e.g. ENTRY=/nsys/bin/nsys
@@ -72,7 +72,7 @@ case $PROFILE_NAME in
   rtx-fast)      if [ "${BAND4:-0}" = 1 ]; then echo "BAND4=1 belongs to PROFILE=rtx (rtx-fast has its own RTX band)"; exit 2; fi; PROFILE=fast ;;
   long-rtx-fast) if [ "${BAND4:-0}" = 1 ]; then echo "BAND4=1 belongs to PROFILE=rtx (rtx-fast has its own RTX band)"; exit 2; fi; PROFILE=fast
                  # 2.06 requests of 1M tokens = 2,160,066 tokens: 16 requests of 128K each need 2,129,920. With the
-                 # 8-bit KV cache rtx-fast's own expert set already leaves 2.6 requests, so the rule below picks it:
+                 # 8-bit KV cache rtx-fast's own expert set already leaves 3.0 requests, so the rule below picks it:
                  # the same launch as rtx-fast; with KV_BITS=16 it picks a smaller set
                  KV_STREAMS=${KV_STREAMS:-2.06} ;;
 esac
@@ -172,15 +172,16 @@ MAXLEN=${MAXLEN:-1048576}
 # 21.4-22.0K) and takes about 7.5 GiB more (buffers 5 GiB, and one full-length request needs 2.5 GiB more KV cache);
 # MAXBT=8192 gives that memory back to the experts (place_pick below then picks a larger set).
 MAXBT=${MAXBT:-16384}
-# share of the GB300's memory vLLM may use. 0.98 (1.4: 0.94): vLLM keeps its own margin on top of what it measures
-# (0.75 x its warm-up peak), and with 0.98 the stress panel's least free memory was 3.2-5.9 GiB in every profile.
-# The standard profile on the GB300 alone takes 0.975 with chunks above 8,192 tokens: its long prompts then need about
-# 1.4 GiB more than vLLM measures at the start (least free memory 1.8 GiB with 0.98, 12-01).
-# (with expandable segments, the default allocator setting below, that profile has the room for 0.98 as well)
+# share of the GB300's memory vLLM may use. 0.985 (1.7: 0.98, 1.4: 0.94). vLLM keeps free, beside the KV cache, the peak
+# of its profile run (a prompt chunk) and caps the cache by the smaller of this share and its free memory less 3/4 of
+# that peak; with the smaller peak of this release the share is the cap, and 0.985 left at least 3.4 GiB free
+# under the stress loads in every profile (16 x 30K-token prompts at once, 16 conversations, rtx-fast's 16 requests at
+# 128K; 12-02). Without expandable allocator segments (ALLOC_CONF=) the standard profile on the GB300 alone takes 0.975
+# with chunks above 8,192 tokens (its long prompts then needed 1.4 GiB more than vLLM measured, 12-01).
 case "${ALLOC_CONF-expandable_segments:True}" in *expandable_segments:True*) ;; *)
   if [ "$PROFILE" = standard ] && [ "${BAND4:-0}" != 1 ] && [ "$MAXBT" -gt 8192 ]; then GPU_MEM_UTIL=${GPU_MEM_UTIL:-0.975}; fi ;;
 esac
-GPU_MEM_UTIL=${GPU_MEM_UTIL:-0.98}
+GPU_MEM_UTIL=${GPU_MEM_UTIL:-0.985}
 # routing counts the placement was built from: the promotion's prior (ink2/follow.py)
 export INK2_FOLLOW_PRIOR=${INK2_FOLLOW_PRIOR:-/ink2engine/placement/counts-gen.json}
 # INK2_FOLLOW_SWAPS: experts the promotion may trade per tick of 8 steps (ink2/follow.py: 4). The standard profile on
@@ -255,35 +256,61 @@ export INK2_KV_BITS=$KV_BITS
 # reads its keys in one FA4 call; a smaller INK2_KV8_PROMPT_TOKENS saves that memory and computes longer contexts in
 # pieces (ink2/kv8prompt.py)
 if [ "$KV_BITS" = 8 ]; then export INK2_KV8_PROMPT_TOKENS=${INK2_KV8_PROMPT_TOKENS:-$MAXLEN}; fi
+# The memory of a prompt chunk: vLLM keeps the largest amount a chunk allocates and frees (its start-up profile run of
+# a 16,384-token chunk) free beside the KV cache. These keep less alive at that peak, with the same outputs bit for bit
+# (each on or off); the placement rule below counts them on (with one off the KV cache comes out smaller than KV_STREAMS
+# asks for, and `up` says so).
+# INK2_ARENA=1: the 8-bit cache's prompt scratch (used inside a layer's attention) shares one block of GPU memory with
+#   the staging path's GEMM outputs and the megakernel's buffers (used inside its MoE): ink2/arena.py, 2.2-2.8 GiB.
+# INK2_ATTN_SUB=4096: a prompt chunk's attention computes its relative logits and FA4's output for at most this many
+#   query rows at a time (ink2/attnsub.py: 1.7 GiB at a 16,384-token chunk; 0: the whole chunk at once).
+# INK2_DRAFT_FEATS=1: the draft model's input features go straight into its own buffer instead of into copies (1 GiB at
+#   the peak, and 0.5 GiB of the CUDA graphs' pool); INK2_FWD_DROP=1: tensors are let go once they are not read again,
+#   the previous layer's when the next starts and the attention's inputs once projected (0.7-1.0 GiB): ink2/peak.py.
+#   INK2_DRAFT_GRAPHS=used: the draft step's CUDA graphs only for the request counts that draft (gb300 1-4, rtx and
+#   rtx-fast 1-16; all: 1-32).
+export INK2_ARENA=${INK2_ARENA:-1} INK2_ATTN_SUB=${INK2_ATTN_SUB:-4096} INK2_DRAFT_FEATS=${INK2_DRAFT_FEATS:-1}
+export INK2_FWD_DROP=${INK2_FWD_DROP:-1} INK2_DRAFT_GRAPHS=${INK2_DRAFT_GRAPHS:-used}
 # Expert placement (placement/*.json: tools/mkplace.py, tools/mkplace4.py from decode routing counts). The more experts
 # stay in GPU memory, the fewer rows are read from Grace memory (the slowest part of a decode step at 8-16 requests),
-# and the less is left for the KV cache. Rule: the KV cache holds KV_STREAMS (1.06) requests of MAXLEN tokens, the rest
+# and the less is left for the KV cache. Rule: the KV cache holds KV_STREAMS (1.02) requests of MAXLEN tokens, the rest
 # goes to the experts. place_pick takes the largest shipped placement that leaves that much:
 #     KV = min(GPU_MEM_UTIL x total, free - vLLM's margin) - FIXED - experts in GPU memory
-# with FIXED (the other weights, prompt buffers, CUDA graphs, vLLM's warm-up peak) as measured per profile at 8,192 and
-# 16,384-token chunks on a DGX Station GB300 (12-01) and the free memory nvidia-smi reports now, so a machine with
-# less free memory gets a smaller expert set, not a smaller KV cache. The placements differ only in where an expert's
-# bytes lie: the outputs are the same. INK2_PLACEMENT=<file> skips the rule; `up` checks the result either way.
+# with FIXED (the other weights, prompt buffers, CUDA graphs, vLLM's warm-up peak) as measured per profile at 16,384-token
+# chunks with a 16-bit KV cache on a DGX Station GB300 (12-02; at 8,192-token chunks measured with 8 bits for gb300, rtx
+# and rtx-fast, gb300 SPEC= from gb300's difference) and the free memory nvidia-smi reports now, so a machine with less
+# free memory gets a smaller expert set, not a smaller KV cache. The placements differ only in where an expert's bytes lie: the
+# outputs are the same. INK2_PLACEMENT=<file> skips the rule; `up` checks the result either way.
 # With INK2_EMBED_HOST=1 the embedding's 1.73 GiB are not in FIXED; with INK2_SF6=1 a placement takes its second
 # size (6-bit scale codes and the shared scale bytes, tools/plsize.py SF6=1) plus 0.2 GiB for tensors that keep bytes.
-# place_pick FIXED8 FIXED16 PEAK8 PEAK16 BLOCK_MiB DRAFT_BLOCKS "GiB/GiB6:file ..." (largest first; the last if none fits)
+# WS: the staging path's kept GEMM outputs and quantized rows (in FIXED), whose block the 8-bit KV cache's prompt
+# scratch shares (ink2/arena.py): with KV_BITS=8 FIXED grows by what the scratch takes beyond them, and by C8 (the
+# 8-bit cache's other buffers and graphs, measured per profile as the rest of the 8-bit launch's FIXED).
+# place_pick FIXED8 FIXED16 PEAK8 PEAK16 BLOCK_MiB DRAFT_BLOCKS WS8 WS16 C8 "GiB/GiB6:file ..." (largest first; the
+# last if none fits)
 place_pick() {
-  local f8=$1 f16=$2 p8=$3 p16=$4 blk=$5 db=$6 list=$7 mem
+  local f8=$1 f16=$2 p8=$3 p16=$4 blk=$5 db=$6 w8=$7 w16=$8 c8=$9 list=${10} mem
   mem=$(nvidia-smi --query-gpu=memory.free,memory.total --format=csv,noheader,nounits -i "$GB" 2>/dev/null | head -1 | tr -d ' ' || true)
   case "$mem" in [0-9]*,[0-9]*) ;; *) mem=255857,256703 ;; esac    # no answer: an idle DGX Station GB300's numbers
   awk -v free="${mem%,*}" -v total="${mem#*,}" -v util="$GPU_MEM_UTIL" -v bt="$MAXBT" -v len="$MAXLEN" \
-      -v f8="$f8" -v f16="$f16" -v p8="$p8" -v p16="$p16" -v blk="$blk" -v db="$db" -v ks="${KV_STREAMS:-1.06}" \
+      -v f8="$f8" -v f16="$f16" -v p8="$p8" -v p16="$p16" -v blk="$blk" -v db="$db" -v ks="${KV_STREAMS:-1.02}" \
+      -v w8="$w8" -v w16="$w16" -v c8="$c8" -v arena="$INK2_ARENA" \
       -v sg="$INK2_STAGE_GB" -v sd="$STAGE_DEF" -v list="$list" -v emb="$INK2_EMBED_HOST" -v sf6="$INK2_SF6" \
       -v kvb="$KV_BITS" -v kvg="$([ "${INK2_KV8_SCHEME:-int8_32}" = int8_row ] && echo 1 || echo 4)" \
       -v pst="${INK2_KV8_PROMPT_TOKENS:-0}" 'BEGIN {
-    x = (bt > 8192) ? (bt - 8192) / 8192 : 0                    # between the two measured chunk sizes
-    fixed = f8 + (f16 - f8) * x + (sg - sd) * 0.9313; peak = p8 + (p16 - p8) * x
+    x = (bt > 8192) ? (bt - 8192) / 8192 : 0                    # between the two chunk sizes
+    fixed = f8 + (f16 - f8) * x + (sg - sd) * 0.9313; peak = p8 + (p16 - p8) * x; ws = w8 + (w16 - w8) * x
     if (emb == 1) fixed -= 1.725
     if (sf6 == 1) fixed += 0.2
     # 8-bit KV: a page of 64 tokens (one layer) takes 131,072 code bytes plus the exponents (kvg per row), padded to
     # whole token rows of 2,048 bytes, instead of 262,144; the short-convolution state keeps blocks of 4 tokens (twice
-    # the blocks per request, padded to the same page); plus the prompt scratch (4,096 bytes per token of one layer)
-    if (kvb == 8) { e = 1024 * kvg; e = (e % 2048) ? e - e % 2048 + 2048 : e; blk *= (131072 + e) / 262144; db *= 2; fixed += pst * 4096 / 1073741824 + 0.12 }
+    # the blocks per request, padded to the same page); plus the prompt scratch (4,096 bytes per token of one layer and
+    # 0.04 GiB of megakernel buffers before it) beyond the staging workspace it shares a block with, and C8
+    if (kvb == 8) {
+      e = 1024 * kvg; e = (e % 2048) ? e - e % 2048 + 2048 : e; blk *= (131072 + e) / 262144; db *= 2
+      sc = (pst + 256) * 4096 / 1073741824 + 0.04; if (arena != 1) ws = 0
+      fixed += (sc > ws ? sc - ws : 0) + c8
+    }
     t = total / 1024 - 0.83; f = free / 1024 - 0.87             # what the server sees of nvidia-smi total and free (GiB)
     margin = 0.75 * peak; if (margin < 1) margin = 1
     allow = util * t; if (f - margin < allow) allow = f - margin
@@ -302,19 +329,18 @@ if [ -z "${INK2_PLACEMENT:-}" ]; then
   if [ "$PROFILE" = fast ]; then
     # the fast profile keeps FAST_DIR's set and the KV cache takes the rest: its experts that stay in Grace memory carry
     # 0.6% of the rows, so more of them in GPU memory buy little (12-02, 8-bit KV with 1,920 more: decode +0-2%, the
-    # 128K cells equal, prompts +9%) and the context is worth more (1.5M tokens with 16 bits, 2.7M with 8). The smaller
+    # 128K cells equal, prompts +9%) and the context is worth more (1.68M tokens with 16 bits, 3.1M with 8). The smaller
     # sets serve a larger KV_STREAMS (long-rtx-fast with 16 bits)
-    INK2_PLACEMENT=$(place_pick 26.19 33.26 3.18 6.34 2.25 16 "156.4/152.6:$FAST_DIR/$FAST_PLACEMENT 137.5/134.1:$PL/fast-dspark-count137.json 128.7/125.5:$PL/fast-dspark-count129.json 124.7/121.6:$PL/fast-dspark-count124.json")
+    INK2_PLACEMENT=$(place_pick 22.93 27.33 1.74 2.82 2.25 16 1.439 2.160 0.35 "156.4/152.6:$FAST_DIR/$FAST_PLACEMENT 137.5/134.1:$PL/fast-dspark-count137.json 128.7/125.5:$PL/fast-dspark-count129.json 124.7/121.6:$PL/fast-dspark-count124.json")
   elif [ "${BAND4:-0}" = 1 ]; then
-    INK2_PLACEMENT=$(place_pick 29.50 35.90 3.12 5.73 2.25 16 "191.4/187.8:$PL/band4-all-92-count188-dspark.json 187.4/183.9:$PL/band4-all-92-count184-dspark.json 185.2/181.8:$PL/band4-all-92-count182-dspark.json 183.4/180.0:$PL/band4-all-92-count180-dspark.json 179.1/175.8:$PL/band4-all-92-count176-dspark.json 171.6/168.5:$PL/band4-all-92-count172-dspark.json 168.4/165.4:$PL/band4-all-92-count168-dspark.json 163.9/160.9:$PL/band4-all-92-count164-dspark.json 153.8/151.0:$PL/band4-all-86-dspark.json 134.0/131.7:$PL/band4-all-92-count134-dspark.json 122.0/120.0:$PL/band4-all-92-count122-dspark.json")
+    INK2_PLACEMENT=$(place_pick 26.03 29.98 1.74 2.82 2.25 16 1.912 2.764 0.40 "201.8/198.0:$PL/band4-all-92-count198-dspark.json 199.6/195.9:$PL/band4-all-92-count196-dspark.json 196.7/193.0:$PL/band4-all-92-count193-dspark.json 193.5/189.9:$PL/band4-all-92-count190-dspark.json 191.4/187.8:$PL/band4-all-92-count188-dspark.json 187.4/183.9:$PL/band4-all-92-count184-dspark.json 185.2/181.8:$PL/band4-all-92-count182-dspark.json 183.4/180.0:$PL/band4-all-92-count180-dspark.json 179.1/175.8:$PL/band4-all-92-count176-dspark.json 177.2/174.0:$PL/band4-all-92-count174-dspark.json 171.6/168.5:$PL/band4-all-92-count172-dspark.json 168.4/165.4:$PL/band4-all-92-count168-dspark.json 163.9/160.9:$PL/band4-all-92-count164-dspark.json 153.8/151.0:$PL/band4-all-86-dspark.json 134.0/131.7:$PL/band4-all-92-count134-dspark.json 122.0/120.0:$PL/band4-all-92-count122-dspark.json")
   elif [ -n "${SPEC:-}" ]; then
-    # gb300 with drafting (the default; SPEC= turns it off): the draft model's weights, graphs and peak take about 7.6
-    # GiB more and its full-attention layer 12.5% more KV cache per token (12-02, 16,384-token chunks; the 8,192 numbers
-    # are estimated from them), so the rule picks a smaller set: gen-count187-s16 (9,968 experts, KV 1.080 requests)
-    # with the 8-bit KV cache, gen-count169-s16 (9,008, KV 1.080) with 16 bits
-    INK2_PLACEMENT=$(place_pick 29.99 34.96 3.12 5.73 2.25 16 "205.9/202.1:$PL/gen-count206-s16.json 203.8/200.1:$PL/gen-count204-s16.json 201.9/198.3:$PL/gen-count202-s16.json 199.8/196.2:$PL/gen-count200-s16.json 197.7/194.1:$PL/gen-count198-s16.json 196.0/192.4:$PL/gen-count196-s16.json 193.8/190.3:$PL/gen-count194-s16.json 189.4/186.0:$PL/gen-count189-s16.json 186.8/183.4:$PL/gen-count187-s16.json 183.9/180.6:$PL/gen-count184-s16.json 181.8/178.5:$PL/gen-count182-s16.json 180.4/177.2:$PL/gen-count180-s16.json 175.8/172.6:$PL/gen-count176-s16.json 169.0/165.9:$PL/gen-count169-s16.json 166.1/163.1:$PL/gen-count167-s64.json 158.9/156.0:$PL/gen-count159-s64.json 153.8/151.0:$PL/gen-count154-s64.json 149.9/147.1:$PL/gen-count150-s16.json 138.6/136.0:$PL/gen-count138-s16.json")
+    # gb300 with drafting (the default; SPEC= turns it off): the draft model's weights, graphs and buffers take about
+    # 5.6 GiB more and its full-attention layer 12.5% more KV cache per token (12-02), so the rule picks a smaller set:
+    # gen-count197-s16 (10,512 experts) with the 8-bit KV cache, gen-count177-s16 (9,440) with 16 bits
+    INK2_PLACEMENT=$(place_pick 25.99 29.94 1.74 2.82 2.25 16 1.912 2.764 0.40 "208.8/204.9:$PL/gen-count209-s16.json 205.9/202.1:$PL/gen-count206-s16.json 204.8/201.1:$PL/gen-count205-s16.json 203.8/200.1:$PL/gen-count204-s16.json 201.9/198.3:$PL/gen-count202-s16.json 200.8/197.2:$PL/gen-count201-s16.json 199.8/196.2:$PL/gen-count200-s16.json 197.7/194.1:$PL/gen-count198-s16.json 197.0/193.4:$PL/gen-count197-s16.json 196.0/192.4:$PL/gen-count196-s16.json 193.8/190.3:$PL/gen-count194-s16.json 189.4/186.0:$PL/gen-count189-s16.json 187.9/184.4:$PL/gen-count188-s16.json 186.8/183.4:$PL/gen-count187-s16.json 183.9/180.6:$PL/gen-count184-s16.json 181.8/178.5:$PL/gen-count182-s16.json 180.4/177.2:$PL/gen-count180-s16.json 176.9/173.6:$PL/gen-count177-s16.json 175.8/172.6:$PL/gen-count176-s16.json 169.0/165.9:$PL/gen-count169-s16.json 166.1/163.1:$PL/gen-count167-s64.json 158.9/156.0:$PL/gen-count159-s64.json 153.8/151.0:$PL/gen-count154-s64.json 149.9/147.1:$PL/gen-count150-s16.json 138.6/136.0:$PL/gen-count138-s16.json")
   else
-    INK2_PLACEMENT=$(place_pick 22.70 27.67 2.62 5.23 2.00 13 "205.9/202.1:$PL/gen-count206-s16.json 203.8/200.1:$PL/gen-count204-s16.json 201.9/198.3:$PL/gen-count202-s16.json 199.8/196.2:$PL/gen-count200-s16.json 197.7/194.1:$PL/gen-count198-s16.json 196.0/192.4:$PL/gen-count196-s16.json 193.8/190.3:$PL/gen-count194-s16.json 189.4/186.0:$PL/gen-count189-s16.json 186.8/183.4:$PL/gen-count187-s16.json 183.9/180.6:$PL/gen-count184-s16.json 181.8/178.5:$PL/gen-count182-s16.json 180.4/177.2:$PL/gen-count180-s16.json 175.8/172.6:$PL/gen-count176-s16.json 166.1/163.1:$PL/gen-count167-s64.json 158.9/156.0:$PL/gen-count159-s64.json 153.8/151.0:$PL/gen-count154-s64.json 149.9/147.1:$PL/gen-count150-s16.json 138.6/136.0:$PL/gen-count138-s16.json")
+    INK2_PLACEMENT=$(place_pick 21.02 24.41 1.74 2.82 2.00 13 1.912 2.764 0.21 "208.8/204.9:$PL/gen-count209-s16.json 205.9/202.1:$PL/gen-count206-s16.json 204.8/201.1:$PL/gen-count205-s16.json 203.8/200.1:$PL/gen-count204-s16.json 201.9/198.3:$PL/gen-count202-s16.json 200.8/197.2:$PL/gen-count201-s16.json 199.8/196.2:$PL/gen-count200-s16.json 197.7/194.1:$PL/gen-count198-s16.json 197.0/193.4:$PL/gen-count197-s16.json 196.0/192.4:$PL/gen-count196-s16.json 193.8/190.3:$PL/gen-count194-s16.json 189.4/186.0:$PL/gen-count189-s16.json 187.9/184.4:$PL/gen-count188-s16.json 186.8/183.4:$PL/gen-count187-s16.json 183.9/180.6:$PL/gen-count184-s16.json 181.8/178.5:$PL/gen-count182-s16.json 180.4/177.2:$PL/gen-count180-s16.json 176.9/173.6:$PL/gen-count177-s16.json 175.8/172.6:$PL/gen-count176-s16.json 169.0/165.9:$PL/gen-count169-s16.json 166.1/163.1:$PL/gen-count167-s64.json 158.9/156.0:$PL/gen-count159-s64.json 153.8/151.0:$PL/gen-count154-s64.json 149.9/147.1:$PL/gen-count150-s16.json 138.6/136.0:$PL/gen-count138-s16.json")
   fi
 fi
 export INK2_PLACEMENT
@@ -337,10 +363,10 @@ export INK2_BAND_PEER=${INK2_BAND_PEER:-$INK2_MEGA}
 STATE=${STATE:-$E/state}
 
 # The KV cache must hold at least one request of MAXLEN tokens: vLLM does not start otherwise, and kv_note says so in
-# plain words. KV_STREAMS (default 1.06): how many such requests the cache should hold. Below it `up` says so (with
+# plain words. KV_STREAMS (default 1.02): how many such requests the cache should hold. Below it `up` says so (with
 # KV_STRICT=1 it stops the server): a machine with less free GPU memory than the placement assumes is then noticed
 # at the start, not at the first long prompt.
-KV_STREAMS=${KV_STREAMS:-1.06}
+KV_STREAMS=${KV_STREAMS:-1.02}
 kv_note() {     # after a failed start: was it the KV cache?
   local l n
   l=$(docker logs $NAME 2>&1 | grep -E "To serve at least one request with the model's max seq len|No available memory for the cache blocks" | tail -1 || true)

@@ -38,7 +38,9 @@ staged path therefore allocates its large buffers once and keeps them:
     staging buffer: a layer's staged weights are dead once its staged part has run, and G is dead once the layer's
     combine has run, so the next layer's copy fills the buffer in two halves: the bytes below G right after the rest
     part, the bytes in G's place at the next attention step.
-This takes less memory than the two-part path did, which is what pays for the staging buffer.
+This takes less memory than the two-part path did, which is what pays for the staging buffer. The GEMM output buffer
+and the quantized rows lie in the block that the 8-bit KV cache's prompt scratch also uses (ink2/arena.py): the
+scratch is read inside a layer's attention, these inside its MoE.
 
 The staged set is positional: whatever expert sits at positions [H, H + K) when the copy runs. Experts that trade
 places (ink2/follow.py) are copied before the next forward starts, on the forward's stream, and every copy made here
@@ -153,14 +155,16 @@ class LayerStage:
             # out of a CUDA graph's pool)
             assert not torch.cuda.is_current_stream_capturing(), "INK2_STAGE: first staged call inside a CUDA graph"
             dev = part.expert_bounds.device
-            rows = self.plan(_S["max_t"], part).rows
-            # quantized rows of the gate/up input per row: NVFP4 values, block scales and a row scale, or MXFP8 values
-            # and block scales (the down projection's input is smaller and takes the same place)
-            per = max((hidden // 2 + hidden // 16 + 4) if st.part.nvfp4 else (hidden + hidden // 32)
-                      for st in _S["layers"].values())
-            _S["ws"] = (torch.empty((rows, part.shapes[0][0]), dtype=torch.bfloat16, device=dev),
-                        torch.empty(rows * per + 4096, dtype=torch.uint8, device=dev))
-            _LOG(f"workspace {sum(t.numel() * t.element_size() for t in _S['ws']) / 2 ** 20:.0f} MiB in GPU memory (one "
+            rows, cols, per = ws_layout()
+            assert cols == part.shapes[0][0] and per == _per(hidden)
+            from ink2 import arena as _arena
+            ws = _arena.workspace(dev, rows, cols, per) if _arena.ENABLE else None
+            where = "in the block it shares with the prompt scratch (ink2/arena.py)"
+            if ws is None:
+                ws, where = (torch.empty((rows, cols), dtype=torch.bfloat16, device=dev),
+                             torch.empty(rows * per + 4096, dtype=torch.uint8, device=dev)), "in GPU memory"
+            _S["ws"] = ws
+            _LOG(f"workspace {sum(t.numel() * t.element_size() for t in _S['ws']) / 2 ** 20:.0f} MiB {where} (one "
                  f"part's GEMM outputs and its quantized rows, {rows} rows)")
         (gemm, xa), g = _S["ws"], _S["g"]
         rows = self.plan(tokens, part).rows
@@ -219,6 +223,24 @@ class LayerStage:
         if self.forked == _S["serial"]:
             torch.cuda.current_stream().wait_stream(_stream())
         self.forked = -1
+
+
+def _per(hidden):
+    """bytes of one quantized row of the gate/up input, the largest over the staged layers: NVFP4 values, block scales
+    and a row scale, or MXFP8 values and block scales (the down projection's input is smaller and takes the same
+    place)"""
+    return max((hidden // 2 + hidden // 16 + 4) if st.part.nvfp4 else (hidden + hidden // 32)
+               for st in _S["layers"].values())
+
+
+def ws_layout():
+    """(rows, GEMM output columns, quantized bytes per row) of the kept workspace: the largest call's plan (every part of
+    every layer plans for the same expert count), or None without staged layers"""
+    if not _S["layers"]:
+        return None
+    part = next(iter(_S["layers"].values())).hot
+    rows = max(st.plan(_S["max_t"], st.hot).rows for st in _S["layers"].values())
+    return rows, part.shapes[0][0], _per(part.shapes[1][0])
 
 
 def attach(layer, hot, cold, make_part, pad):

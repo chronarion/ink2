@@ -166,3 +166,31 @@ def install():
     cls.propose = propose
     cls.capture = capture
     _LOG("the drafter samples only the draft positions a step can verify")
+
+
+def install_graphs():
+    """INK2_DRAFT_GRAPHS=used (default): the draft step's CUDA graphs only for the request counts that draft. The
+    image captures one for every count up to the most requests (32), but a step with K = 0 drafts
+    (`num_speculative_tokens_per_batch_size`: gb300 from 5 requests, rtx and rtx-fast from 17) never runs the draft
+    step: the speculator returns before it (it stores the context keys and values eagerly). The graphs of those counts
+    are never replayed and their memory goes to the experts. INK2_DRAFT_GRAPHS=all: every count, as the image does."""
+    if os.environ.get("INK2_DRAFT_GRAPHS", "used") != "used":
+        return
+    from vllm.models.inkling2 import speculator as S
+    cls = S.Inkling2DSparkSpeculator
+    orig = cls.init_cudagraph_manager
+
+    def init_cudagraph_manager(self, cudagraph_mode):
+        orig(self, cudagraph_mode)
+        mgr = getattr(self, "query_cudagraph_manager", None)
+        lut = _table(self)
+        if mgr is None or not mgr.cudagraph_mode or lut is None:
+            return
+        drafting = [b for b in range(1, len(lut)) if lut[b] > 0]
+        top = max(drafting, default=0)
+        if not top or all(r <= top for r in mgr.decode_max_reqs.values()):
+            return
+        self.query_cudagraph_manager = type(mgr)(self.vllm_config, self.device, mgr.cudagraph_mode,
+                                                 decode_query_lens={q: top for q in mgr.decode_max_reqs})
+        _LOG(f"draft graphs for 1-{top} requests (from {top + 1} requests no step drafts)")
+    cls.init_cudagraph_manager = init_cudagraph_manager
