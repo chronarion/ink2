@@ -50,6 +50,14 @@ waits for that stream first, so a staged expert is never stale.
                           ink2.sh sets 1.5 (fast profile: 1.0) per 8,192 tokens of prompt chunk. G takes 0.074 GB
                           per 1,000 tokens of chunk; from twice G on, both halves of a layer's copy have equal room
   INK2_STAGE_MIN (1024)   calls of at least this many tokens take the staged path (never calls of up to INK2_PAR_MAX)
+  INK2_STAGE_LATE (1)     a forward outside the CUDA graphs (a chunk of more than 8,192 tokens) awaits a layer's copy
+                          where its staged part first reads the buffer, not at the end of the attention step, and
+                          starts the second half behind the previous layer's combine, not at the attention step. The
+                          copy then has the layer's first projection, its attention, its output projection, the
+                          convolution, the mix and the routing beside it, and an attention block that is done before
+                          the copy does not wait for it (the staged part does, if it must). 0: the order above for
+                          every forward. Inside the CUDA graphs the order above stays: a copy that a graph segment
+                          starts must end within the segment, so only the attention step can have one beside it.
 """
 import os
 import sys
@@ -62,6 +70,7 @@ GB = float(os.environ.get("INK2_STAGE_GB", "0") or 0)
 # (calls of up to INK2_PAR_MAX tokens run the two parts side by side, ink2/split.py: never staged)
 MIN_T = max(int(os.environ.get("INK2_PAR_MAX", "512")) + 1, int(os.environ.get("INK2_STAGE_MIN", "1024")))
 ENABLE = GB > 0.0
+LATE = os.environ.get("INK2_STAGE_LATE", "1") == "1"
 _PDL = os.environ.get("INK2_PDL", "1") == "1"
 _LOG = lambda m: sys.stderr.write(f"INK2_STAGE {m}\n")
 _WEIGHTS = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
@@ -136,6 +145,8 @@ class LayerStage:
         self.mark = -1              # the forward (serial) whose copy was arranged for this layer
         self.forked = -1            # the forward whose first half runs on the copies' stream, not yet awaited
         self.self_issue = True      # no staged layer before this one starts its copy: its attention step does
+        self.sent = -1              # the forward whose second half was started behind the previous layer's combine
+        self.late = False           # inside the attention step of a forward that awaits the copy at the staged part
 
     def plan(self, tokens, part):
         """the part's GEMM plan for a staged call, laid out for `pad` experts like its route state: every part of every
@@ -216,6 +227,15 @@ class LayerStage:
         if nxt.first:
             nxt.issue(last=False)
             nxt.forked = _S["serial"]
+
+    def start_next_last(self):
+        """(a forward outside the CUDA graphs, INK2_STAGE_LATE) the layer's combine is issued, so G is read: the
+        second half of the next layer's copy starts behind it, on the copies' stream (behind the first half, which
+        this layer started behind its rest part)"""
+        nxt = _S["layers"].get(self.layer + 1)
+        if nxt is not None and nxt.forked == _S["serial"]:
+            nxt.issue(first=False)
+            nxt.sent = _S["serial"]
 
     def join_first(self):
         """before the layer's attention step (where a graph segment ends): the forward's stream waits for the first
@@ -331,10 +351,11 @@ def install():
     def _attention(self, positions, q, *args, **kwargs):
         st = getattr(self, "_ink2_stage", None)
         live = st is not None and MIN_T <= q.shape[0] <= _S["max_t"] and not torch.cuda.is_current_stream_capturing()
-        if live:
+        late = live and st.late             # (the staged part awaits the copy: ink2/split.py, _forward_staged)
+        if live and not (late and st.sent == _S["serial"]):
             st.issue(first=st.self_issue)       # (its first half started behind the previous layer's rest part)
         inner(self, positions, q, *args, **kwargs)
-        if live:
+        if live and not late:
             st.join()
     _attention.__name__, _attention.__qualname__ = inner.__name__, inner.__qualname__
     step = eager_break_during_capture(_attention)
@@ -345,13 +366,25 @@ def install():
         if not _S["wired"]:
             _wire()
         st = getattr(self, "_ink2_stage", None)
-        if st is not None:
-            if st.self_issue and staged(q.shape[0])[0]:
-                st.mark = _S["serial"]
+        if st is None:
+            return step(self, positions, q, *args, **kwargs)
+        on, cap = staged(q.shape[0])
+        if st.self_issue and on:
+            st.mark = _S["serial"]
+        if not (LATE and on and cap is None):
             st.join_first()
-        return step(self, positions, q, *args, **kwargs)
+            return step(self, positions, q, *args, **kwargs)
+        # a forward outside the CUDA graphs: nothing of the attention step waits for the copy (the flag is up only
+        # while this forward's step runs: a graph's replay of the step, which no python side precedes, never sees it)
+        st.forked = -1
+        st.late = True
+        try:
+            return step(self, positions, q, *args, **kwargs)
+        finally:
+            st.late = False
     A.Inkling2Attention._attention = outer
-    _LOG(f"on: {GB:g} GB")
+    _LOG(f"on: {GB:g} GB" + ("; forwards outside the CUDA graphs await a layer's copy at its staged part "
+                              "(INK2_STAGE_LATE=1)" if LATE else ""))
 
 
 @triton.jit

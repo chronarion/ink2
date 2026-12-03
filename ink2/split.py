@@ -722,6 +722,7 @@ class SplitMoE(nn.Module):
             with torch.cuda.stream(side):
                 ex.hot.expand()
         st.ready(cap)
+        late = _stage.LATE and cap is None              # (a forward outside the CUDA graphs: ink2/stage.py)
         gate = self.gate
         buf, g, mem = st.workspace(T, x.shape[1])
         partials = k_group_partials(x, gate.weight)     # the router GEMV, once for the three parts
@@ -731,6 +732,8 @@ class SplitMoE(nn.Module):
                 main.wait_stream(side)
             plan = st.plan(T, part)
             (src2dst, gammas, rows, tiles), quantized = _stage.route_into(mem, partials, x, gate, part, plan, is_padding)
+            if late and part is st.part:
+                st.join()                               # the staged part's GEMM is the buffer's first reader
             _stage.bmm_into(buf, quantized, part.w13_weight, part.w13_weight_scale, part.ones, tiles, plan, 0)
             m = plan.max_ctas
             activated = _stage.situ_into(mem, buf, gammas, part.gate_cap, part.up_cap,
@@ -744,6 +747,8 @@ class SplitMoE(nn.Module):
                 _dbg.sync(f"staged + rest parts, layer {ex.layer_id} T={T} (staged)")
                 st.start_next()                         # the link is free: the next layer's experts start moving
         out = _stage.combine(g, src[0], src[1], buf, src[2], topk, x.dtype)
+        if late:
+            st.start_next_last()                        # G is read: the rest of the next layer's copy starts
         _dbg.sync(f"hot part + combine, layer {ex.layer_id} T={T} (staged)")
         return out
 
