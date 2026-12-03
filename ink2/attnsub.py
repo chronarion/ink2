@@ -28,6 +28,10 @@ whose products stay in registers (ink2/relrows.py). The same bytes in the KV cac
 clipped q and the same relative logits (tools/test_attn_pro.py), so the step's output is unchanged; a 16,384-token
 chunk's prologue and relative logits take 1.1 ms per layer instead of 3.0. With it, prompt calls of at least
 INK2_ATTN_PRO_MIN rows (1,024) that are too small to be cut in pieces take this path as one piece.
+INK2_ATTN_INPLACE=1 (default): these kernels clip q and r where they lie in the projection's output (its q and r
+columns are read by nothing else; FA4 reads a row-strided q, the few decode rows of a mixed call are handed to their
+kernel as one block), so the call allocates neither the clipped q ([rows, 48, 128] bf16: 192 MiB at a 16,384-token
+chunk, alive at the forward's memory peak) nor a clipped r; 0: tensors of their own, as the image's step has them.
 
 vLLM's memory profile run (no attention metadata: the attention is skipped) allocates the same per-piece buffers, so
 the peak it measures is the one a real chunk reaches. No call is split, the profile run's included, without the block
@@ -50,6 +54,8 @@ if PRO not in ("own", "image"):
     raise ValueError(f"INK2_ATTN_PRO is own or image, not {PRO!r}")
 OWN = PRO == "own"
 PRO_MIN = int(os.environ.get("INK2_ATTN_PRO_MIN", "1024"))      # prompt rows from which a whole call takes the own path
+# INK2_ATTN_INPLACE=1 (default, with the own kernels): q and r are clipped where they lie in the projection's output
+INPLACE = os.environ.get("INK2_ATTN_INPLACE", "1") == "1"
 _LOG = lambda m: sys.stderr.write(f"INK2_ATTN_SUB {m}\n")
 _S = {"on": False, "kernel": None}
 
@@ -145,7 +151,7 @@ def _prologue_kv_q(self, A, SC, positions, q, r, k, v, k_dynamic, v_dynamic, tau
                         conv_md.query_start, key_cache, value_cache, md.slot_mapping, clip_threshold=self.qk_clip,
                         norm_eps=self.eps)
         relrows.clip_qr(q, r.view(num_tokens, self.num_heads, self.d_rel), self.q_scale, self.r_scale, tau,
-                        self.qk_clip, self.rel_clip, clipped_q, rc)
+                        self.qk_clip, self.rel_clip, clipped_q, rc)      # (in place where clipped_q is q, rc is r)
         return
     E_PAD = self.rel_extent + 256
     need = (num_tokens + 128) * self.num_heads * E_PAD * 2
@@ -294,9 +300,22 @@ def _split(self, raw, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, 
     q = q.view(num_tokens, H, D)
     # rows of the largest call (a call that is cut holds up to SUB rows; one that is not, its own)
     most = max(([SUB] if nt > SUB else []) + [sum(x[2] for x in c) for g in (groups or []) for c in g[1]])
-    clipped_q = q.new_empty(q.shape)
-    # INK2_ATTN_PRO=own: the call's clipped r (two rows more than tokens, ink2/relrows.py)
-    rc = q.new_empty((num_tokens + 2, H, self.d_rel)) if OWN else None
+    # INK2_ATTN_PRO=own: the clipped q and r take the places of q and r in the projection's output (nothing reads the
+    # projected q or r again, and FA4 reads a row-strided q): no tensor for either. A tensor of its own for q if its
+    # rows do not start at multiples of 16 bytes (FA4's loads), for r if a relative-logit program could not read r
+    # where it lies.
+    clipped_q, rc = None, None
+    if OWN and INPLACE:
+        from ink2 import relrows
+        if q.data_ptr() % 16 == 0 and (q.stride(0) * q.element_size()) % 16 == 0:
+            clipped_q = q
+        rc = r.view(num_tokens, H, self.d_rel)
+        if not relrows.reads_inside(rc, num_tokens):
+            rc = None
+    if clipped_q is None:
+        clipped_q = q.new_empty(q.shape)
+    if OWN and rc is None:
+        rc = q.new_empty((num_tokens + 2, H, self.d_rel))
     rel = q.new_empty((most + 128, H, E_PAD))
     out_buf = q.new_empty((most, H, D), dtype=torch.float32)
     lse_buf = q.new_empty((most * H,), dtype=torch.float32)
@@ -320,7 +339,8 @@ def _split(self, raw, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, 
                    blk, rc)
     if decode_splits:
         _rel_rows(self, q, r, tau, md, conv_md.seq_idx, rel, 0, num_decode_tokens, rc)
-        self._decode_attention(md, clipped_q[:num_decode_tokens], rel, gate[:num_decode_tokens],
+        dq = clipped_q[:num_decode_tokens]              # (the decode kernel takes its few rows as one block)
+        self._decode_attention(md, dq if dq.is_contiguous() else dq.contiguous(), rel, gate[:num_decode_tokens],
                                sinks[:num_decode_tokens], output[:num_decode_tokens], decode_splits, num_decodes)
     starts = np.concatenate([[0], np.cumsum(qls)])
     kv = self.kv_cache

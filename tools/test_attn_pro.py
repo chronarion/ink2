@@ -4,8 +4,11 @@ one GPU, each against the image's attention prologue, bit for bit:
     several requests with cached taps, padding rows;
   - the q clip: every clipped q;
   - the relative-logit rows: every value of pieces at several offsets, r below and above the clip threshold;
+  - q and r clipped in place in row-strided tensors (as they lie in the projection's output): the same values, the
+    neighbouring columns untouched;
   - the attention step (Inkling2Attention._attention: the image's whole step against the step with the own kernels,
-    in pieces and as one piece): the gated output, the KV cache, the conv state.
+    in pieces and as one piece, q and r clipped in place and FA4 reading the row-strided q): the gated output, the
+    KV cache, the conv state.
    In the serving image, with this repository mounted, on one GPU:
      python3 -I tools/test_attn_pro.py [quick]"""
 import os
@@ -221,14 +224,35 @@ def kernels_case(name, is_local, reqs, bits, **kw):
         nd_rel += int((rel1[:n].view(torch.int16) != rel0[row0:row0 + n].view(torch.int16)).sum())
         n_rel += rel1[:n].numel()
         del rel1
+    # r clipped in place where it lies in a row-strided tensor (as in the projection's output: other columns follow
+    # each row's r; they must stay as they are), and the rows computed from there
+    wide = torch.cat([ns.r, ns.gate[:, :384]], dim=1).contiguous()
+    r_in = wide[:, :H * DREL].view(T, H, DREL)
+    fits = relrows.reads_inside(r_in, T) and not relrows.reads_inside(ns.r.contiguous().view(T, H, DREL), T)
+    relrows.clip_qr(ns.q.reshape(T, H, D), r_in, l1.q_scale, l1.r_scale, ns.tau, l1.qk_clip, l1.rel_clip, None, r_in)
+    rel2 = torch.full((T + 128, H, EXT + 256), 5.0, dtype=torch.bfloat16, device=dev)
+    relrows.rel_rows(r_in, tab, cm.seq_idx, md.query_start_loc, md.seq_lens, rel2, 0, T, is_local)
     torch.cuda.synchronize()
+    nd_in = int((rel2[:T].view(torch.int16) != rel0[:T].view(torch.int16)).sum())
+    nd_in += int((r_in.reshape(T, -1).view(torch.int16) != rc[:T].reshape(T, -1).view(torch.int16)).sum())
+    nd_in += int((wide[:, H * DREL:].view(torch.int16) != ns.gate[:, :384].view(torch.int16)).sum())
+    del rel2, wide
+    # q clipped in place in a row-strided tensor (rows at multiples of 16 bytes, as FA4 reads them)
+    wide = torch.cat([ns.q, ns.gate[:, :1040]], dim=1).contiguous()
+    q_in = wide[:, :H * D].view(T, H, D)
+    relrows.clip_qr(q_in, ns.r.reshape(T, H, DREL), l1.q_scale, l1.r_scale, ns.tau, l1.qk_clip, l1.rel_clip, q_in, None)
+    torch.cuda.synchronize()
+    nd_in += int((q_in.reshape(T, -1).view(torch.int16) != q0.reshape(T, -1).view(torch.int16)).sum())
+    nd_in += int((wide[:, H * D:].view(torch.int16) != ns.gate[:, :1040].view(torch.int16)).sum())
+    del wide
     nd_kv = int((st0 != st1).sum()) if bits == 8 else int((st0.view(torch.int16) != st1.view(torch.int16)).sum())
     nd_cc = int((cc0.view(torch.int16) != cc1.view(torch.int16)).sum())
     nd_q = int((q0.view(torch.int16) != q1.view(torch.int16)).sum())
     clipped = float((q1.float().norm(dim=-1) > 22.0).float().mean())
-    check(name, nd_kv == 0 and nd_cc == 0 and nd_q == 0 and nd_rel == 0,
+    check(name, nd_kv == 0 and nd_cc == 0 and nd_q == 0 and nd_rel == 0 and nd_in == 0 and fits,
           f"differing: KV cache {nd_kv} of {st0.numel()}, conv state {nd_cc}, clipped q {nd_q} of {q0.numel()} "
-          f"({100 * clipped:.0f}% of the q rows at the clip), relative logits {nd_rel} of {n_rel}")
+          f"({100 * clipped:.0f}% of the q rows at the clip), relative logits {nd_rel} of {n_rel}, with q and r "
+          f"clipped in place {nd_in}")
 
 
 def step_case(name, is_local, reqs, ndec=0, pad=0, bits=8, cap=None, whole=False, **kw):
