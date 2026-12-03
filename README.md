@@ -133,7 +133,7 @@ GPU memory would buy little. With 8-bit keys and values that is room for 2.7M to
 requests of 128K tokens each need.
 
 So `long-rtx-fast` is the same as `rtx-fast`. With `KV_BITS=16` it keeps its own meaning: `rtx-fast` with a 16-bit KV
-cache of 2.19M tokens instead of 1.52M, which holds 1,664 fewer experts in GPU memory (7,712 instead of 9,376) and is
+cache of 2.19M tokens instead of 1.52M, which keeps 1,664 fewer experts in GPU memory (7,712 instead of 9,376) and is
 1-8% slower in the benchmark and 16-36% on unrelated conversations.
 
 For `rtx` and `gb300` a larger cache is an advanced setting: `KV_STREAMS=2.06` (or any other number of full-length
@@ -369,7 +369,10 @@ same mean log-likelihood.
   sums. That only shows at a near-tie, but very long prompts have some: asked for the passphrase hidden in a
   513K-token needle, the model's first word is close to a three-way tie between the passphrase, an explanation that
   ends with it, and a refusal, so the same request can be answered either way depending on the build and on what was
-  cached (in this release's check: no profile refused or missed one).
+  cached (in this release's check: no profile refused or missed one). Short prompts can sit on one too: in the
+  request-order check with one stream (93/96 / 93/96 / 92/96) the request for the first 20 even numbers after a short
+  preamble is answered in full when read new, but once its preamble is cached it often starts thinking despite
+  `reasoning_effort` none or stops early.
 - Every profile drafts tokens with DSpark by default (see [How it works](#how-it-works)). While it is on, vLLM refuses
   requests that set `min_p` or `logit_bias`; `SPEC=` turns it off (`rtx-fast` then keeps about 580 more experts in GPU
   memory, `gb300` about 500).
