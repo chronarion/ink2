@@ -167,6 +167,17 @@ if [ -n "${INK2_BAND:-}" ]; then
   GPUS="$GPUS --device nvidia.com/gpu=$RTX -e CUDA_VISIBLE_DEVICES=$GB,$RTX -v $(cd $RTX_SRC && pwd):/ink2rtx:ro -e CPATH=/ink2engine/inc"
 fi
 MAXLEN=${MAXLEN:-1048576}
+# KV_HOST_GB=<GiB> (0: off): a second home for the KV cache in Grace memory (vLLM's CPU offload, its simple connector).
+# Every full block is written there as it fills (pinned host memory; copies by the copy engines on their own streams),
+# and a conversation whose blocks have left GPU memory comes back as a copy instead of being read again: 64K tokens in
+# 0.31 s instead of 2.9 s, 256K behind 8 decoding requests in 1.06 s instead of 15.8 s, with the outputs of GPU memory
+# (12-03: 12 greedy texts and 8,511 prompt log-probabilities identical; a resume from Grace memory identical to one
+# from GPU memory). 64 holds about 3.6M tokens. vLLM refuses a KV connector beside expandable_segments:True, a check
+# meant for connectors that register KV memory for RDMA; sitecustomize.py lets this one connector pass it
+# (INK2_KV_HOST=1), so the allocator setting and the experts in GPU memory stay as without the tier.
+KV_HOST_GB=${KV_HOST_GB:-0}
+case "$KV_HOST_GB" in ''|*[!0-9]*) echo "KV_HOST_GB is a whole number of GiB (0: off)"; exit 2 ;; esac
+if [ "$KV_HOST_GB" != 0 ]; then export INK2_KV_HOST=1; fi
 # prompt tokens per step: a prompt is read in chunks of this many tokens. 16,384 with a 3 GB staging buffer reads
 # prompts 40-55% faster than 8,192 with 1.5 GB (12-01: standard 12.6K -> 17.7-18.5K tokens per second, fast 14.5K ->
 # 21.4-22.0K) and takes about 7.5 GiB more (buffers 5 GiB, and one full-length request needs 2.5 GiB more KV cache);
@@ -420,6 +431,22 @@ up() {
   log "starting: profile $PROFILE_NAME${SPEC:+ + speculative decoding}, ${KV_BITS}-bit KV cache, port $PORT, max model length $MAXLEN, placement ${INK2_PLACEMENT:-none (INK2_HOT ${INK2_HOT:-192})}"
   # every INK2_* variable of this shell goes into the container (below): all of them on one line, so a leftover one shows
   log "INK2 variables: $(env | grep "^INK2_[A-Z0-9_]*=" | sort | tr '\n' ' ')"
+  # the KV cache's second home: its store is pinned host memory beside the experts kept in Grace memory (up to about
+  # 170 GiB of them). Checked before the start: a server that cannot pin its memory dies late and unclearly.
+  local kvh=() kvh_env=()
+  if [ "$KV_HOST_GB" != 0 ]; then
+    local avail need
+    avail=$(awk '/MemAvailable/ { printf "%d", $2 / 1048576 }' /proc/meminfo)
+    need=$(( KV_HOST_GB + ${KV_HOST_RESERVE_GB:-200} ))
+    if [ "$avail" -lt "$need" ]; then
+      log "KV_HOST_GB=$KV_HOST_GB cannot start: it needs about $need GiB of available host memory ($KV_HOST_GB for the KV store, ${KV_HOST_RESERVE_GB:-200} for the experts kept in Grace memory and the server itself), and $avail GiB are available"
+      log "start with a smaller KV_HOST_GB, or without it (the KV cache then lives in GPU memory only, as before)"
+      return 1
+    fi
+    kvh=(--kv-offloading-size "$KV_HOST_GB" --kv-offloading-backend native)
+    kvh_env=(-e VLLM_USE_SIMPLE_KV_OFFLOAD=1)
+    log "KV host tier: $KV_HOST_GB GiB of Grace memory, about $(awk -v g="$KV_HOST_GB" -v b="$KV_BITS" 'BEGIN { printf "%.1f", g * 2^30 / (b == 8 ? 19008 : 36864) / 1e6 }')M tokens of conversations that left GPU memory ($avail GiB of host memory available)"
+  fi
   # --ulimit core=0: a crash would otherwise write a core file as large as the pinned host memory (hundreds of GB)
   docker run -d --name $NAME --restart no $GPUS --ipc host --network host \
     --cap-add SYS_NICE --cap-add IPC_LOCK --ulimit memlock=-1 --ulimit stack=67108864 --ulimit core=0 \
@@ -427,12 +454,12 @@ up() {
     -v /data/hf:/data/hf:ro -v $E:/ink2engine:ro -e PYTHONPATH=/ink2engine ${DOCKER_EXTRA:-} \
     -v $STATE/vllm:/root/.cache/vllm -v $STATE/triton:/root/.triton -v $STATE/flashinfer:/root/.cache/flashinfer \
     $(env | grep -o "^INK2_[A-Z0-9_]*" | sed "s/^/-e /" | tr "\n" " ") \
-    -e HF_HUB_OFFLINE=1 -e VLLM_LOGGING_LEVEL=INFO ${ALLOC_CONF:+-e PYTORCH_CUDA_ALLOC_CONF=$ALLOC_CONF} \
+    -e HF_HUB_OFFLINE=1 -e VLLM_LOGGING_LEVEL=INFO ${ALLOC_CONF:+-e PYTORCH_CUDA_ALLOC_CONF=$ALLOC_CONF} "${kvh_env[@]}" \
     --entrypoint ${ENTRY:-vllm} $IMG ${ENTRY_ARGS:-} serve $MODEL --served-model-name inkling-2-small Inkling-2-Small inkling2 \
     --tensor-parallel-size 1 --max-model-len $MAXLEN --max-num-seqs ${MAXSEQS:-32} --max-num-batched-tokens $MAXBT \
     --gpu-memory-utilization $GPU_MEM_UTIL \
     --reasoning-parser inkling --tool-call-parser inkling --enable-auto-tool-choice \
-    ${SPEC:+--speculative-config "$SPEC"} ${EXTRA_ARGS:-} \
+    ${SPEC:+--speculative-config "$SPEC"} "${kvh[@]}" ${EXTRA_ARGS:-} \
     --host 0.0.0.0 --port $PORT >/dev/null
   for i in $(seq 1 240); do
     st=$(docker inspect -f '{{.State.Status}}' $NAME 2>/dev/null || echo missing)
