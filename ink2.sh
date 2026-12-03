@@ -273,7 +273,7 @@ export INK2_ARENA=${INK2_ARENA:-1} INK2_ATTN_SUB=${INK2_ATTN_SUB:-4096} INK2_DRA
 export INK2_FWD_DROP=${INK2_FWD_DROP:-1} INK2_DRAFT_GRAPHS=${INK2_DRAFT_GRAPHS:-used}
 # Expert placement (placement/*.json: tools/mkplace.py, tools/mkplace4.py from decode routing counts). The more experts
 # stay in GPU memory, the fewer rows are read from Grace memory (the slowest part of a decode step at 8-16 requests),
-# and the less is left for the KV cache. Rule: the KV cache holds KV_STREAMS (1.02) requests of MAXLEN tokens, the rest
+# and the less is left for the KV cache. Rule: the KV cache holds KV_STREAMS (1.04) requests of MAXLEN tokens, the rest
 # goes to the experts. place_pick takes the largest shipped placement that leaves that much:
 #     KV = min(GPU_MEM_UTIL x total, free - vLLM's margin) - FIXED - experts in GPU memory
 # with FIXED (the other weights, prompt buffers, CUDA graphs, vLLM's warm-up peak) as measured per profile at 16,384-token
@@ -293,7 +293,7 @@ place_pick() {
   mem=$(nvidia-smi --query-gpu=memory.free,memory.total --format=csv,noheader,nounits -i "$GB" 2>/dev/null | head -1 | tr -d ' ' || true)
   case "$mem" in [0-9]*,[0-9]*) ;; *) mem=255857,256703 ;; esac    # no answer: an idle DGX Station GB300's numbers
   awk -v free="${mem%,*}" -v total="${mem#*,}" -v util="$GPU_MEM_UTIL" -v bt="$MAXBT" -v len="$MAXLEN" \
-      -v f8="$f8" -v f16="$f16" -v p8="$p8" -v p16="$p16" -v blk="$blk" -v db="$db" -v ks="${KV_STREAMS:-1.02}" \
+      -v f8="$f8" -v f16="$f16" -v p8="$p8" -v p16="$p16" -v blk="$blk" -v db="$db" -v ks="${KV_STREAMS:-1.04}" \
       -v w8="$w8" -v w16="$w16" -v c8="$c8" -v arena="$INK2_ARENA" \
       -v sg="$INK2_STAGE_GB" -v sd="$STAGE_DEF" -v list="$list" -v emb="$INK2_EMBED_HOST" -v sf6="$INK2_SF6" \
       -v kvb="$KV_BITS" -v kvg="$([ "${INK2_KV8_SCHEME:-int8_32}" = int8_row ] && echo 1 || echo 4)" \
@@ -363,10 +363,10 @@ export INK2_BAND_PEER=${INK2_BAND_PEER:-$INK2_MEGA}
 STATE=${STATE:-$E/state}
 
 # The KV cache must hold at least one request of MAXLEN tokens: vLLM does not start otherwise, and kv_note says so in
-# plain words. KV_STREAMS (default 1.02): how many such requests the cache should hold. Below it `up` says so (with
-# KV_STRICT=1 it stops the server): a machine with less free GPU memory than the placement assumes is then noticed
-# at the start, not at the first long prompt.
-KV_STREAMS=${KV_STREAMS:-1.02}
+# plain words. KV_STREAMS (default 1.04, so that 16 requests of 64K tokens also fit: 1,081,344 tokens): how many such
+# requests the cache should hold. Below it `up` says so (with KV_STRICT=1 it stops the server): a machine with less
+# free GPU memory than the placement assumes is then noticed at the start, not at the first long prompt.
+KV_STREAMS=${KV_STREAMS:-1.04}
 kv_note() {     # after a failed start: was it the KV cache?
   local l n
   l=$(docker logs $NAME 2>&1 | grep -E "To serve at least one request with the model's max seq len|No available memory for the cache blocks" | tail -1 || true)
