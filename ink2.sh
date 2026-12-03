@@ -270,6 +270,14 @@ if [ "$KV_BITS" = 8 ]; then export INK2_KV8_PROMPT_TOKENS=${INK2_KV8_PROMPT_TOKE
 #   INK2_DRAFT_GRAPHS=used: the draft step's CUDA graphs only for the request counts that draft (gb300 1-4, rtx and
 #   rtx-fast 1-16; all: 1-32).
 export INK2_ARENA=${INK2_ARENA:-1} INK2_ATTN_SUB=${INK2_ATTN_SUB:-4096} INK2_DRAFT_FEATS=${INK2_DRAFT_FEATS:-1}
+# INK2_ATTN_PRO=own (default; with INK2_ATTN_SUB on): the parts of a prompt call's attention prologue as kernels of
+# their own (ink2/attnsub.py, ink2/kvtile.py, ink2/relrows.py). The image runs the K / V convolutions and store, the
+# q and r clips and the relative logits as programs of one kernel that reserves the GPU's tensor memory, so each of
+# its processors runs one program of it at a time; as separate kernels they run side by side. The same bytes in the
+# KV cache and the same attention inputs (prompt log-probabilities and greedy texts identical); a 16,384-token
+# chunk's layer takes about 1.9 ms less. Prompt calls from INK2_ATTN_PRO_MIN rows (1,024) take it. image: the
+# image's prologue kernel, as before.
+export INK2_ATTN_PRO=${INK2_ATTN_PRO:-own}
 export INK2_FWD_DROP=${INK2_FWD_DROP:-1} INK2_DRAFT_GRAPHS=${INK2_DRAFT_GRAPHS:-used}
 # Expert placement (placement/*.json: tools/mkplace.py, tools/mkplace4.py from decode routing counts). The more experts
 # stay in GPU memory, the fewer rows are read from Grace memory (the slowest part of a decode step at 8-16 requests),

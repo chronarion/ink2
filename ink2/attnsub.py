@@ -18,6 +18,17 @@ piece would split them elsewhere: full-attention calls of up to 5,461 prompt row
 request when the 8-bit cache reads requests one by one. With the 8-bit KV cache the pages are widened into the prompt
 scratch once per call (ink2/kv8prompt.py), not per piece.
 
+INK2_ATTN_PRO=own (default; image: the image's kernels): the prologue's parts as kernels of their own. The image runs
+the K / V convolutions and store, the q clip, the r clip and the relative logits as programs of one kernel, and that
+kernel reserves the GPU's tensor memory (its relative logits are tensor-core products through it), so each processor
+runs one of its programs at a time: 262,144 of them for a 16,384-token chunk, most of which never touch tensor
+memory. Here the K / V programs are a kernel without it (ink2/kvtile.py: the image's own tile function), q and r are
+clipped once per call by the image's own clip function, and the relative logits of a piece come from one kernel
+whose products stay in registers (ink2/relrows.py). The same bytes in the KV cache and the conv state, the same
+clipped q and the same relative logits (tools/test_attn_pro.py), so the step's output is unchanged; a 16,384-token
+chunk's prologue and relative logits take 1.1 ms per layer instead of 3.0. With it, prompt calls of at least
+INK2_ATTN_PRO_MIN rows (1,024) that are too small to be cut in pieces take this path as one piece.
+
 vLLM's memory profile run (no attention metadata: the attention is skipped) allocates the same per-piece buffers, so
 the peak it measures is the one a real chunk reaches. No call is split, the profile run's included, without the block
 of ink2/arena.py (the prologue's unused relative-logit output is a view of it) or when the 8-bit cache's prompt scratch
@@ -34,6 +45,11 @@ from vllm.models.inkling2.ops.norm import qr_clip_rel_tokens
 from vllm.triton_utils import tl, triton
 
 SUB = int(os.environ.get("INK2_ATTN_SUB", "4096") or 0)
+PRO = os.environ.get("INK2_ATTN_PRO", "own")
+if PRO not in ("own", "image"):
+    raise ValueError(f"INK2_ATTN_PRO is own or image, not {PRO!r}")
+OWN = PRO == "own"
+PRO_MIN = int(os.environ.get("INK2_ATTN_PRO_MIN", "1024"))      # prompt rows from which a whole call takes the own path
 _LOG = lambda m: sys.stderr.write(f"INK2_ATTN_SUB {m}\n")
 _S = {"on": False, "kernel": None}
 
@@ -54,10 +70,18 @@ def _rel_rows_kernel(Q, R, QScale, RScale, Tau, RelProj, QOut, RelOut, SeqIdx, C
                        HAS_TAU, BLOCK_HQ, BLOCK_E)
 
 
-def _rel_rows(self, q, r, tau, md, seq_idx, rel, row0, n):
+def _rel_rows(self, q, r, tau, md, seq_idx, rel, row0, n, rc=None):
     """rel[:n] <- the sheared relative logits of token rows [row0, row0 + n) of the call (the call's metadata, as the
-    prologue computes them)"""
+    prologue computes them); rc: the call's clipped r (INK2_ATTN_PRO=own: ink2/relrows.py's kernel)"""
     if n <= 0:
+        return
+    if rc is not None:
+        from ink2 import relrows
+        tab = getattr(self, "_ink2_rel_tab", None)
+        if tab is None:                 # (a layer that was not loaded through the model: tests)
+            tab = relrows.table(self.rel_proj_shifted)
+            object.__setattr__(self, "_ink2_rel_tab", tab)
+        relrows.rel_rows(rc, tab, seq_idx, md.query_start_loc, md.seq_lens, rel, row0, n, self.is_local)
         return
     from vllm.models.inkling2.ops import sconv as SC
     T = q.shape[0]
@@ -110,8 +134,19 @@ class _GridZ:
 
 
 def _prologue_kv_q(self, A, SC, positions, q, r, k, v, k_dynamic, v_dynamic, tau, md, conv_md, clipped_q, num_tokens,
-                   blk):
-    """the image's attention_prologue (the keys and values stored, q clipped) without its relative logits"""
+                   blk, rc=None):
+    """the image's attention_prologue (the keys and values stored, q clipped) without its relative logits; with rc
+    (INK2_ATTN_PRO=own) as kernels of their own, and r clipped into rc"""
+    if rc is not None:
+        from ink2 import kvtile, relrows
+        key_cache, value_cache = self._split_kv_cache()
+        kvtile.kv_store(k, v, self.k_sconv.conv_weight, self.v_sconv.conv_weight, k_dynamic, v_dynamic,
+                        self.conv_state.kv_cache, positions, conv_md.block_table, conv_md.seq_idx, conv_md.slot_mapping,
+                        conv_md.query_start, key_cache, value_cache, md.slot_mapping, clip_threshold=self.qk_clip,
+                        norm_eps=self.eps)
+        relrows.clip_qr(q, r.view(num_tokens, self.num_heads, self.d_rel), self.q_scale, self.r_scale, tau,
+                        self.qk_clip, self.rel_clip, clipped_q, rc)
+        return
     E_PAD = self.rel_extent + 256
     need = (num_tokens + 128) * self.num_heads * E_PAD * 2
     # the relative-logit output the prologue's checks want: never written by the programs that run, so any memory of
@@ -201,8 +236,9 @@ def _split(self, raw, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, 
         return False
     # the prologue's relative-logit output must exist (it is not written): a view of the shared block, which is
     # allocated at load; without it no call is split (vLLM's profile run included, so that it measures what serves)
+    # (INK2_ATTN_PRO=own has no such output: its relative logits are written per piece)
     blk = arena._A["buf"] if arena.ENABLE else None
-    if blk is None or blk.numel() < (num_tokens + 128) * H * E_PAD * 2:
+    if not OWN and (blk is None or blk.numel() < (num_tokens + 128) * H * E_PAD * 2):
         return _whole(f"no shared block of {(num_tokens + 128) * H * E_PAD * 2 / 2**20:.0f} MiB")
     attn_metadata = A.get_forward_context().attn_metadata
     md = None
@@ -213,8 +249,8 @@ def _split(self, raw, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, 
     if md is not None:
         num_decodes, num_decode_tokens, decode_splits = self._plan_decode(md, num_tokens)
         nt = md.num_actual_tokens - num_decode_tokens    # prompt rows (the rest of the call up to num_tokens: padding)
-        if nt <= SUB:
-            return False
+        if nt <= SUB and not (OWN and nt >= PRO_MIN):
+            return False                                 # (with the own kernels a smaller prompt call is one piece)
         num_reqs = md.seq_lens.shape[0]
         qls = [int(x) for x in md.query_lens_cpu[num_decodes:num_reqs]]
         seqs = [int(x) for x in md.seq_lens_cpu[num_decodes:num_reqs]]
@@ -256,8 +292,11 @@ def _split(self, raw, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, 
         if nt <= SUB:
             return False
     q = q.view(num_tokens, H, D)
-    most = max([SUB] + [sum(x[2] for x in c) for g in (groups or []) for c in g[1]])     # rows of the largest call
+    # rows of the largest call (a call that is cut holds up to SUB rows; one that is not, its own)
+    most = max(([SUB] if nt > SUB else []) + [sum(x[2] for x in c) for g in (groups or []) for c in g[1]])
     clipped_q = q.new_empty(q.shape)
+    # INK2_ATTN_PRO=own: the call's clipped r (two rows more than tokens, ink2/relrows.py)
+    rc = q.new_empty((num_tokens + 2, H, self.d_rel)) if OWN else None
     rel = q.new_empty((most + 128, H, E_PAD))
     out_buf = q.new_empty((most, H, D), dtype=torch.float32)
     lse_buf = q.new_empty((most * H,), dtype=torch.float32)
@@ -278,9 +317,9 @@ def _split(self, raw, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, 
         return True
     conv_md = A.conv_metadata(self.conv_state)
     _prologue_kv_q(self, A, SC, positions, q, r, k, v, k_dynamic, v_dynamic, tau, md, conv_md, clipped_q, num_tokens,
-                   blk)
+                   blk, rc)
     if decode_splits:
-        _rel_rows(self, q, r, tau, md, conv_md.seq_idx, rel, 0, num_decode_tokens)
+        _rel_rows(self, q, r, tau, md, conv_md.seq_idx, rel, 0, num_decode_tokens, rc)
         self._decode_attention(md, clipped_q[:num_decode_tokens], rel, gate[:num_decode_tokens],
                                sinks[:num_decode_tokens], output[:num_decode_tokens], decode_splits, num_decodes)
     starts = np.concatenate([[0], np.cumsum(qls)])
@@ -297,7 +336,7 @@ def _split(self, raw, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, 
                 i0, off0, _ = call[0]
                 a = int(starts[i0]) + off0                      # the call's first prompt row
                 n = sum(x[2] for x in call)
-                _rel_rows(self, q, r, tau, md, conv_md.seq_idx, rel, num_decode_tokens + a, n)
+                _rel_rows(self, q, r, tau, md, conv_md.seq_idx, rel, num_decode_tokens + a, n, rc)
                 sub = _sub_md(md, num_decodes, call, qls, seqs, table, q.device)
                 fa4(self, sub, clipped_q[num_decode_tokens + a:num_decode_tokens + a + n], rel, out_buf[:n],
                     lse_buf[:H * n].view(H, n), num_splits, use_scheduler, 0)
@@ -305,8 +344,8 @@ def _split(self, raw, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, 
     finally:
         self.kv_cache = kv
     pad = num_tokens - num_decode_tokens - nt
-    for a in range(nt, nt + pad, SUB):                  # CUDA-graph padding rows: zeros, as the image
-        finish(a, min(SUB, nt + pad - a), True)
+    for a in range(nt, nt + pad, most):                 # CUDA-graph padding rows: zeros, as the image
+        finish(a, min(most, nt + pad - a), True)
     return True
 
 
@@ -337,8 +376,8 @@ def install():
 
     @functools.wraps(raw)
     def _attention(self, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, tau, output):
-        if q.shape[0] > SUB and _split(self, raw, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, tau,
-                                       output):
+        if (q.shape[0] > SUB or (OWN and q.shape[0] >= PRO_MIN)) and _split(
+                self, raw, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, tau, output):
             return None
         return raw(self, positions, q, r, gate, sinks, k, v, k_dynamic, v_dynamic, tau, output)
     A.Inkling2Attention._attention = eager_break_during_capture(_attention)
@@ -359,6 +398,13 @@ def install():
         orig_pw(self)
         if arena.ENABLE and not kv8.ENABLE and arena._A["buf"] is None:
             arena.get(self.q_scale.device)
+        if OWN:
+            # the layer's projection table as ink2/relrows.py's kernel reads it (49 KB), made now: nothing is
+            # allocated for the first time in a step
+            from ink2 import relrows
+            object.__setattr__(self, "_ink2_rel_tab", relrows.table(self.rel_proj_shifted))
     A.Inkling2Attention.process_weights_after_loading = process_weights_after_loading
     _S["on"] = True
-    _LOG(f"on: prompt attention in pieces of up to {SUB} query rows")
+    _LOG(f"on: prompt attention in pieces of up to {SUB} query rows"
+         + (f"; the K / V store, the q and r clips and the relative logits as kernels of their own, prompt calls from "
+            f"{PRO_MIN} rows (INK2_ATTN_PRO=own)" if OWN else "; the image's prologue kernel (INK2_ATTN_PRO=image)"))
