@@ -29,10 +29,14 @@ token on a placeholder entry therefore still writes its state somewhere, and tha
 sliding-window attention layer loads block 0 (masked) in the KV tile where its window starts, the image keeps it
 all-zero, and a masked NaN there propagates (BlockTables.gather_block_tables).
 
-INK2_CONVSTATE_SINK=1 (default): the placeholder is one page of the pool that nothing reads (the "sink": taken once
+INK2_CONVSTATE_SINK=1 (default): the placeholder is a page of the pool that nothing reads (a "sink": taken once
     per pool, flagged like the null block so that it is never freed, hashed or zeroed, but with its own block id).
-    The kernels are the image's, unchanged; rows on a placeholder store into the sink. The null block stays as the
-    image has it. Costs one block of the pool.
+    The kernels are the image's, unchanged; rows on a placeholder store into a sink. The null block stays as the
+    image has it. INK2_CONVSTATE_SINKS (8) such pages per pool: entry i of a request's table takes page i mod 8.
+    With one page for all of them, a 16,384-token prompt chunk stores 16,384 x 4,608 values per conv into 256 KiB
+    from every processor at once, and that store is half of the conv's time (hidden-stream conv 0.30 ms per launch
+    against 0.16 with the stores masked); spread over 4 pages or more it costs what masked stores cost (0.16-0.17).
+    Costs that many blocks of the pool.
 INK2_CONVSTATE_SINK=0: the placeholder is the null block and `_conv` is rebuilt with the store mask `slot >= N`
     (no store into block 0, slots [0, N)). Only for the Triton kernels: with INK2_CONVMIX=1 the conv state is
     allocated as the image does. INK2_CONVSTATE_STORE=null keeps the image's `_conv` here (stores land in the null
@@ -63,6 +67,7 @@ from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 ENABLE = os.environ.get("INK2_CONVSTATE", "0") == "1"
 _TAIL = int(os.environ.get("INK2_CONVSTATE_TAIL", "16"))
 _SINK = os.environ.get("INK2_CONVSTATE_SINK", "1") == "1"
+_NSINK = max(1, int(os.environ.get("INK2_CONVSTATE_SINKS", "8")))
 _STORE = os.environ.get("INK2_CONVSTATE_STORE", "skip")
 _CHECK = os.environ.get("INK2_CONVSTATE_CHECK", "raise")
 _CHECK = "" if _CHECK in ("0", "") else _CHECK
@@ -81,43 +86,46 @@ def _log_once(message: str) -> None:
 _CURRENT = [None]
 # block pool -> the conv group that runs the tap check (all conv groups of a model make the same decisions)
 _CHECKERS = weakref.WeakKeyDictionary()
-# block pool -> its sink page (INK2_CONVSTATE_SINK=1)
+# block pool -> its sink pages (INK2_CONVSTATE_SINK=1)
 _SINKS = weakref.WeakKeyDictionary()
 
 
-def _sink_for(pool):
-    """the pool's sink page: where rows on a placeholder entry store their conv state. Nothing reads it (taps go
-    through real pages only, see _check_taps; it is never hashed, so no prefix-cache hit returns it; no attention
-    group ever holds it). `is_null` makes the pool and the managers treat it as they treat the null block (not
-    freed, not hashed, not zeroed, ref count not kept); unlike the null block it has its own id, so the stores do
-    not land in block 0."""
-    sink = _SINKS.get(pool)
-    if sink is None:
-        sink = pool.get_new_blocks(1)[0]
-        sink.is_null = True
-        _SINKS[pool] = sink
+def _sinks_for(pool):
+    """the pool's sink pages: where rows on a placeholder entry store their conv state. Nothing reads them (taps go
+    through real pages only, see _check_taps; they are never hashed, so no prefix-cache hit returns one; no attention
+    group ever holds one). `is_null` makes the pool and the managers treat them as they treat the null block (not
+    freed, not hashed, not zeroed, ref count not kept); unlike the null block they have ids of their own, so the
+    stores do not land in block 0. Several, so that a prompt chunk's rows do not all store into one page."""
+    sinks = _SINKS.get(pool)
+    if sinks is None:
+        sinks = list(pool.get_new_blocks(_NSINK))
+        for sink in sinks:
+            sink.is_null = True
+        _SINKS[pool] = sinks
         _wrap_reset(type(pool))
-    return sink
+    return sinks
 
 
 def _wrap_reset(pool_cls) -> None:
-    """BlockPool.reset_prefix_cache only runs when nothing but the null block is in use: hand the sink back for the
-    call and take the same block again afterwards"""
+    """BlockPool.reset_prefix_cache only runs when nothing but the null block is in use: hand the sinks back for the
+    call and take the same blocks again afterwards"""
     orig = pool_cls.reset_prefix_cache
     if getattr(orig, "_ink2_convstate", False):
         return
 
     def reset_prefix_cache(self):
-        sink = _SINKS.get(self)
-        if sink is None:
+        sinks = _SINKS.get(self)
+        if not sinks:
             return orig(self)
-        sink.is_null = False
-        self.free_blocks([sink])
+        for sink in sinks:
+            sink.is_null = False
+        self.free_blocks(sinks)
         try:
             return orig(self)
         finally:
-            self.touch([sink])
-            sink.is_null = True
+            self.touch(sinks)
+            for sink in sinks:
+                sink.is_null = True
     reset_prefix_cache._ink2_convstate = True
     pool_cls.reset_prefix_cache = reset_prefix_cache
 
@@ -178,7 +186,7 @@ class ConvStateSpec(SlidingWindowSpec):
 
 
 class ConvStateManager(SlidingWindowManager):
-    """SlidingWindowManager whose new block-table entries are placeholders (the sink page, or the null block with
+    """SlidingWindowManager whose new block-table entries are placeholders (a sink page, or the null block with
     INK2_CONVSTATE_SINK=0) unless a later step or a prefix-cache hit can read the block. Lookup, hashing, hit
     handling and (apart from the scan below) freeing are the base class's."""
 
@@ -197,9 +205,12 @@ class ConvStateManager(SlidingWindowManager):
         self._reported: set[str] = set()
         self._checks = bool(_CHECK) and (
             _CHECKERS.setdefault(self.block_pool, self.kv_cache_group_id) == self.kv_cache_group_id)
+        self._sinks = None
         if self._sparse and _SINK:
-            # every placeholder this manager writes (new entries, skipped prefixes, retired pages); `is_null` holds
-            self._null_block = _sink_for(self.block_pool)
+            # the placeholders this manager writes: new entries take the sinks in turn (allocate_new_blocks); skipped
+            # prefixes and retired pages, which no row stores to, the first one; `is_null` holds for all of them
+            self._sinks = _sinks_for(self.block_pool)
+            self._null_block = self._sinks[0]
         if self._sparse and self.scheduler_block_size % self.block_size:
             # reachable_block_mask would call every block reachable: the dense reservation is the right one then
             raise ValueError(f"ink2.convstate: scheduler block {self.scheduler_block_size} is not a multiple of the "
@@ -286,8 +297,11 @@ class ConvStateManager(SlidingWindowManager):
         flags = self._real_flags(request_id, prev_len, new_len, num_tokens_main_model)
         num_real = sum(flags)
         pages = iter(self.block_pool.get_new_blocks(num_real)) if num_real else iter(())
-        null = self._null_block
-        new_blocks = [next(pages) if real else null for real in flags]
+        null, sinks = self._null_block, self._sinks
+        if sinks:               # entry i of the table on sink page i mod their number
+            new_blocks = [next(pages) if real else sinks[(prev_len + i) % len(sinks)] for i, real in enumerate(flags)]
+        else:
+            new_blocks = [next(pages) if real else null for real in flags]
         req_blocks.extend(new_blocks)
         if self._record_new_block_ids:
             self.new_block_ids.extend(b.block_id for b in new_blocks if not b.is_null)
@@ -469,6 +483,7 @@ def install():
         finally:
             _CURRENT[0] = None
     kvm.KVCacheManager.allocate_slots = allocate_slots
-    where = "a sink page" if _SINK else "the null block" if _STORE == "null" else "skipped (patched _conv)"
+    where = (f"{_NSINK} sink pages in turn" if _SINK else "the null block" if _STORE == "null"
+             else "skipped (patched _conv)")
     _LOG(f"conv state keeps pages for the last {_TAIL} tokens of a step and for prefix-cache boundaries "
          f"(state store of the other rows: {where})")
