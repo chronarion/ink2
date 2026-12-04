@@ -33,3 +33,26 @@ if os.environ.get("INK2_GRACE") in ("native", "int4"):
         os.sched_setaffinity(0, set(range(int(os.environ.get("INK2_GRACE_CORE0", "16")))))
     except OSError:
         pass
+
+
+# INK2_TOKPAR=1: long chat messages turned into tokens in pieces on several cores, the same ids (ink2/tokpar.py; the API
+# server's renderer, patched when it is imported)
+if os.environ.get("INK2_TOKPAR", "1") == "1":
+    class _TokparFinder(importlib.abc.MetaPathFinder):
+        def find_spec(self, name, path, target=None):
+            if name != "vllm.renderers.inkling":
+                return None
+            sys.meta_path.remove(self)
+            spec = importlib.util.find_spec(name)
+            if spec is None or spec.loader is None:
+                return spec
+            run = spec.loader.exec_module
+
+            def exec_module(module):
+                run(module)
+                from ink2.tokpar import install
+                install()
+            spec.loader.exec_module = exec_module
+            return spec
+
+    sys.meta_path.insert(0, _TokparFinder())

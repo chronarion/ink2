@@ -320,6 +320,14 @@ says so if it is below what was asked.
   prompt, say) waited 0.5-1.3 s for a compile the first time it came up. The number is only an upper bound (the
   GEMMs skip the tiles past the last one filled), so it is now rounded up in steps of 1,024 tokens: 9 compiled
   kernels cover every chunk length from 8,193 to 16,384 tokens instead of 257, with the same outputs bit for bit.
+- **Long messages turned into tokens on several cores.** The image turns a chat's messages into tokens one after
+  another on one core, about 1.6 us per token: half a second for a 300K-token conversation before the server starts on
+  it, paid again each time the conversation comes back with one more message. Here a message of 16,384 characters or
+  more is cut into pieces of about 8,192 characters, only where the tokenizer's rules always end one piece of text and
+  start the next the same way (after a line break followed by neither whitespace nor `/`, or before a space that
+  follows anything but whitespace), and the pieces are tokenized at once on 16 threads: the same tokens, about 50
+  times faster. On `gb300` a 231K-token conversation that comes back gets its first token after 242 ms instead of
+  561, a 59K-token one after 163 instead of 234, and new prompts of 32K and 128K tokens 3% sooner.
 - **Short convolution and residual mix in one kernel (`rtx-fast`, `rtx`).** The image has a fused kernel for the
   short convolution and the following attention-residual mix, used only when the model is split over several GPUs.
   `rtx-fast` and `rtx` use it on one GPU too: two kernels per layer instead of four, 4-6% more decode steps per second
@@ -398,6 +406,10 @@ Checks run on this release (each profile with its defaults; `gb300` / `rtx` / `r
   159K-token prompts and a needle at three depths of a 129K-token prompt identical in `gb300`, `rtx` and
   `rtx-fast`; in `gb300` also short and resumed prompts (1.5K-6K tokens, and a prompt grown from 5K to 20K tokens
   behind its cached prefix) and the KL test's logits in 32-token steps;
+- long messages tokenized in pieces against the image's tokenization: the same ids for 4,606 texts cut at all of
+  their 306,206 safe points (wiki text, Chinese, code, chats, random strings) and for 40 rendered conversations
+  (`tools/test_tokpar.py`); the server with and without it: the same texts, log-probabilities and prompt lengths for 26
+  requests of 7K-231K tokens (`bench/resume_ttft.py`, `gb300`);
 - the coarse expert plans of long prompt chunks against the image's plans: prompt log-probabilities of 25K-, 30K-
   and 41K-token prompts and the greedy continuation of a 159K-token prompt identical in `gb300`;
 - the tie rule: greedy continuations of a 159K- and a 534K-token prompt identical with the expert set fixed and with
@@ -568,6 +580,7 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `INK2_STAGE_LATE` | 1 | a prompt chunk of more than 8,192 tokens waits for a layer's staged experts where its expert step first reads them, and starts the second half of their copy as soon as the previous layer is done; 0: the second half starts and ends with the layer's attention, as in 1.8 |
 | `INK2_CONVSTATE_SINKS` | 8 | rows whose convolution inputs no later step reads store them into this many spare pages in turn; 1: one page for all of them, as in 1.8 (half of a prompt chunk's short-convolution time) |
 | `INK2_PLAN_STEP` | 32 | a prompt chunk of more than 8,192 tokens rounds its expert GEMMs' tile count up to a multiple of this many tiles (1,024 tokens of chunk), so that its routing kernel is compiled for 9 chunk lengths instead of 257, with the same outputs bit for bit; 0: the image's plans |
+| `INK2_TOKPAR` | 1 | messages of `INK2_TOKPAR_MIN` (16,384) characters or more are cut into pieces of about `INK2_TOKPAR_PIECE` (8,192) characters at the tokenizer's safe points and tokenized at once on `INK2_TOKPAR_THREADS` (16) threads, with the same token ids; 0: one message after another on one core, as the image does |
 | `INK2_DRAFT_FEATS` | 1 | the draft model's input features are written straight into its own buffer; 0: copies first, as the image does |
 | `INK2_FWD_DROP` | 1 | tensors are let go once they are not read again (the previous layer's when the next starts, the attention's inputs once projected); 0: as the image |
 | `INK2_DRAFT_GRAPHS` | used | the draft step's CUDA graphs only for the request counts that draft; `all`: for 1-32 requests |
@@ -619,6 +632,8 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `ink2/arena.py`, `ink2/attnsub.py`, `ink2/peak.py` | the memory of a prompt chunk: one block for the attention's and the expert step's buffers; the prompt attention in pieces of query rows; the draft model's features written in place and the previous layer's tensors let go |
 | `ink2/kvtile.py`, `ink2/relrows.py` | the set-up of a prompt chunk's attention: the key / value store, the query and relative-position clips and the relative-position logits as kernels of their own |
 | `ink2/plancap.py`, `tools/test_plancap.py` | the expert GEMMs' plan of a long prompt chunk in coarse steps; its test without a GPU |
+| `ink2/tokpar.py`, `tools/test_tokpar.py` | long messages tokenized in pieces on several cores; its test against the image's tokenization (texts cut at every safe point, rendered conversations, threads) |
+| `bench/resume_ttft.py` | time to the first token of long new prompts, of long conversations that come back and of a growing agent conversation, with the outputs saved for comparing two servers |
 | `tools/test_attn_sub.py` | the prompt attention in pieces against the image's attention step: output, KV cache and convolution state bit for bit |
 | `tools/test_attn_pro.py` | those kernels, and the attention step with them, against the image's: KV cache, convolution state, clipped queries, relative-position logits and outputs bit for bit |
 | `tools/test_stage_order.py` | the order of a prompt chunk's staging, without a GPU: an expert step reads the buffer only behind both halves of its copy, each half starts only when its place in the buffer is free, the attention waits for no copy |
