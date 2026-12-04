@@ -254,11 +254,10 @@ if os.environ.get("INK2_KV_HOST") == "1":
         _after_import("vllm.entrypoints.openai.completion.serving", _pagein_api("patch_completion"))
 
 
-# INK2_TOKPAR=1: long chat messages turned into tokens in pieces on several cores, the same ids (ink2/tokpar.py; the API
-# server's renderer, patched when it is imported)
-if os.environ.get("INK2_TOKPAR", "1") == "1":
-    def _tokpar(module):
-        from ink2.tokpar import install
-        install()
-
-    _after_import("vllm.renderers.inkling", _tokpar)
+# The API server's text handling, patched when its chat renderer is imported: INK2_TOKPAR=1, long chat messages turned
+# into tokens in pieces on several cores (ink2/tokpar.py); INK2_DETOK=1, the first token of a long prompt's answer
+# turned into text without decoding the whole prompt (ink2/detok.py). Both give the same tokens and text.
+_API_PATCHES = [m for m, v in (("ink2.tokpar", "INK2_TOKPAR"), ("ink2.detok", "INK2_DETOK"))
+                if os.environ.get(v, "1") == "1"]
+if _API_PATCHES:
+    _after_import("vllm.renderers.inkling", lambda m: [importlib.import_module(x).install() for x in _API_PATCHES])
