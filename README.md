@@ -1,6 +1,6 @@
 # ink2: Inkling 2 Small on a DGX Station GB300
 
-> **Early release, likely buggy.** This is the fourteenth public version. It has been tested (see
+> **Early release, likely buggy.** This is the fifteenth public version. It has been tested (see
 > [Output quality](#output-quality)), but not under real traffic for long, and it runs a few patches on top of a
 > vLLM preview image. Please report problems as issues.
 
@@ -22,11 +22,11 @@ identical with it on and off). With a new routing kernel and one kernel per step
 10-25% faster than 1.3 at 1-16 requests. [How it works](#how-it-works) has the details.
 
 Around it is vLLM's own Inkling 2 code: prompts are read in 16,384-token chunks while the next layer's experts are
-copied into GPU memory ahead of time (about 23,400-31,300 tokens per second), the KV cache keeps the attention's keys
+copied into GPU memory ahead of time (about 23,300-31,300 tokens per second), the KV cache keeps the attention's keys
 and values as 8-bit numbers, which leaves room for more experts or more context, and the set of experts kept in GPU
 memory follows the text being written. There are four profiles (`PROFILE=...`):
 
-- **`rtx-fast`** (the default): the fastest weights, about 270 / 920 / 1,340 tokens per second for 1 / 8 / 16
+- **`rtx-fast`** (the default): the fastest weights, about 270 / 930 / 1,330 tokens per second for 1 / 8 / 16
   requests. The next most used experts run on the RTX as 3-bit copies, and the experts of layers 40-47 are
   recalibrated to 4 bits so more of them fit in GPU memory. Its next-token probabilities are slightly further from the
   model's 8-bit release than the official weights' (KL divergence 0.0216 against 0.0177, see
@@ -35,7 +35,7 @@ memory follows the text being written. There are four profiles (`PROFILE=...`):
 - **`long-rtx-fast`**: the same as `rtx-fast`. With `KV_BITS=16` it is `rtx-fast` with room for 2.35M tokens in a
   16-bit KV cache, paid for with experts in GPU memory (see [A larger KV cache](#a-larger-kv-cache)).
 - **`rtx`**: the official NVFP4 weights, unchanged, on both GPUs: the next most used experts also run on the RTX, and
-  the model drafts tokens. About 235 / 805 / 1,155 tokens per second, with next-token probabilities as close
+  the model drafts tokens. About 245 / 795 / 1,160 tokens per second, with next-token probabilities as close
   to the 8-bit release as on the GB300 alone.
 - **`gb300`**: the official NVFP4 weights, unchanged, on the GB300 alone, drafting tokens for 1-4 requests. About
   210 tokens per second for one request, 615 in total for 8 and 850 for 16. It needs nothing but the model
@@ -80,35 +80,37 @@ standard/1), generated tokens per second (8 and 16 requests: all requests togeth
 
 | context | profile | 1 request | 8 requests | 16 requests |
 |---|---|---:|---:|---:|
-| empty | `rtx-fast` | 266.8 | 921.8 | 1,341.6 |
-| | `rtx` | 236.1 | 806.4 | 1,154.7 |
-| | `gb300` | 208.0 | 614.8 | 852.2 |
-| 64K tokens | `rtx-fast` | 245.8 | 817.5 | 1,128.3 |
-| | `rtx` | 232.9 | 719.3 | 981.3 |
-| | `gb300` | 200.1 | 557.5 | 764.6 |
-| 128K tokens | `rtx-fast` | 238.3 | 722.0 | 956.0 |
-| | `rtx` | 220.9 | 655.3 | (skipped, see below) |
-| | `gb300` | 200.3 | 503.1 | (skipped) |
+| empty | `rtx-fast` | 272.9 | 932.1 | 1,333.1 |
+| | `rtx` | 245.4 | 796.8 | 1,158.1 |
+| | `gb300` | 209.3 | 613.2 | 849.4 |
+| 64K tokens | `rtx-fast` | 250.4 | 826.5 | 1,141.4 |
+| | `rtx` | 224.9 | 721.1 | 968.1 |
+| | `gb300` | 195.5 | 564.1 | 775.6 |
+| 128K tokens | `rtx-fast` | 247.7 | 730.1 | 948.5 |
+| | `rtx` | 198.9 | 659.0 | (skipped, see below) |
+| | `gb300` | 203.0 | 512.8 | (skipped) |
 
 `gb300` drafts by default. With `SPEC=` it generates about 4% more at 8 and 16 requests (10-12% more on unrelated
 conversations) and about 23% less for one request.
 
-Prompt reading, tokens per second for a 32K- and a 128K-token prompt (first token after): `rtx-fast` 31,323 (1.0 s)
-and 25,627 (5.0 s); `rtx` 27,721 (1.2 s) and 23,595 (5.5 s); `gb300` 27,786 (1.2 s) and 23,364 (5.5 s). 16 prompts
-of 30K tokens sent at once are all read after 15.0 s (`rtx-fast`), 16.9 s (`rtx`) and 17.2 s (`gb300`).
+Prompt reading, tokens per second for a 32K- and a 128K-token prompt (first token after): `rtx-fast` 31,287 (1.0 s)
+and 25,544 (5.0 s); `rtx` 28,297 (1.1 s) and 23,883 (5.4 s); `gb300` 27,695 (1.2 s) and 23,294 (5.5 s). 16 prompts
+of 30K tokens sent at once are all read after 15.1 s (`rtx-fast`) and 17.3 s (`gb300`).
 
 A conversation that comes back with one more message, its KV cache still in GPU memory, gets its first token after
-102 / 273 ms at 59K / 231K tokens (`rtx-fast`), 152 / 248 ms (`rtx`) and 158 / 251 ms (`gb300`)
-(`bench/resume_ttft.py`).
+69 / 107 ms at 59K / 231K tokens (`rtx-fast`), 134 / 93 ms (`rtx`) and 144 / 90 ms (`gb300`); once other requests
+have pushed it out of GPU memory, 2.1 / 11.3 s, 2.3 / 12.1 s and 2.3 / 12.3 s, or 0.13 / 0.26 s (`rtx-fast`) and
+0.17 / 0.22 s (`gb300`) with the KV cache's second home (see [A larger KV cache](#a-larger-kv-cache);
+`bench/resume_ttft.py`).
 
 Unrelated conversations (`bench/mixed_bench.py`: 52 different prompts of wiki summaries, chat, maths, Chinese and
 code, 1,024 tokens each, temperature 1), generated tokens per second:
 
 | profile | 1 conversation | 8 conversations | 16 conversations |
 |---|---:|---:|---:|
-| `rtx-fast` | 306.3 | 869.6 | 1,208.4 |
-| `rtx` | 261.1 | 690.3 | 932.7 |
-| `gb300` | 203.5 | 414.9 | 521.2 |
+| `rtx-fast` | 304.8 | 868.1 | 1,209.8 |
+| `rtx` | 263.8 | 681.3 | 932.1 |
+| `gb300` | 203.4 | 413.2 | 531.5 |
 
 <details><summary>How it was measured</summary>
 
@@ -118,8 +120,9 @@ context 1M, prompts in 16,384-token chunks, 8-bit KV cache, drafting on). The 16
 tokens of KV cache: `rtx-fast` has 3,153,819 and runs it; `rtx` (1,099,312) and `gb300` (1,133,264) do not, and the
 benchmark skips it. The mixed numbers are from one boot per profile, 90 s per cell after 20 s of warm-up; `gb300`'s
 comparison without drafting is from lil-bench's quick cells (30 s per cell) on one boot each. Boots differ by 2-4%,
-and one request with drafting by up to 7%: with the same generation code, `rtx-fast` measured 266-280 tokens per
-second at one request and an empty context in the last three releases' checks, `gb300` 194-208.
+and one request with drafting by up to 10%: with the same generation code, `rtx-fast` measured 266-280 tokens per
+second at one request and an empty context in the last four releases' checks, `gb300` 194-209, and `rtx` at 128K
+tokens 199-223.
 
 </details>
 
@@ -140,6 +143,34 @@ For `rtx` and `gb300` a larger cache is an advanced setting: `KV_STREAMS=2.06` (
 requests) makes the start-up rule pick a smaller set of experts from `placement/` that leaves that much KV cache;
 `MAXBT=8192` leaves more memory for both at slower prompt reading. `ink2.sh` prints the cache's size at the start and
 says so if it is below what was asked.
+
+`KV_HOST_GB` gives the KV cache a second home in the Grace side's memory (any profile; off by default). Every block of
+keys and values is copied there as it fills, so when a conversation's blocks have had to leave GPU memory for other
+requests, its next request copies them back instead of reading the whole conversation again: on gb300 a 60K-token
+conversation answers after about 0.15 s instead of about 2.5 s, a 240K one behind 8 other requests after about 0.4 s
+instead of about 14 s, with the same outputs as from GPU memory. On an agent workload that is what decides the day: in
+our 25-minute department benchmark (16 people, coding agents and scheduled jobs) the median first token fell from 26 s
+to 0.7 s and the whole day's requests were served in 22 minutes, because 47% of the prompt tokens came back from the
+second home instead of being computed again. The second home pays when it holds a few times what GPU memory holds:
+`KV_HOST_GB=128` (7.2M tokens) for `gb300`, whose GPU cache holds 1.13M (with 128 the department day computed 1.06x
+the prompt tokens an unlimited cache would, with 64 1.6x and without the second home 15x; 64 is enough for lighter
+use), `KV_HOST_GB=64` (3.6M tokens) for `rtx`, whose GPU cache holds 1.1M, and `KV_HOST_GB=160` (9M) for `rtx-fast`,
+which keeps 3.15M in GPU memory (with 64, a conversation pushed out of GPU memory there is mostly pushed out of the
+second home too). The server needs that much host memory and 200 GiB more when it starts, and says so if they are
+missing. Everything else stays as it is: the GPU's KV cache, the experts in GPU memory, decoding and prompt reading
+within the run-to-run spread of the same server without it.
+
+<details><summary>How it was measured</summary>
+
+Per profile, the same tree with and without `KV_HOST_GB`, in adjacent runs: decoding at empty context and at 64K
+(1-16 requests), unrelated conversations (4 / 8 / 16), prompts of 32K and 128K tokens, a 1M-token needle, 16 prompts
+of 30K tokens at once, the request-order and API checks, the prompt log-probabilities and greedy texts against the
+release's; on gb300 also the release panel's own checks with the second home on. The return test: conversations of
+60K tokens (idle) and 240K tokens (idle and behind 8 decoding requests) answered from GPU memory, then again after
+other prompts pushed them out. The agent benchmark (department, full) with and without, and 2 hours of all its
+scenarios with 16 x 30K prompt bursts every 8 minutes (no errors, host memory flat, GPU memory as without).
+
+</details>
 
 ## How it works
 
@@ -262,6 +293,15 @@ says so if it is below what was asked.
   still leaves the KV cache its room, from the GPU's free memory, and `KV_STRICT=1` refuses to start below it. `gb300`
   keeps 10,464 experts in GPU memory beside the draft model (10,928 with `SPEC=`), `rtx` 10,656 plus a 92 GB band on
   the RTX.
+- **A second home for the KV cache (optional, `KV_HOST_GB`).** vLLM's CPU offload connector, in its simple form that
+  needs no change to the cache's layout, copies every full block of keys and values to pinned Grace memory as the
+  block fills, with the copy engines and in the direction nothing else uses. A conversation whose blocks had to leave
+  GPU memory then comes back as a copy (19 KB per token: 1.2 GB for 64K tokens) instead of being read again. The
+  connector's per-block bookkeeping walks a conversation's copies at most once a minute and does not check blocks it
+  has just copied in. vLLM refuses any connector beside `expandable_segments:True`, a check meant for connectors that
+  register the cache for RDMA; this one copies by address and the server's KV cache is not in PyTorch's allocator, so
+  the check is passed for this connector only. (`INK2_KV_HOST_PAGEIN=1` starts the copy when the request arrives, from
+  the token ids the API server kept; with long messages tokenized in pieces it gains nothing and is off.)
 - **8-bit keys and values.** For every token, each layer keeps a key and a value of 128 numbers per attention head
   in the KV cache. They are stored as 8-bit whole numbers with one power-of-two scale for every 32 of them (the 8-bit
   integer format of the MX specification, with the scale chosen so that no number is clipped): 8.25 bits per number
@@ -393,7 +433,9 @@ measurable: in 32-token steps `rtx` gives what `gb300` gives, with the band on e
 read in one chunk instead of two moves a token's log-probability by 0.002 on average, with the same most likely token
 at 8,502 of 8,511 positions.
 
-Checks run on this release (each profile with its defaults; `gb300` / `rtx` / `rtx-fast`):
+Checks run on this release (each profile with its defaults; `gb300` / `rtx` / `rtx-fast`; `rtx` ran a shorter set in
+1.11, QA, its outputs against 1.10's, returns, unrelated conversations and lil-bench, so its other numbers are
+1.10's, with the same outputs):
 
 - QA 6/6 / 6/6 / 6/6, and everyday prompts read by eye: an essay, an explanation, code, Chinese, a multi-turn chat, a
   list, a summary, maths (`bench/sample_outputs.py`);
@@ -401,13 +443,13 @@ Checks run on this release (each profile with its defaults; `gb300` / `rtx` / `r
   With drafting on (every profile) the five that fail set `min_p` or `logit_bias`, which vLLM refuses while
   speculative decoding is on;
 - tool calls 2/2 / 2/2 / 2/2, with thinking on and off;
-- answers independent of request order: one stream 93/96 / 93/96 / 92/96, four streams 177/192 / 172/192 / 183/192
+- answers independent of request order: one stream 93/96 / 93/96 / 92/96, four streams 176/192 / 172/192 / 175/192
   (see [Limitations](#limitations));
 - short prompts answered beside 8 decoding requests (`bench/short_mixed_check.py`): 23/23 / 23/23 / 23/23 (the 24th,
   which is answered wrongly even alone, left out; see [Limitations](#limitations));
-- 16 prompts of 30K tokens at once: 16 / 15 / 15 answered correctly (in `rtx` and `rtx-fast` one request spent its
-  600-token budget thinking and gave no answer);
-- GSM8K at temperature 1 with 8 requests at once: 196 / 196 / 196 of 200;
+- 16 prompts of 30K tokens at once: 16 / 15 / 16 answered correctly (in `rtx` one request spent its 600-token budget
+  thinking and gave no answer), and 16 / 16 in `gb300` and `rtx-fast` with the KV cache's second home;
+- GSM8K at temperature 1 with 8 requests at once: 196 / 196 / 193 of 200;
 - a needle at three depths of 129K- and 513K-token prompts and in the middle of a 996K-token one
   (`bench/needle.py --seed 7 --max-tokens 256`): 7 / 7 / 7 of 7 found;
 - the 8-bit server against a 16-bit cache that holds the same rounded numbers (`gb300` and `rtx-fast`): prompt
@@ -435,6 +477,14 @@ Checks run on this release (each profile with its defaults; `gb300` / `rtx` / `r
   (`tools/test_scratch_table.py`); the server with and without it (`gb300`): prompt log-probabilities and greedy texts
   identical (and identical to 1.9), 16 x 30K-token prompts at once 16/16, short prompts beside 8 decoding requests
   23/23;
+- the KV cache's second home (`KV_HOST_GB`): QA and the outputs against 1.10's (prompt log-probabilities, greedy
+  texts) in `gb300` at 128 GiB and `rtx-fast` at 160 GiB, 16 x 30K-token prompts at once 16/16 in both, conversations
+  returned from it with the tokens they get from GPU memory; 2 hours of the agent benchmark's scenarios with 16 x 30K
+  prompts at once every 8 minutes (`gb300`, 64 GiB: no errors, host memory flat, the least free GPU memory as without
+  it); the agent benchmark with and without it (see [A larger KV cache](#a-larger-kv-cache));
+- the start-up warm-up of the decode attention's split-merge and the routing kernel (`INK2_WARMUP`): the same outputs
+  with and without it, the first long requests without their compile stalls (a new 64K-token prompt's first token 2.6 s
+  instead of 3.1 s on a fresh state directory), 30 s more start-up on a fresh state directory and 0.2 s on a warm one;
 - the prompt block hashes taken over against vLLM's own: equal for 240 requests (block sizes 4 and 16, lookahead 0-3
   tokens, extended, diverging and new conversations, salts, LoRA ids; `tools/test_hashreuse.py`); the server with and
   without it (`gb300`): the same texts, log-probabilities and prompt lengths for 26 requests;
@@ -465,7 +515,7 @@ same mean log-likelihood.
   the same time: the attention kernels divide their work by the size of the batch, drafting changes the rows of a
   step, in `rtx-fast` the RTX's kernel divides each expert's work by it too, and in `rtx-fast` and `rtx` the fused
   short convolution + mix adds in an order that depends on it. A greedy answer at a near-tie can then change (the
-  request-order check with four streams: 177/192 / 172/192 / 183/192, `gb300` / `rtx` / `rtx-fast`).
+  request-order check with four streams: 176/192 / 172/192 / 175/192, `gb300` / `rtx` / `rtx-fast`).
   Some near-ties sit differently for good: one of the check's 24 short prompts (how many sides a hexagon has) gets an
   explanation instead of the number even alone, so the check leaves it out.
 - A prompt resumed from a cached prefix is read in other chunks than the same prompt read new, which changes a few
