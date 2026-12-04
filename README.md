@@ -340,6 +340,12 @@ says so if it is below what was asked.
   follows anything but whitespace), and the pieces are tokenized at once on 16 threads: the same tokens, about 50
   times faster. On `gb300` a 231K-token conversation that comes back gets its first token after 242 ms instead of
   561, a 59K-token one after 163 instead of 234, and new prompts of 32K and 128K tokens 3% sooner.
+- **The first token of a long prompt's answer without decoding the prompt.** The image's detokenizer, which turns
+  generated tokens into text, primes its decode stream with the whole prompt, and its first step decodes all of it to
+  find where the new text starts: 82 ms for a 231K-token prompt, before the first token of every such request reaches
+  the client. It is now primed with the prompt's last few tokens (the shortest run of 4-23 that decodes to whole
+  characters), as vLLM did before; every step gives the same text. On `gb300` a 231K-token conversation that comes
+  back gets its first token after 174 ms instead of 250.
 - **Short convolution and residual mix in one kernel (`rtx-fast`, `rtx`).** The image has a fused kernel for the
   short convolution and the following attention-residual mix, used only when the model is split over several GPUs.
   `rtx-fast` and `rtx` use it on one GPU too: two kernels per layer instead of four, 4-6% more decode steps per second
@@ -422,6 +428,9 @@ Checks run on this release (each profile with its defaults; `gb300` / `rtx` / `r
   (`tools/test_scratch_table.py`); the server with and without it (`gb300`): prompt log-probabilities and greedy texts
   identical (and identical to 1.9), 16 x 30K-token prompts at once 16/16, short prompts beside 8 decoding requests
   23/23;
+- the detokenizer started from the prompt's last few tokens against the image's: every step's text equal for 3,400
+  prompt / continuation pairs, 1,070 of them without a clean suffix (`tools/test_detok.py`); the server with and
+  without it (`gb300`): the same texts, log-probabilities and prompt lengths for 26 requests;
 - long messages tokenized in pieces against the image's tokenization: the same ids for 4,606 texts cut at all of
   their 306,206 safe points (wiki text, Chinese, code, chats, random strings) and for 40 rendered conversations
   (`tools/test_tokpar.py`); the server with and without it: the same texts, log-probabilities and prompt lengths for 26
@@ -601,6 +610,7 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `INK2_CONVSTATE_SINKS` | 8 | rows whose convolution inputs no later step reads store them into this many spare pages in turn; 1: one page for all of them, as in 1.8 (half of a prompt chunk's short-convolution time) |
 | `INK2_PLAN_STEP` | 32 | a prompt chunk of more than 8,192 tokens rounds its expert GEMMs' tile count up to a multiple of this many tiles (1,024 tokens of chunk), so that its routing kernel is compiled for 9 chunk lengths instead of 257, with the same outputs bit for bit; 0: the image's plans |
 | `INK2_TOKPAR` | 1 | messages of `INK2_TOKPAR_MIN` (16,384) characters or more are cut into pieces of about `INK2_TOKPAR_PIECE` (8,192) characters at the tokenizer's safe points and tokenized at once on `INK2_TOKPAR_THREADS` (16) threads, with the same token ids; 0: one message after another on one core, as the image does |
+| `INK2_DETOK` | 1 | for prompts of more than `INK2_DETOK_MIN` (64) tokens the detokenizer's stream starts from the prompt's last 4-23 tokens (the shortest run that decodes to whole characters), not from the whole prompt, with the same text; 0: the whole prompt, as the image does |
 | `INK2_DRAFT_FEATS` | 1 | the draft model's input features are written straight into its own buffer; 0: copies first, as the image does |
 | `INK2_FWD_DROP` | 1 | tensors are let go once they are not read again (the previous layer's when the next starts, the attention's inputs once projected); 0: as the image |
 | `INK2_DRAFT_GRAPHS` | used | the draft step's CUDA graphs only for the request counts that draft; `all`: for 1-32 requests |
@@ -654,6 +664,7 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `ink2/kvtile.py`, `ink2/relrows.py` | the set-up of a prompt chunk's attention: the key / value store, the query and relative-position clips and the relative-position logits as kernels of their own |
 | `ink2/plancap.py`, `tools/test_plancap.py` | the expert GEMMs' plan of a long prompt chunk in coarse steps; its test without a GPU |
 | `ink2/tokpar.py`, `tools/test_tokpar.py` | long messages tokenized in pieces on several cores; its test against the image's tokenization (texts cut at every safe point, rendered conversations, threads) |
+| `ink2/detok.py`, `tools/test_detok.py` | the detokenizer started from a short clean suffix of the prompt; its test against the image's detokenizer (every step's text, prompts ending inside characters included) |
 | `bench/resume_ttft.py` | time to the first token of long new prompts, of long conversations that come back and of a growing agent conversation, with the outputs saved for comparing two servers |
 | `tools/test_attn_sub.py` | the prompt attention in pieces against the image's attention step: output, KV cache and convolution state bit for bit |
 | `tools/test_attn_pro.py` | those kernels, and the attention step with them, against the image's: KV cache, convolution state, clipped queries, relative-position logits and outputs bit for bit |
