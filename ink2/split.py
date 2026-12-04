@@ -168,13 +168,21 @@ class _Part(nn.Module):
     """experts [start, start + n) of the renumbered layer, in GPU memory or in host memory; buffers, not parameters
     (the checkpoint's names are the parent's placeholders)"""
 
-    def __init__(self, n, start, nvfp4, shapes, topk, gate_cap, up_cap, host, sf6_max=0):
+    def __init__(self, n, start, nvfp4, shapes, topk, gate_cap, up_cap, host, sf6_max=0, cap=0):
         """sf6_max > 0 (a part in GPU memory, NVFP4): its block scales are kept as 6-bit codes (ink2/sf6.py);
-        sf6_max is the largest such part's expert count (the size of the scale bytes all layers share)"""
+        sf6_max is the largest such part's expert count (the size of the scale bytes all layers share).
+        cap > n (a part in GPU memory that can grow, ink2/grow.py): its tensors hold cap experts. The part's own
+        tensors are their first n, which is all the image's kernels and the prompt path ever read; `whole(name)` is
+        the tensor over all cap experts, which the megakernel maps and the routing kernel's row scales index."""
         super().__init__()
         self.n, self.start, self.nvfp4, self.shapes, self.topk = n, start, nvfp4, shapes, topk
         self.n_pad = _pad(n)
         self.gate_cap, self.up_cap, self.host = gate_cap, up_cap, host
+        self.cap = max(int(cap), n) if (n and not host) else n
+        self.full = {}          # name -> the tensor over cap experts, where the part's own tensor is a view of it
+        self.bound = None       # ink2/grow.py: int32 [1] in GPU memory, where the part ends for decode-sized calls
+        self.tails = {}         # name -> (ink2/vmem.py TailBuffer, bytes per expert): tensors whose memory grows
+        m = self.cap
         dev = torch.device("cuda", torch.cuda.current_device())
         pack, group = (2, 16) if nvfp4 else (1, 32)
         wdt = torch.uint8 if nvfp4 else torch.float8_e4m3fn
@@ -191,23 +199,21 @@ class _Part(nn.Module):
             self._sf6_k = _sf6.kernel(dev)
             self._sf6_bad = torch.zeros(2, dtype=torch.int32, device=dev)       # scale bytes outside the code range
         for name, (rows, k) in zip(("w13", "w2"), shapes):
-            for suffix, shape, dt in (("weight", (n, rows, k // pack), wdt), ("weight_scale", (n, rows, k // group), sdt)):
+            for suffix, shape, dt in (("weight", (m, rows, k // pack), wdt), ("weight_scale", (m, rows, k // group), sdt)):
                 if host:
                     h, t = _host_tensor(shape, dt, dev)
                     self._host[f"{name}_{suffix}"] = h
                 elif coded and suffix == "weight_scale":
                     t = _sf6.shared_bytes(dev, name, sf6_max, shape[1:])[:n]
-                    self.register_buffer(f"{name}_scale6", torch.empty((n, _sf6.coded_bytes(rows, k)), dtype=torch.uint8,
-                                                                       device=dev), persistent=False)
+                    self._own(f"{name}_scale6", self._alloc(f"{name}_scale6", (m, _sf6.coded_bytes(rows, k)), torch.uint8, dev))
                 else:
-                    t = torch.empty(shape, dtype=dt, device=dev)
+                    self._own(f"{name}_{suffix}", self._alloc(f"{name}_{suffix}", shape, dt, dev))
+                    continue
                 self.register_buffer(f"{name}_{suffix}", t, persistent=False)
             if nvfp4:   # small: always in GPU memory
-                self.register_buffer(f"{name}_weight_amax", torch.empty(n, dtype=torch.float32, device=dev),
-                                     persistent=False)
+                self._own(f"{name}_weight_amax", torch.empty(m, dtype=torch.float32, device=dev))
                 if coded:   # the amax the megakernel's path takes: 2^8 times the weights' (finish())
-                    self.register_buffer(f"{name}_amax6", torch.empty(n, dtype=torch.float32, device=dev),
-                                         persistent=False)
+                    self._own(f"{name}_amax6", torch.empty(m, dtype=torch.float32, device=dev))
                 self.register_buffer(f"{name}_weight_outer_scale_denominator",
                                      torch.empty(1, dtype=torch.float32, device=dev), persistent=False)
         self.register_buffer("expert_bounds", torch.tensor([start, start + n], dtype=torch.int32, device=dev),
@@ -216,6 +222,37 @@ class _Part(nn.Module):
         # own completion counters: the two parts' route kernels may run at the same time (INK2_PARALLEL)
         self.register_buffer("counters", torch.zeros(NUM_COUNTERS, dtype=torch.int32, device=dev), persistent=False)
         self.register_buffer("ones", torch.ones(self.n_pad, dtype=torch.float32, device=dev), persistent=False)
+
+    def _alloc(self, name, shape, dt, dev):
+        """an expert tensor [cap, ...]. In a part that grows on device memory of its own (ink2/grow.py VMEM): a
+        reservation for all cap experts with memory under the first n (ink2/vmem.py); the rest is committed when the
+        part grows and must not be touched before"""
+        from ink2 import grow as _grow
+        if not (self.cap > self.n and _grow.VMEM):
+            return torch.empty(shape, dtype=dt, device=dev)
+        from ink2.vmem import TailBuffer
+        per = 1
+        for d in shape[1:]:
+            per *= int(d)
+        old = self.tails.pop(name, None)
+        if old is not None:
+            old[0].free()
+        buf = TailBuffer(int(shape[0]) * per, dev)
+        buf.commit_to(self.n * per)
+        self.tails[name] = (buf, per)
+        return buf.view().view(dt).view(shape)
+
+    def _own(self, name, t):
+        """a tensor over the part's cap experts: the part's buffer `name` is its first n"""
+        if self.cap > self.n:
+            self.full[name] = t
+            t = t[:self.n]
+        self.register_buffer(name, t, persistent=False)
+
+    def whole(self, name):
+        """tensor `name` over all the experts the part's memory holds (cap of them; a part that cannot grow: n)"""
+        t = self.full.get(name)
+        return getattr(self, name) if t is None else t
 
     @classmethod
     def view(cls, parent, off, n=None, tensors=None, n_pad=None):
@@ -228,6 +265,7 @@ class _Part(nn.Module):
         end = off + v.n
         v.n_pad = _pad(v.n) if n_pad is None else n_pad
         assert v.n_pad >= v.n
+        v.cap, v.full, v.bound = v.n, {}, None          # (a view never grows)
         v.nvfp4, v.shapes, v.topk = parent.nvfp4, parent.shapes, parent.topk
         v.gate_cap, v.up_cap, v.host = parent.gate_cap, parent.up_cap, parent.host and tensors is None
         v._host = {} if tensors is not None else {k: t[off:end] for k, t in parent._host.items()}
@@ -274,13 +312,18 @@ class _Part(nn.Module):
     # ---- 6-bit scale codes (ink2/sf6.py) ----
     def mega_scales(self, name):
         """(amax, denominator) for the megakernel's path: with coded scales the amax times 2^8"""
-        if self.nvfp4 and self.sf6[name]:
-            return getattr(self, f"{name}_amax6"), getattr(self, f"{name}_weight_outer_scale_denominator")
-        return self.scales(name)
+        if not self.nvfp4:
+            return None, None
+        amax = self.whole(f"{name}_amax6" if self.sf6[name] else f"{name}_weight_amax")
+        return amax, getattr(self, f"{name}_weight_outer_scale_denominator")
 
     def mega_scale_tensor(self, name):
         """the scale tensor the megakernel maps (uint8): the codes, or the bytes"""
-        return getattr(self, f"{name}_scale6") if self.sf6[name] else getattr(self, f"{name}_weight_scale").view(torch.uint8)
+        return self.whole(f"{name}_scale6") if self.sf6[name] else self.whole(f"{name}_weight_scale").view(torch.uint8)
+
+    def mega_weight(self, name):
+        """the weight tensor the megakernel maps (uint8)"""
+        return self.whole(f"{name}_weight").view(torch.uint8)
 
     def expand(self):
         """the coded scales as bytes in the shared buffer, in stream order: before any call of the image's kernels
@@ -292,13 +335,19 @@ class _Part(nn.Module):
 
     def store_scales(self, name, a, b, bytes_):
         """load: experts [a, b) of projection `name` <- scale bytes [b - a, rows, cols / 16] (in the engine's layout)"""
-        self._sf6_k.pack(getattr(self, f"{name}_scale6")[a:b], bytes_, self._sf6_bad[("w13", "w2").index(name):])
+        self._sf6_k.pack(self.whole(f"{name}_scale6")[a:b], bytes_, self._sf6_bad[("w13", "w2").index(name):])
 
     def uncode(self, name, bytes_):
-        """this projection's scales keep their bytes after all (a scale outside the code range): a tensor of its own"""
+        """this projection's scales keep their bytes after all (a scale outside the code range): a tensor of its own
+        (bytes_: over the part's cap experts)"""
+        assert bytes_.shape[0] == self.cap
         self.sf6[name] = False
         delattr(self, f"{name}_scale6")
-        self.register_buffer(f"{name}_weight_scale", bytes_, persistent=False)
+        self.full.pop(f"{name}_scale6", None)
+        codes = self.tails.pop(f"{name}_scale6", None)
+        if codes is not None:
+            codes[0].free()
+        self._own(f"{name}_weight_scale", bytes_)
         for v in self._sf6_views:
             v.sf6[name] = False
             delattr(v, f"{name}_scale6")
@@ -308,7 +357,7 @@ class _Part(nn.Module):
         """after the weights are loaded: the megakernel path's amax"""
         for name in ("w13", "w2"):
             if self.nvfp4 and self.sf6[name]:
-                getattr(self, f"{name}_amax6").copy_(getattr(self, f"{name}_weight_amax") * 256.0)
+                self.whole(f"{name}_amax6").copy_(self.whole(f"{name}_weight_amax") * 256.0)
 
     def row_bytes(self, name, s):
         """expert s's tensor `name` (one of the four weight tensors) as the image stores it: for coded scales, unpacked
@@ -385,7 +434,11 @@ class SplitExperts(nn.Module):
         # 6-bit scale codes for the part in GPU memory (NVFP4 layers; ink2/sf6.py): the shared scale bytes are sized
         # for the largest hot set of the placement
         sf6_max = _sf6_max(pl, E, H) if (_SF6 and self.nvfp4 and 0 < H < E) else 0
-        self.hot = _Part(H, 0, *args, host=False, sf6_max=sf6_max)
+        # INK2_GROW (ink2/grow.py): the hot part's tensors hold more experts than H; decode-sized calls compute the
+        # positions below a bound that can move from GPU memory, every other call keeps [0, H)
+        from ink2 import grow as _grow
+        cap = _grow.capacity(layer_id, H, E, self.nvfp4) if _MEGA else 0
+        self.hot = _Part(H, 0, *args, host=False, sf6_max=sf6_max, cap=cap)
         self.cold = _Part(E - H, H, *args, host=True)
         from ink2 import debug as _dbg
         _dbg.register(layer_id, "hot", self.hot)
@@ -448,6 +501,12 @@ class SplitExperts(nn.Module):
                     from ink2 import band4 as _b4
                     _peer.register(self.band, (_b4 if _band0.OFFICIAL else _band0).peer_backend(), dev, _BAND_MIN_T,
                                    min(self._mega_rows(), getattr(self.band, "max_tokens", _BAND_MAX)))
+        # the growing hot part's bound and its copies (after the megakernel's maps: it needs them)
+        self.grow = None
+        if self.hot.cap > H:
+            if self.mega is None or W:
+                raise RuntimeError(f"INK2_GROW: layer {layer_id} cannot grow (it needs the megakernel and no RTX band)")
+            self.grow = _grow.attach(layer_id, self)
         wdt = torch.uint8 if ckpt_nvfp4 else torch.float8_e4m3fn          # placeholders: the checkpoint's names
         sdt = torch.float8_e4m3fn if ckpt_nvfp4 else torch.uint8
         for name in ("w13", "w2"):
@@ -496,8 +555,9 @@ class SplitExperts(nn.Module):
             bad = int(self.hot._sf6_bad[("w13", "w2").index(proj)])
             if bad:
                 # this tensor keeps its bytes in GPU memory: loaded again, as bytes
-                plain = torch.empty((self.H, *getattr(self.cold, name).shape[1:]), dtype=getattr(self.cold, name).dtype,
-                                    device=dev)
+                # (over the part's whole capacity: the positions behind H are filled when they are promoted)
+                plain = self.hot._alloc(name, (self.hot.cap, *getattr(self.cold, name).shape[1:]),
+                                        getattr(self.cold, name).dtype, dev)
                 for c0 in range(0, self.H, 16):
                     c1 = min(c0 + 16, self.H)
                     plain[c0:c1].copy_(transform(loaded[self.perm[c0:c1]].to(dev, non_blocking=False)))
@@ -594,6 +654,8 @@ class SplitMoE(nn.Module):
         if not self._warmed:
             from ink2 import tie as _tie
             _tie.check(self, self.experts.perm)
+            if self.experts.grow is not None:           # (the weights are loaded: the growing part's first fill)
+                self.experts.grow.fill()
             self.experts.hot.finish()
             self.experts.hot.expand()
             self.experts.hot.warm()

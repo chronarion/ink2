@@ -1,0 +1,440 @@
+"""INK2_GROW_POOL=1 (with INK2_GROW and INK2_GROW_VMEM=1): the growing hot parts take their device memory from the KV
+cache and give it back when the cache needs it.
+
+vLLM's extensible KV cache is one reservation with a segment per layer group; after warm-up every block is backed by
+device memory, in a few large driver allocations. Here the cache is mapped again, once, in UNITS: the smallest number
+of blocks whose bytes are whole 2 MiB granules in every segment (512 blocks: 66 MiB per segment, 594 MiB and 32,768
+tokens in all), one driver allocation per unit and segment. A unit is then one of
+
+  KV        in vLLM's block pool: its blocks are free, cached or in use
+  DRAINING  on its way out: its free blocks are taken out of the pool (cached contents are dropped: the host tier has
+            them), blocks still in use follow as they are freed, and nothing new is allocated in it
+  OUT       every block is out and every forward issued before that has completed: its memory is unmapped and counts
+            for the hot parts' budget (ink2/grow.py commits expert slots against it)
+  (back)    mapped again, zeroed in stream order, its blocks appended to the pool's free queue
+
+Units leave from the top (the highest unit that is still KV) and come back in reverse, so the units that are out are
+always the top ones. The first granule of the lowest unit that is out stays mapped in every segment (18 MiB): a KV
+kernel that reads a little past the last block it addresses then still reads memory. Nothing is copied when a unit
+leaves or returns; what moves is which use the bytes are mapped for.
+
+Conversations that have just ended keep their blocks for INK2_GROW_POOL_HOLD seconds (30): four returns in five follow
+a tool call within seconds (the agent benchmark's plans), and a unit that holds such blocks does not leave. When the
+pool is short the order is: units that were about to leave stay, units that are out come back, and only then held
+blocks are let go.
+
+Giving memory back is driven by the allocation itself: when vLLM cannot allocate blocks for a request while units
+are out, take_back() runs inside that call (the scheduler and the model runner are one thread): the pager lowers
+expert bounds, waits for the forwards that could still read those slots, releases their memory, maps units, zeroes
+them, returns their blocks, and the allocation is tried again. A request therefore never waits a step longer for
+blocks than it does today, and a running request is never preempted for blocks that the hot parts hold.
+Lending is slow on purpose: a unit starts to drain only after the pool has had INK2_GROW_POOL_SPARE units of free
+blocks beyond it for INK2_GROW_POOL_AFTER seconds.
+
+  INK2_GROW_POOL          1: on
+  INK2_GROW_POOL_KEEP     units the KV cache always keeps (2: the null block's unit and one more)
+  INK2_GROW_POOL_SPARE    free units the pool must have beyond the one that leaves (2)
+  INK2_GROW_POOL_AFTER    seconds the pool must have had them (1.0)
+  INK2_GROW_POOL_MAX      most units out (default: all but KEEP)
+  INK2_GROW_POOL_HOLD     seconds a finished request's blocks stay pinned (30; 0: not at all)
+  INK2_GROW_POOL_STORM    (test) every that many forwards a random number of units is taken back
+"""
+import os
+import sys
+import time
+
+import torch
+
+_E = os.environ.get
+ENABLE = _E("INK2_GROW_POOL", "0") == "1"
+KEEP = int(_E("INK2_GROW_POOL_KEEP", "2"))
+SPARE = int(_E("INK2_GROW_POOL_SPARE", "2"))
+AFTER = float(_E("INK2_GROW_POOL_AFTER", "1.0"))
+MAX_OUT = int(_E("INK2_GROW_POOL_MAX", "0"))
+HOLD_S = float(_E("INK2_GROW_POOL_HOLD", "30"))
+STORM = int(_E("INK2_GROW_POOL_STORM", "0"))
+_LOG = lambda m: sys.stderr.write(f"INK2_POOL {m}\n")
+KV, DRAINING, OUT = 0, 1, 2
+
+
+class Pool:
+    def __init__(self):
+        self.kv = None              # vLLM's ExtensibleKVCache
+        self.buf = None             # its _VirtualBuffer
+        self.pool = None            # vLLM's BlockPool of the GPU
+        self.unit = 0               # blocks per unit
+        self.unit_bytes = 0
+        self.state = []             # per unit
+        self.maps = []              # per unit: [(handle, offset, size)] of its body while mapped
+        self.heads = []             # per unit: the same for its first granule in every segment
+        self.ranges = []            # per unit: [(head start, body start, end)] byte ranges, one per segment
+        self.bytes_out = 0          # device memory unmapped now
+        self.holds = None           # deque of (expiry, blocks): finished requests' blocks, pinned for a while
+        self.held = 0
+        self.owned = []             # per unit: blocks out of the pool
+        self.event = {}             # unit -> event behind the forwards that could still read it
+        self.out = 0                # units whose memory is unmapped
+        self.rich_since = None
+        self.full = None
+        self.stats = dict(lent=0, back=0, take_back=0, take_back_ms=0.0, worst_ms=0.0, waited=0, drains=0)
+        self.rng = None
+        self.ticks = 0
+
+    # ---- start: the KV cache mapped in units
+    def adopt(self, runner):
+        kv = getattr(runner, "extensible_kv_cache", None)
+        if kv is None:
+            _LOG("no extensible KV cache: the hot parts keep the memory they have")
+            return
+        buf = kv.buffer._buffer
+        gran, n = buf.granularity, kv.num_committed_blocks
+        unit = 1
+        for stride in kv.segment_strides:           # the smallest block count that ends on a granule in every segment
+            import math
+            unit = math.lcm(unit, gran // math.gcd(stride, gran))
+        if any(off % gran for off in kv.segment_offsets) or n // unit <= KEEP:
+            _LOG(f"KV cache not unit-mapped (segment offsets on granules: {not any(off % gran for off in kv.segment_offsets)}, "
+                 f"{n} blocks, unit {unit}): the hot parts keep the memory they have")
+            return
+        t0 = time.perf_counter()
+        torch.cuda.synchronize()
+        units = n // unit                           # whole units; the blocks behind them stay with unit `units - 1`
+        buf.release_physical()
+        maps, heads, ranges = ([[] for _ in range(units)] for _ in range(3))
+        for off, stride in zip(kv.segment_offsets, kv.segment_strides):
+            for u in range(units):
+                a = off + u * unit * stride
+                b = off + ((u + 1) * unit if u < units - 1 else n) * stride
+                b = -(-b // gran) * gran
+                buf.ensure_committed_range(a, a + gran)
+                heads[u].append(buf._handles[-1])
+                buf.ensure_committed_range(a + gran, b)
+                maps[u].append(buf._handles[-1])
+                ranges[u].append((a, a + gran, b))
+        self.heads, self.ranges = heads, ranges
+        import collections
+        self.holds = collections.deque()
+        self.full = kv.buffer.full_view()
+        for off, stride in zip(kv.segment_offsets, kv.segment_strides):
+            self.full[off:off + n * stride].zero_()
+        torch.cuda.synchronize()
+        self.kv, self.buf, self.unit, self.maps = kv, buf, unit, maps
+        self.unit_bytes = unit * kv.bytes_per_block
+        self.state = [KV] * units
+        self.owned = [[] for _ in range(units)]
+        _LOG(f"KV cache mapped in {units} units of {unit} blocks ({self.unit_bytes / 2 ** 20:.0f} MiB, "
+             f"{len(kv.segment_strides)} segments) in {time.perf_counter() - t0:.2f} s; the cache keeps at least {KEEP}")
+
+    def bind(self, scheduler):
+        if self.pool is None and self.kv is not None:
+            self.pool = scheduler.kv_cache_manager.block_pool
+            assert len(self.pool.blocks) >= len(self.state) * self.unit
+
+    @property
+    def active(self):
+        return self.pool is not None
+
+    def lent_bytes(self):
+        return self.bytes_out
+
+    # ---- blocks
+    def _blocks(self, u):
+        last = len(self.state) - 1
+        hi = (u + 1) * self.unit if u < last else self.kv.num_committed_blocks
+        return self.pool.blocks[u * self.unit:hi]
+
+    def _take(self, block):
+        """a free block out of the pool (its cached contents, if any, are dropped)"""
+        pool = self.pool
+        if pool._reuse_watchers:                    # (whoever still reads a released block is told, as at a reuse)
+            pool._notify_reuse((block,))
+        if block.block_hash is not None:
+            pool._maybe_evict_cached_block(block)
+        pool.free_block_queue.remove(block)
+        block.ref_cnt = 1
+        self.owned[block.block_id // self.unit if block.block_id // self.unit < len(self.state) else len(self.state) - 1].append(block)
+
+    def freed(self, blocks):
+        """vLLM's free_blocks has run: blocks of a draining unit that became free leave the pool"""
+        n = len(self.state)
+        for block in blocks:
+            if block.ref_cnt == 0 and not block.is_null:
+                u = min(block.block_id // self.unit, n - 1)
+                if self.state[u] == DRAINING:
+                    self._take(block)
+
+    def _top_kv(self):
+        for u in range(len(self.state) - 1, -1, -1):
+            if self.state[u] == KV:
+                return u
+        return -1
+
+    def drain(self):
+        """the highest KV unit starts to leave"""
+        u = self._top_kv()
+        if u < KEEP:
+            return False
+        self.state[u] = DRAINING
+        self.stats["drains"] += 1
+        for block in self._blocks(u):
+            if block.ref_cnt == 0 and not block.is_null:
+                self._take(block)
+        return True
+
+    def _undrain(self, u):
+        """a draining unit stays after all: its blocks go back to the pool (at the end: they are used last)"""
+        blocks, self.owned[u] = self.owned[u], []
+        for b in blocks:
+            b.ref_cnt = 0
+        self.pool.free_block_queue.append_n(blocks)
+        self.state[u] = KV
+        self.event.pop(u, None)
+        return len(blocks)
+
+    def poll(self, main):
+        """before a forward: draining units whose blocks are all out get an event on the forward's stream; units
+        whose event has passed are unmapped"""
+        for u, st in enumerate(self.state):
+            if st != DRAINING:
+                continue
+            total = len(self._blocks(u)) - (1 if u == 0 else 0)
+            if len(self.owned[u]) < total:
+                continue
+            ev = self.event.get(u)
+            if ev is None:
+                ev = self.event[u] = torch.cuda.Event()
+                ev.record(main)
+            elif ev.query():
+                self._unmap(u)
+
+    def _drop(self, entries):
+        drv, buf = self.buf._driver, self.buf
+        for entry in entries:
+            handle, offset, size = entry
+            drv.unmap(buf.base_ptr + offset, size)
+            drv.release(handle)
+            buf._handles.remove(entry)
+            g0 = offset // buf.granularity
+            buf._mapped_granules.difference_update(range(g0, g0 + size // buf.granularity))
+            self.bytes_out += size
+        del entries[:]
+
+    def _back(self, u, head):
+        """map the head granules (head) or the body of unit u again; returns the byte ranges mapped"""
+        buf, got = self.buf, []
+        dst = self.heads[u] if head else self.maps[u]
+        if dst:
+            return got
+        for a, m, b in self.ranges[u]:
+            lo, hi = (a, m) if head else (m, b)
+            buf.ensure_committed_range(lo, hi)
+            dst.append(buf._handles[-1])
+            self.bytes_out -= hi - lo
+            got.append((lo, hi))
+        return got
+
+    def _unmap(self, u):
+        """unit u's memory goes: its body, and the head of the unit above if that one is out (unit u's own head stays
+        as the guard behind the KV cache's last block)"""
+        self._drop(self.maps[u])
+        if u + 1 < len(self.state) and self.state[u + 1] == OUT:
+            self._drop(self.heads[u + 1])
+        self.state[u] = OUT
+        self.event.pop(u, None)
+        self.out += 1
+        self.stats["lent"] += 1
+        from ink2 import grow
+        grow.set_budget(self.lent_bytes())
+
+    def _map(self, u, main):
+        """a unit's memory again: mapped, zeroed on the forward's stream, its blocks back in the pool; the unit above,
+        if it is out, gets its head back as the new guard"""
+        self._back(u, True)
+        self._back(u, False)
+        got = [(a, b) for a, _, b in self.ranges[u]]        # (its head stayed mapped as the guard: zeroed as well)
+        if u + 1 < len(self.state) and self.state[u + 1] == OUT:
+            got += self._back(u + 1, True)
+        with torch.cuda.stream(main):
+            for lo, hi in got:
+                self.full[lo:hi].zero_()
+        self.out -= 1
+        self.state[u] = DRAINING                    # (its blocks are still owned here)
+        self._undrain(u)
+        self.stats["back"] += 1
+
+    # ---- the KV cache asks
+    def take_back(self, units, main):
+        """the pool needs blocks now: draining units stay, then units that are out come back (lowest first), after the
+        hot parts have let go of the memory they need. Returns the blocks returned to the pool."""
+        from ink2 import grow
+        t0 = time.perf_counter()
+        got = 0
+        for u, st in enumerate(self.state):
+            if st == DRAINING and units > 0:
+                got += self._undrain(u)
+                units -= 1
+        back = [u for u, st in enumerate(self.state) if st == OUT][:max(units, 0)]
+        need = sum(b - a for u in back for a, _, b in self.ranges[u])
+        if back and grow.shrink_to(max(0, self.bytes_out - need), main):
+            for u in back:
+                self._map(u, main)
+                got += len(self._blocks(u))
+        if not got and self.holds:                  # the last resort: conversations that might return lose their hold
+            got = self.expire(None, max(units, 1) * self.unit)
+        self.rich_since = None
+        if got:
+            ms = (time.perf_counter() - t0) * 1e3
+            st = self.stats
+            st["take_back"] += 1
+            st["take_back_ms"] += ms
+            st["worst_ms"] = max(st["worst_ms"], ms)
+        return got
+
+    # ---- finished requests keep their blocks for a while
+    def hold(self, manager, request):
+        blocks = [b for group in manager.coordinator.get_blocks(request.request_id) for b in group
+                  if not b.is_null and b.block_hash is not None]
+        if not blocks:
+            return
+        self.pool.touch(blocks)
+        self.holds.append((time.monotonic() + HOLD_S, blocks))
+        self.held += len(blocks)
+        if self.held > len(self.pool.blocks) // 2:  # (never more than half the cache pinned this way)
+            self.expire(None, self.held - len(self.pool.blocks) // 2)
+
+    def expire(self, now, blocks=0):
+        """let go of the holds that are due (now), or of the oldest ones until `blocks` blocks are free of theirs;
+        returns the blocks let go"""
+        n = 0
+        while self.holds and ((now is not None and self.holds[0][0] <= now) or (now is None and n < blocks)):
+            _, bs = self.holds.popleft()
+            self.held -= len(bs)
+            n += len(bs)
+            self.pool.free_blocks(reversed(bs))
+        return n
+
+    # ---- the policy's slow side: lend
+    def plan(self, main):
+        """before a forward (the runner's hook, after the pager's tick): units that can leave"""
+        if not self.active:
+            return
+        self.ticks += 1
+        if self.ticks % 4096 == 0 or self.ticks == 256:
+            _LOG(f"forward {self.ticks}: {self.report()}")
+        if STORM and self.ticks % STORM == 0:
+            import numpy as np
+            if self.rng is None:
+                self.rng = np.random.default_rng(2)
+            self.take_back(int(self.rng.integers(1, 4)), main)
+        if self.holds and self.holds[0][0] <= time.monotonic():
+            self.expire(time.monotonic())
+        self.poll(main)
+        limit = MAX_OUT or (len(self.state) - KEEP)
+        leaving = sum(1 for st in self.state if st == DRAINING)
+        free_units = self.pool.get_num_free_blocks() // self.unit
+        from ink2 import grow
+        if (free_units >= SPARE + 1 and self.out + leaving < limit and not leaving
+                and grow.wants(self.lent_bytes(), self.unit_bytes)):
+            now = time.monotonic()
+            if self.rich_since is None:
+                self.rich_since = now
+            elif now - self.rich_since >= (0.0 if STORM else AFTER):
+                self.drain()
+                self.rich_since = now if STORM else None
+        elif free_units < SPARE + 1:
+            self.rich_since = None
+
+    def report(self):
+        st = self.stats
+        n = max(1, st["take_back"])
+        return (f"{self.held} blocks held for returning conversations; "
+                f"{self.out} of {len(self.state)} units out ({self.lent_bytes() / 2 ** 30:.1f} GiB), "
+                f"{sum(1 for s in self.state if s == DRAINING)} draining; {st['lent']} left and {st['back']} came back; "
+                f"{st['take_back']} take-backs, {st['take_back_ms'] / n:.1f} ms on average, worst {st['worst_ms']:.1f} ms")
+
+
+POOL = Pool() if ENABLE else None
+
+
+def patch_extend(module):
+    """vllm.v1.worker.extensible_kv_cache: after the KV cache is extended to its final size, map it in units"""
+    if POOL is None:
+        return
+    extend = module.extend_kv_cache
+
+    def extend_kv_cache(runner, kv_cache_config, num_blocks):
+        out = extend(runner, kv_cache_config, num_blocks)
+        POOL.adopt(runner)
+        return out
+    module.extend_kv_cache = extend_kv_cache
+
+
+def patch_block_pool(module):
+    """vllm.v1.core.block_pool: blocks of a draining unit leave the pool when they are freed; lent blocks do not count
+    as used in the usage vLLM reports"""
+    if POOL is None:
+        return
+    cls = module.BlockPool
+    free_blocks, usage = cls.free_blocks, cls.get_usage
+
+    def free_blocks_(self, ordered_blocks, evict_first=False):
+        if self is not POOL.pool or DRAINING not in POOL.state:
+            return free_blocks(self, ordered_blocks, evict_first)
+        blocks = list(ordered_blocks)
+        free_blocks(self, blocks, evict_first)
+        POOL.freed(blocks)
+
+    def get_usage(self):
+        if self is not POOL.pool:
+            return usage(self)
+        total = self.num_gpu_blocks - 1
+        held = sum(len(o) for o in POOL.owned)
+        return 1.0 - (self.get_num_free_blocks() + held) / total if total else 0
+    cls.free_blocks, cls.get_usage = free_blocks_, get_usage
+
+
+def patch_kv_manager(module):
+    """vllm.v1.core.kv_cache_manager: an allocation that fails for lack of blocks while units are out takes them back
+    and is tried again, in the same call"""
+    if POOL is None:
+        return
+    cls = module.KVCacheManager
+    allocate, free = cls.allocate_slots, cls.free
+
+    def free_(self, request):
+        if HOLD_S > 0 and POOL.active and self.block_pool is POOL.pool:
+            try:
+                POOL.hold(self, request)
+            except KeyError:
+                pass                                # (a request without blocks)
+        return free(self, request)
+    cls.free = free_
+
+    def allocate_slots(self, request, *args, **kwargs):
+        out = allocate(self, request, *args, **kwargs)
+        if out is not None or not POOL.active:
+            return out
+        from ink2 import grow
+        main = grow.main_stream()
+        units = 1
+        while out is None and main is not None and (POOL.out or DRAINING in POOL.state):
+            if not POOL.take_back(units, main):
+                break
+            out = allocate(self, request, *args, **kwargs)
+            units *= 2
+        if out is None:
+            POOL.stats["waited"] += 1
+        return out
+    cls.allocate_slots = allocate_slots
+
+
+def patch_scheduler(module):
+    if POOL is None:
+        return
+    cls = module.Scheduler
+    schedule = cls.schedule
+
+    def schedule_(self, *args, **kwargs):
+        POOL.bind(self)
+        return schedule(self, *args, **kwargs)
+    cls.schedule = schedule_

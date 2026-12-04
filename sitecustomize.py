@@ -256,6 +256,20 @@ if os.environ.get("INK2_KV_HOST") == "1":
         _after_import("vllm.entrypoints.openai.chat_completion.serving", _pagein_api("patch_chat"))
         _after_import("vllm.entrypoints.openai.completion.serving", _pagein_api("patch_completion"))
 
+# INK2_GROW_POOL=1 (ink2/pool.py): the growing hot parts take their device memory from the KV cache. Its hooks into
+# vLLM's KV cache, block pool, slot allocation and scheduler are installed when those modules are imported.
+if os.environ.get("INK2_GROW_POOL") == "1" and os.environ.get("INK2_SPLIT", "1") == "1":
+    def _pool_patch(name):
+        def patch(module):
+            from ink2 import pool
+            getattr(pool, name)(module)
+        return patch
+
+    _after_import("vllm.v1.worker.extensible_kv_cache", _pool_patch("patch_extend"))
+    _after_import("vllm.v1.core.block_pool", _pool_patch("patch_block_pool"))
+    _after_import("vllm.v1.core.kv_cache_manager", _pool_patch("patch_kv_manager"))
+    _after_import("vllm.v1.core.sched.scheduler", _pool_patch("patch_scheduler"))
+
 
 # The API server's text handling, patched when its chat renderer is imported: INK2_TOKPAR=1, long chat messages turned
 # into tokens in pieces on several cores (ink2/tokpar.py); INK2_DETOK=1, the first token of a long prompt's answer

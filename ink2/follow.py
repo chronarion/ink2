@@ -14,6 +14,11 @@ HBM -> Grace, scratch -> HBM) and the two gate rows / bias entries, so the routi
 and every tensor keeps its address (no graph is invalidated); with the single combine the outputs are bit-identical
 whatever the placement. A swap that fails half way stops the server.
 
+A hot part that can grow (ink2/grow.py): H here is the layer's bound, the positions decode steps compute from GPU
+memory now, and it moves (bound()). A position below it that lies behind the placement's own count keeps a master in
+Grace memory, which prompt chunks read; a swap that brings an expert into such a slot writes it to that master too (a
+fourth copy, GPU memory -> Grace, the direction nothing else uses).
+
 Three tiers with the exact RTX band (ink2/band4.py; INK2_FOLLOW_BAND = b > 0, default 0 = band experts stay put): a row
 the band serves costs b of a row read from Grace memory (0.25: about 12 us against 52 us per expert). route3 counts
 the band's rows per position; the rates of experts outside GPU memory are kept in Grace reads (rows read from Grace
@@ -85,6 +90,7 @@ class Follow:
         self.step = 0                   # every execute_model call with tokens
         self.counted = 0                # calls of <= COUNT_MAX tokens since the last tick (the ones the counters see)
         self.pending = []               # counted steps of the periods whose snapshots are still in flight
+        self.grow = None                # ink2/grow.py, when a layer's hot part can grow (arm())
 
     # ---- registration (unchanged interface)
     def counter(self, layer, num_layers, E, device, band=False):
@@ -111,7 +117,12 @@ class Follow:
         layers = sorted(self.moes)
         assert layers == list(range(L))
         ex0 = [self.moes[l].experts for l in layers]
-        self.H = np.array([ex.H for ex in ex0])
+        # positions below H are in GPU memory for decode steps: the placement's count, or a growing part's bound
+        self.H = np.array([ex.grow.bound if getattr(ex, "grow", None) is not None else ex.H for ex in ex0])
+        self.grow = None
+        if any(getattr(ex, "grow", None) is not None for ex in ex0):
+            from ink2 import grow as _grow
+            self.grow = _grow
         # experts in an RTX band (positions [H, H + W)) never move, and candidates come from the tail only, unless the
         # band can take another expert (the exact band, ink2/band4.py): then they are candidates at the band's cost
         self.Wb = np.array([getattr(ex, "W", 0) for ex in ex0])
@@ -179,11 +190,19 @@ class Follow:
              + (f"; band experts of {sum(b is not None for b in self.bandx)} layers can be promoted, a band row = "
                 f"{BAND} reads" if any(b is not None for b in self.bandx) else ""))
 
+    def bound(self, layer, bound):
+        """a growing hot part's bound moved (ink2/grow.py, on the forward's thread): candidates follow it"""
+        if self.armed:
+            self.H[layer] = bound
+
     # ---- the swap: stream-ordered on the forward's stream, between forwards; no host->device copies
     def _swap(self, layer, s, c):
         moe = self.moes[layer]; ex = moe.experts
-        hot, cold, H = ex.hot, ex.cold, ex.H
+        hot, cold, H = ex.hot, ex.cold, ex.H                # (H: the placement's count, where the Grace part begins)
         j = c - H
+        # a slot behind the placement's count (a growing hot part, ink2/grow.py) has a master in the Grace part, which
+        # prompt chunks read: the incoming expert's bytes go there too
+        m = s - H if s >= H else None
         try:
             for name in _WEIGHTS:
                 g_host = cold._host[name][j]
@@ -192,23 +211,29 @@ class Follow:
                     # 6-bit scale codes in GPU memory (ink2/sf6.py), bytes in Grace memory: the same three moves, the
                     # two that touch the codes as the unpack and the pack kernel
                     key = (g_host.dtype, tuple(g_host.shape))
-                    tmp, tmp2, code = self.tmp[key], self.tmp2[key], getattr(hot, f"{proj}_scale6")[s]
+                    tmp, tmp2, code = self.tmp[key], self.tmp2[key], hot.whole(f"{proj}_scale6")[s]
                     tmp.copy_(g_host, non_blocking=True)    # Grace -> scratch
                     hot._sf6_k.unpack(tmp2, code)           # GPU memory (codes) -> bytes
                     g_host.copy_(tmp2, non_blocking=True)   # -> Grace
                     hot._sf6_k.pack(code, tmp, self.sf6_bad)  # scratch -> GPU memory (codes)
+                    if m is not None:
+                        cold._host[name][m].copy_(tmp, non_blocking=True)   # scratch -> the slot's master
                     continue
-                h = getattr(hot, name)[s]
+                h = hot.whole(name)[s]
                 tmp = self.tmp[(h.dtype, tuple(h.shape))]
                 tmp.copy_(g_host, non_blocking=True)        # Grace -> scratch (copy engine, registered memory)
                 g_host.copy_(h, non_blocking=True)          # GPU memory -> Grace
                 h.copy_(tmp, non_blocking=True)             # scratch -> GPU memory
+                if m is not None:
+                    cold._host[name][m].copy_(tmp, non_blocking=True)       # scratch -> the slot's master
             if ex.nvfp4:
                 for name in ("w13_weight_amax", "w2_weight_amax"):
-                    a, b = getattr(hot, name), getattr(cold, name)
+                    a, b = hot.whole(name), getattr(cold, name)
                     t = a[s].clone(); a[s].copy_(b[j]); b[j].copy_(t)
+                    if m is not None:
+                        b[m].copy_(a[s])
                     if hot.sf6[name.split("_")[0]]:         # the megakernel path's amax of the expert now in slot s
-                        getattr(hot, name.split("_")[0] + "_amax6")[s].copy_(a[s] * 256.0)
+                        hot.whole(name.split("_")[0] + "_amax6")[s].copy_(a[s] * 256.0)
             # (the positions' checkpoint ids move with the bias: ink2/tie.py)
             for t in (moe.gate.weight.data, moe.gate.bias.data, getattr(moe, "_tie_ids", None), moe._count_acc,
                       getattr(moe, "_count_band", None)):
@@ -353,6 +378,8 @@ class Follow:
                 kv[self.pend[i][0]] = np.inf
             val = np.maximum(lf[i, lo:] * TH, lm[i, lo:] * TM)
             val[now - self.gone[i, lo:] < GRACE_OUT] = -1.0
+            if self.grow is not None and (fl := self.grow.busy(i)) is not None:
+                val[max(fl[0] - lo, 0):max(fl[1] - lo, 0)] = -1.0     # (a promotion's copy is reading these masters)
             k = min(4, H, E - lo)
             hot = np.argpartition(kv, k - 1)[:k]; hot = hot[np.argsort(kv[hot])]
             cold = np.argpartition(-val, k - 1)[:k]; cold = cold[np.argsort(-val[cold])]
@@ -413,8 +440,13 @@ class Follow:
         for layer in sorted(self.moes):
             H = int(self.H[layer]); E = self.acc.shape[1]
             Hc = H + int(self.Wb[layer])                    # (band positions never move this way)
+            fl = self.grow.busy(layer) if self.grow is not None else None
             for _ in range(STORM):
+                if Hc >= E:
+                    break
                 s, c = int(self.rng.integers(0, H)), int(self.rng.integers(Hc, E))
+                if fl is not None and fl[0] <= c < fl[1]:
+                    continue                                # (a promotion's copy is reading this master)
                 if layer not in self.pend or s != self.pend[layer][0]:
                     self._swap(layer, s, c)
         # and band swaps, one in preparation at a time, through the path the promotion uses
@@ -461,7 +493,9 @@ FOLLOW = Follow() if ENABLE else None
 
 
 def install_runner_hook():
-    if FOLLOW is None:
+    from ink2 import grow as _grow
+    from ink2 import pool as _pool
+    if FOLLOW is None and not _grow.ENABLE:
         return
     from vllm.v1.worker.gpu import model_runner as mr
     cls = mr.GPUModelRunner
@@ -474,6 +508,11 @@ def install_runner_hook():
         real = n and not kwargs.get("dummy_run", False) and not any(
             r.startswith("_") for r in scheduler_output.num_scheduled_tokens)
         if real:
-            FOLLOW.tick(n)                                  # exceptions propagate: a broken promotion must stop the server
+            if FOLLOW is not None:
+                FOLLOW.tick(n)                              # exceptions propagate: a broken promotion must stop the server
+            if _grow.ENABLE:                                # the growing hot parts' pager, after this tick's swaps
+                _grow.tick(n)
+                if _pool.POOL is not None:                  # and the KV cache's units that can leave
+                    _pool.POOL.plan(torch.cuda.current_stream())
         return orig(self, scheduler_output, *args, **kwargs)
     cls.execute_model = execute_model

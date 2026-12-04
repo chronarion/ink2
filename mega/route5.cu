@@ -37,6 +37,12 @@
 // megakernel launch at once (it reads nothing of the call before its dependency wait). The rows per position of both
 // parts are counted here (combine2 counts them otherwise).
 //
+// A hot part that can grow (megakernel mode; ink2/grow.py): its tensors hold more experts than the part has at the
+// start (Part.cap of them), and where the part ends is a word in device memory that every call reads (Args.hot_hi):
+// positions below the word are computed from GPU memory, the ones from it on from host memory, where each of them
+// keeps its bytes at the place it always had (the tail's numbering does not move with the word). Whoever moves the
+// word does it in stream order between two calls and only over positions whose bytes are in both places.
+//
 // Mailbox (F_PEER; ink2/peer.py, rtx/peer.cuh): the second GPU runs a persistent kernel that takes each call by itself
 // instead of being launched per call behind an event. A row block then writes its routing weights and ids into one
 // mailbox for all layers (pinned host memory) instead of the layer's slot, in this order: weights; a fence at system
@@ -100,7 +106,8 @@ struct Part                      // one GPU part's outputs and state, as route3 
     float* qrow;                 // [rows] output scale of the gate / up product (NVFP4)
     const float* wamax;          // [hi - lo] weight amax per expert (NVFP4)
     const float* wden;           // [1] outer-scale denominator (NVFP4)
-    int32_t lo, hi, mc, unused;  // positions [lo, hi); tiles in the table
+    int32_t lo, hi, mc, cap;     // positions [lo, hi); tiles in the table; cap: the hot part's tensors hold this many
+                                 // experts and its end is read from Args.hot_hi (megakernel mode; 0: the end is hi)
 };
 
 struct Mega                      // F_MEGA: the megakernel's layout instead of the parts' (mega/megamoe.py Layout)
@@ -142,6 +149,7 @@ struct Args
     Mega m;                      // F_MEGA
     unsigned long long* head;    // F_PEER: the mailbox's head (host memory); idsb / gamb are the mailbox's then
     int32_t layer, pad;          // F_PEER: the layer the head names
+    const int32_t* hot_hi;       // F_MEGA with a.cap > 0: where the hot part ends now (device memory), in [a.hi, a.cap]
 };
 
 // ---- PTX helpers -------------------------------------------------------------------------------------------------------
@@ -579,6 +587,14 @@ __device__ __forceinline__ void token(const Args& a, char* sm)
     };
     // F_MEGA: one row into the megakernel's layout, block scales R128c4 with one 128-row atom per tile of 16 rows
     const bool mega = (a.flags & F_MEGA) != 0;
+    // where the hot part ends and the tail begins in this call (a hot part that can grow: its word, read behind the
+    // dependency wait, so every block of the call sees what the stream wrote before it)
+    int hot_hi = a.a.hi, tail_lo = a.c.lo;
+    if (mega && a.a.cap > 0)
+    {
+        hot_hi = min(max((int) ldcg(a.hot_hi), a.a.hi), a.a.cap);
+        tail_lo = max(a.c.lo, hot_hi);
+    }
     auto store_mega = [&](int row)
     {
         if (act)
@@ -669,7 +685,7 @@ __device__ __forceinline__ void token(const Args& a, char* sm)
             if (lane == r) pos = E - (int) (l & 0xffffu);
         }
         const bool inb = pick && !pad && pos >= a.band_lo && pos < a.band_hi;
-        if (pick && !pad) pi = (pos >= a.a.lo && pos < a.a.hi) ? 0 : (pos >= a.c.lo && pos < a.c.hi) ? 1 : -1;
+        if (pick && !pad) pi = (pos >= a.a.lo && pos < hot_hi) ? 0 : (pos >= tail_lo && pos < a.c.hi) ? 1 : -1;
         if constexpr (F == NVFP4) if (pi >= 0) wam = (pi ? a.c : a.a).wamax[pos - (pi ? a.c : a.a).lo];
         if (pick)
         {
@@ -729,7 +745,7 @@ __device__ __forceinline__ void token(const Args& a, char* sm)
     {
         // thread j: pick j of the call = (row j / 8, slot j % 8); its part: 0 hot, 1 tail, -1 neither
         const int p = t < T * TOPK ? (int32_t) ldcg(a.scratch + OFF_SID + t * 4) : -1;
-        if ((p >= a.a.lo && p < a.a.hi) || (p >= a.c.lo && p < a.c.hi)) atomicOr(mask + p, 1u << (t >> 3));
+        if ((p >= a.a.lo && p < hot_hi) || (p >= tail_lo && p < a.c.hi)) atomicOr(mask + p, 1u << (t >> 3));
     }
     __syncthreads();
     const uint32_t m = mask[t];
@@ -835,7 +851,7 @@ __device__ __forceinline__ void token(const Args& a, char* sm)
     {
         if (first)                                            // once per call: the totals; zero the megakernel's
         {                                                     // counters, the call's tile words and the done word
-            const int nh = pre_t[a.a.hi] - pre_t[a.a.lo], nt = pre_t[a.c.hi] - pre_t[a.c.lo];
+            const int nh = pre_t[hot_hi] - pre_t[a.a.lo], nt = pre_t[a.c.hi] - pre_t[tail_lo];
             if (t == 0)
             {
                 a.m.num_tiles[0] = nh;

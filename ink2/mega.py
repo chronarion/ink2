@@ -142,9 +142,9 @@ class LayerMega:
         self.k = kernel(device, self.nvfp4)
 
         def tensors(part):
-            # (a part with 6-bit scale codes, ink2/sf6.py: the codes, and the amax that goes with them)
-            t = (part.w13_weight.view(torch.uint8), part.mega_scale_tensor("w13"),
-                 part.w2_weight.view(torch.uint8), part.mega_scale_tensor("w2"))
+            # (a part with 6-bit scale codes, ink2/sf6.py: the codes, and the amax that goes with them; a part that
+            # can grow, ink2/grow.py: the tensors over all the experts its memory holds)
+            t = (part.mega_weight("w13"), part.mega_scale_tensor("w13"), part.mega_weight("w2"), part.mega_scale_tensor("w2"))
             return t + (part.mega_scales("w2") if self.nvfp4 else (None, None))
 
         hw = tensors(host) if (host is not None and host.n > 0) else None

@@ -45,7 +45,7 @@ BOX_IDS, BOX_GAM, BOX_EARLY, BOX_ROWS = 128, 128 + 32 * 8 * 4, 128 + 2 * 32 * 8 
 class _Part(ctypes.Structure):
     _fields_ = [(n, ctypes.c_void_p) for n in ("src2dst", "gammas", "rows", "tiles", "qval", "qsca", "qrow", "wamax",
                                                "wden")]
-    _fields_ += [(n, ctypes.c_int32) for n in ("lo", "hi", "mc", "unused")]
+    _fields_ += [(n, ctypes.c_int32) for n in ("lo", "hi", "mc", "cap")]
 
 
 class _Mega(ctypes.Structure):
@@ -60,6 +60,7 @@ class _Args(ctypes.Structure):
     _fields_ += [(n, ctypes.c_int32) for n in ("band_lo", "band_hi", "T", "tile")]
     _fields_ += [("route_scale", ctypes.c_float), ("flags", ctypes.c_int32), ("m", _Mega)]
     _fields_ += [("head", ctypes.c_void_p), ("layer", ctypes.c_int32), ("pad", ctypes.c_int32)]
+    _fields_ += [("hot_hi", ctypes.c_void_p)]
 
 
 def _ok(res):
@@ -185,7 +186,7 @@ def _part(part, routing, quantized, plan):
     lo = int(part.start)
     return _Part(src2dst=_ptr(src2dst), gammas=_ptr(gammas), rows=_ptr(rows), tiles=_ptr(tiles), qval=_ptr(qval),
                  qsca=_ptr(qsca), qrow=_ptr(qrow), wamax=_ptr(amax), wden=_ptr(den), lo=lo, hi=lo + int(part.n),
-                 mc=plan.max_ctas, unused=0)
+                 mc=plan.max_ctas, cap=0)
 
 
 def route5(x, gate, hot, tail, band, is_padding, write_x=True, count=None):
@@ -245,7 +246,9 @@ def route5_mega(x, gate, hot, tail, band, is_padding, lay, write_x=True, count_b
     before the band can start. band: the layer's band, or NoBand. peer: (address of the mailbox as this GPU maps it,
     layer, early) when the band's persistent kernel takes the call (ink2/peer.py): the picks' ids and weights then go
     into the mailbox (rtx/peer.cuh: head, ids, weights) instead of the slot, the ids last and with the call's sequence
-    number; early: each row is also announced as soon as it is in the slot. Returns nothing: everything is in `lay`."""
+    number; early: each row is also announced as soon as it is in the slot. Returns nothing: everything is in `lay`.
+    A hot part that can grow (ink2/grow.py: hot.bound, a word in device memory, and hot.cap experts in its tensors):
+    the kernel reads from the word where the hot part ends in this call; the tail keeps its numbering."""
     tokens, hidden = x.shape
     k = _STATE[x.device]
     assert x.data_ptr() % 16 == 0 and gate.weight.data_ptr() % 16 == 0
@@ -266,10 +269,15 @@ def route5_mega(x, gate, hot, tail, band, is_padding, lay, write_x=True, count_b
     assert peer is None or (done is not None and band.W > 0 and tokens <= BOX_ROWS), "a mailbox call needs the band's done word"
     box = peer[0] if peer is not None else None
 
-    def bounds(part):
+    bound = getattr(hot, "bound", None)
+    if bound is not None:
+        assert band.W == 0 and bound.dtype == torch.int32 and bound.device == x.device and hot.cap >= hot.n, \
+            "a hot part that grows has no RTX band beside it"
+
+    def bounds(part, cap=0):
         amax, den = part.mega_scales("w13")      # (6-bit scale codes, ink2/sf6.py: the amax that goes with them)
         lo = int(part.start)
-        return _Part(wamax=_ptr(amax), wden=_ptr(den), lo=lo, hi=lo + int(part.n), mc=0, unused=0)
+        return _Part(wamax=_ptr(amax), wden=_ptr(den), lo=lo, hi=lo + int(part.n), mc=0, cap=cap)
 
     m = _Mega(qval=lay.values.data_ptr(), qsca=lay.scales.data_ptr(), qrow=_ptr(lay.row_scale),
               gammas=lay.gammas.data_ptr(), row_pick=lay.row_pick.data_ptr(), src2dst=lay.src2dst.data_ptr(),
@@ -278,12 +286,13 @@ def route5_mega(x, gate, hot, tail, band, is_padding, lay, write_x=True, count_b
               tile_words=lay.tile_words.data_ptr(), acc=_ptr(count_parts), done=_ptr(done))
     args = _Args(
         x=x.data_ptr(), w=gate.weight.data_ptr(), bias=gate.bias.data_ptr(), padding=_ptr(is_padding),
-        scratch=k.scratch.data_ptr(), a=bounds(hot), c=bounds(tail),
+        scratch=k.scratch.data_ptr(), a=bounds(hot, int(hot.cap) if bound is not None else 0), c=bounds(tail),
         xb=None if (b4 or band.x_g is None) else band.x_g.data_ptr(),
         idsb=band.ids_g.data_ptr() if box is None else box + BOX_IDS,
         gamb=band.gam_g.data_ptr() if box is None else box + BOX_GAM, qvalb=band.q_g.data_ptr() if b4 else None,
         qscab=band.s_g.data_ptr() if b4 else None, qrowb=band.a_g.data_ptr() if (b4 and hot.nvfp4) else None,
         accb=_ptr(count_band), band_lo=band.H, band_hi=band.H + band.W, T=tokens, tile=16,
-        route_scale=float(gate.route_scale), flags=flags, m=m, head=box, layer=peer[1] if peer is not None else 0, pad=0)
+        route_scale=float(gate.route_scale), flags=flags, m=m, head=box, layer=peer[1] if peer is not None else 0, pad=0,
+        hot_hi=_ptr(bound))
     k.launch(args, hot.nvfp4)
 
