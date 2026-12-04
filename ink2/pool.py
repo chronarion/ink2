@@ -4,71 +4,76 @@ cache and give it back when the cache needs it.
 vLLM's extensible KV cache is one reservation with a segment per layer group; after warm-up every block is backed by
 device memory, in a few large driver allocations. Here the cache is mapped again, once, in UNITS: the smallest number
 of blocks whose bytes are whole 2 MiB granules in every segment (512 blocks: 66 MiB per segment, 594 MiB and 32,768
-tokens in all), one driver allocation per unit and segment. A unit is then one of
+tokens in all), one driver allocation per unit and segment; the blocks behind the last whole unit belong to it. A
+unit is then one of
 
   KV        in vLLM's block pool: its blocks are free, cached or in use
   DRAINING  on its way out: its free blocks are taken out of the pool (cached contents are dropped: the host tier has
             them), blocks still in use follow as they are freed, and nothing new is allocated in it
   OUT       every block is out and every forward issued before that has completed: its memory is released and counts
-            for the hot parts' budget (ink2/grow.py commits expert slots against it); one shared zeroed allocation is
-            mapped over its addresses instead, read-only
+            for the hot parts' budget (ink2/grow.py commits expert slots against it); a zeroed stand-in is mapped
+            over its addresses instead, read-only
   (back)    its own memory mapped again, zeroed in stream order, its blocks appended to the pool's free queue
 
-vLLM hands blocks out oldest-freed first, so after a while every unit has some blocks in use and none would ever be
-free as a whole. Hence the draining state: every unit beyond what the cache needs (below) starts to drain at once, the
-ones with the fewest blocks in use first; new requests then land in the units that stay, and the draining ones leave
-as their requests and holds end. A draining unit whose last blocks are not freed within INK2_GROW_POOL_STUCK seconds
-(a long generation, or a prefix that request after request shares) goes back to the cache and is left alone for five
-times as long, and another unit is chosen. Units that are ready leave together. The lowest unit that is out comes
-back first.
 Nothing is copied when a unit leaves or returns; what moves is which use the bytes are mapped for.
+
+Which units leave. vLLM hands blocks out oldest-freed first, so after a while every unit has some blocks in use and
+none would ever be free as a whole. Hence the draining state: every unit beyond what the cache needs starts to drain
+at once, the ones with the fewest blocks in use first; new requests then land in the units that stay, and the
+draining ones leave as their requests and holds end. What the cache needs, in blocks: the ones in use (running
+requests and holds, also those still in use in draining units: what follows those requests takes blocks from the
+units that stay), the prompts still to be read (of running and waiting requests: that memory is never lent), and
+INK2_GROW_POOL_SPARE units of free blocks; units start to drain only for what the pool has had free beyond that for
+INK2_GROW_POOL_AFTER seconds. A draining unit whose last blocks are not freed within INK2_GROW_POOL_STUCK seconds (a
+long generation, or a prefix that request after request shares) goes back to the cache and is left alone for five
+times as long. Units that are ready leave together, up to four per departure; a departure waits for the step on the
+GPU once, so none happens beside a prompt chunk (behind a chunk that wait costs the prompt the next chunk's
+preparation, behind a decode step a few milliseconds). The lowest unit that is out comes back first.
 
 Why a unit that is out still reads as zeros: kernels read blocks that no request owns. vLLM's forward tables keep,
 past a request's last block, the block ids an earlier and longer request left in that row, and an attention kernel
 can load such a block's first bytes (masked: its values never count). With the whole cache mapped that read is
 harmless; with a unit's memory gone it faulted (12-03, arms s-pool and s-pool-dbg1: Xid 31, a kernel's read at the
-first byte of a block of the unit that had left a moment before). So a unit that is out is never left unmapped: the
+first byte of a block of the unit that had left a moment before). So a unit that is out is never left unmapped: a
 stand-in (one zeroed allocation per size of range, mapped at every such range) reads as zeros, and a write there
 faults. A stand-in is always mapped whole: the driver maps an allocation only in full (error 801 for a part of one,
-whatever was mapped before), so the last unit, which carries the blocks behind the whole units and is larger, has a
-stand-in of its own size. A range changes hands only while the forward's stream
-is idle: between the two driver calls nothing is mapped there. A stand-in exists only while a range of its size is
-out, and the stand-ins' bytes and the pager's scratch come out of what the hot parts may commit, so the GPU never has
-less free memory than without the pool.
+whatever was mapped before), so the last unit, which is larger, has a stand-in of its own size. A range changes hands
+only while the forward's stream is idle: between the two driver calls nothing is mapped there. A stand-in exists
+only while a range of its size is out, and the stand-ins' bytes and the pager's scratch come out of what the hot
+parts may commit, so the GPU never has less free memory than without the pool.
 
 Conversations that have just ended keep their blocks for INK2_GROW_POOL_HOLD seconds (30): four returns in five follow
 a tool call within seconds (the agent benchmark's plans), and a unit that holds such blocks does not leave. When the
 pool is short the order is: units that were about to leave stay, units that are out come back, and only then held
 blocks are let go.
 
-Giving memory back is driven by the allocation itself: when vLLM cannot allocate blocks for a request while units
-are out, take_back() runs inside that call (the scheduler and the model runner are one thread): the pager lowers
-expert bounds, waits for the forwards that could still read those slots, releases their memory, maps units, zeroes
-them, returns their blocks, and the allocation is tried again. A request therefore never waits a step longer for
-blocks than it does today, and a running request is never preempted for blocks that the hot parts hold. A request
-that is about to get its first blocks takes back what its whole prompt needs before its first chunk (admit()),
-counted by vLLM's own block count: blocks per token differ with a request's length (KV groups of 4- and 64-token
-blocks, some keeping a window only), so the failing allocation is the fallback, not the rule.
-What the cache needs, in blocks: the ones in use (running requests and holds), the prompts still to be read (of
-running and waiting requests: that memory is never lent), and INK2_GROW_POOL_SPARE units of free blocks. Units start
-to drain only for what the pool has had free beyond that for INK2_GROW_POOL_AFTER seconds; the blocks still in use in
-draining units count as needed (their requests' successors will take blocks from the units that stay). A take-back
-waits for the step on the GPU and leaves the next step's preparation without a step to hide behind, so a prompt that
-runs out of blocks takes back at once what the rest of it and the other prompts still to be read need (12-03, arm
-s-pool-fix1: a 1M-token prompt took back a unit per chunk, and every one of those waits left a chunk's preparation
-without a step to hide behind).
+How memory comes back. A request that is about to get its first blocks takes back, before its first chunk, what its
+whole prompt needs beyond the free blocks (admit()), and with it what the other waiting prompts need after their
+prefix hits: the GPU is idle then or inside a decode step. The count is vLLM's own (blocks per token differ with a
+request's length: KV groups of 4- and 64-token blocks, some keeping a window only). The fallback is the allocation
+itself: when vLLM cannot allocate blocks for a request while units are out, take_back() runs inside that call (the
+scheduler and the model runner are one thread) and the allocation is tried again, so a request never waits a step
+longer for blocks than without the pool, and a running request is never preempted for blocks that the hot parts
+hold. A take-back: units that were draining stay (no wait); for units that are out the pager lowers expert bounds,
+waits for the forwards that could still read those slots, releases their memory, then the units are mapped, zeroed
+and their blocks returned. That wait is for the step on the GPU, and the next step's preparation then has no step to
+hide behind: in the middle of a prompt that is about 100 ms (12-03, arm s-pool-fix1: a 1M-token prompt that took a
+unit back per chunk read 15% slower; 12-04, arm g-prof-pool-gb: a new 64K prompt 128 ms later for one such wait),
+which is why the memory comes back in front of the prompt.
 
   INK2_GROW_POOL          1: on
   INK2_GROW_POOL_KEEP     units the KV cache always keeps (2: the null block's unit and one more)
-  INK2_GROW_POOL_SPARE    free units the pool must have beyond the one that leaves (2)
+  INK2_GROW_POOL_SPARE    free units the pool keeps beyond the ones that leave (2)
   INK2_GROW_POOL_AFTER    seconds the pool must have had them (1.0)
   INK2_GROW_POOL_MAX      most units out (default: all but KEEP)
   INK2_GROW_POOL_HOLD     seconds a finished request's blocks stay pinned (30; 0: not at all)
   INK2_GROW_POOL_DRAINS   units that may be draining at once (64)
   INK2_GROW_POOL_STUCK    seconds a unit may drain before it is given back to the cache (120)
-  INK2_GROW_POOL_LEAVE    seconds between two departures (0.5): units that are ready leave together, up to four
-                          at a time (each departure waits for the step on the GPU once, and its driver calls, about
-                          2 ms per unit, run with the GPU idle)
+  INK2_GROW_POOL_LEAVE    seconds between two departures (0.5; a departure's driver calls, about 2 ms per unit, run
+                          with the GPU idle)
+  INK2_GROW_POOL_SLOW_MS  an allocation that waited this long for memory is written to the log (20)
+  INK2_GROW_POOL_TRACE    (development) address ranges, every unit and slot range that moves, vLLM's block count per
+                          request length, every take-back in front of a prompt, what requests hold when they end
   INK2_GROW_POOL_STORM    (test) every that many forwards a random number of units is taken back
 """
 import os
