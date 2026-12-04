@@ -128,6 +128,7 @@ class Pool:
         self.rng = None
         self.ticks = 0
         self.sched = None           # vLLM's scheduler (its running and waiting requests)
+        self.exact = None           # False once vLLM's own block count could not be asked
         self.blocks_per_token = 0.0  # blocks a long prompt takes per token, over all KV groups
 
     # ---- start: the KV cache mapped in units
@@ -183,22 +184,103 @@ class Pool:
             self.pool = scheduler.kv_cache_manager.block_pool
             assert len(self.pool.blocks) >= len(self.state) * self.unit
             self.sched = scheduler
+            if TRACE:                               # what a request of n tokens takes, by vLLM's count for an admission
+                try:
+                    mgr, sizes = scheduler.kv_cache_manager, (64, 256, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
+                                                              131072, 262144, 524288, 1000000)
+                    probe = lambda n: mgr.coordinator.get_num_blocks_to_allocate(
+                        request_id="ink2-pool-probe", num_tokens=n, new_computed_blocks=mgr.empty_kv_cache_blocks.blocks,
+                        num_encoder_tokens=0, total_computed_tokens=0, num_local_computed_tokens=0,
+                        num_tokens_main_model=n, apply_admission_cap=True, prefill_end=n)
+                    _LOG("trace: blocks a request of n tokens takes: " + ", ".join(f"{n}: {probe(n)}" for n in sizes))
+                except Exception as e:  # noqa: BLE001
+                    _LOG(f"trace: vLLM's block count cannot be asked ({e!r})")
             # vLLM's KV size in tokens is the blocks over what a full-length request takes in all groups
             cfg = getattr(getattr(scheduler, "vllm_config", None), "cache_config", None)
             kvt = getattr(cfg, "kv_cache_size_tokens", None) or 0
             self.blocks_per_token = len(self.pool.blocks) / kvt if kvt else 0.0
 
-    def prompt_need(self):
-        """blocks that the prompts still to be read will take (running and waiting requests; a waiting request's
-        whole prompt, as its cache hits are not known before it is scheduled)"""
-        s, bpt = self.sched, self.blocks_per_token
-        if s is None or not bpt:
+    def rest_blocks(self, mgr, r, new_computed=None, local=None, total=None):
+        """blocks the whole of request r still needs beyond the ones it has, by vLLM's own count for an admission
+        (the KV groups differ in block size and in what they keep, so tokens alone do not say); None when the
+        manager cannot be asked (said once: the estimate by tokens is used then)"""
+        if self.exact is False:
+            return None
+        try:
+            full = min(r.num_tokens, mgr.max_model_len)
+            done = r.num_computed_tokens if local is None else local
+            return mgr.coordinator.get_num_blocks_to_allocate(
+                request_id=r.request_id, num_tokens=full,
+                new_computed_blocks=mgr.empty_kv_cache_blocks.blocks if new_computed is None else new_computed,
+                num_encoder_tokens=0, total_computed_tokens=done if total is None else total,
+                num_local_computed_tokens=done, num_tokens_main_model=full, apply_admission_cap=True,
+                prefill_end=max(r.num_prompt_tokens, r.num_tokens - 1))
+        except Exception as e:  # noqa: BLE001
+            self.exact = False
+            _LOG(f"vLLM's block count cannot be asked ({e!r}): prompts are sized by their tokens")
+            return None
+
+    def prompt_need(self, but=None):
+        """blocks that the prompts still to be read will take (running and waiting requests, without `but`; a
+        waiting request's whole prompt, as its cache hits are not known before it is scheduled)"""
+        s = self.sched
+        if s is None:
             return 0
-        rest = 0
+        mgr = getattr(s, "kv_cache_manager", None)
+        need = rest = 0
         for queue in (s.running, s.waiting):
             for r in queue:
-                rest += max(0, r.num_prompt_tokens - r.num_computed_tokens)
-        return int(rest * bpt)
+                left = r.num_prompt_tokens - r.num_computed_tokens
+                if left <= 0 or r is but:
+                    continue
+                n = self.rest_blocks(mgr, r) if mgr is not None else None
+                if n is None:
+                    rest += left
+                else:
+                    need += n
+        return need + int(rest * self.blocks_per_token)
+
+    def short_now(self, mgr, request, args, kwargs):
+        """(blocks this very allocation is short, blocks the request's whole sequence still needs), by the two
+        checks vLLM's allocate_slots makes; None when they cannot be asked"""
+        if self.exact is False:
+            return None
+        try:
+            a = dict(zip(("num_new_tokens", "num_new_computed_tokens", "new_computed_blocks", "num_lookahead_tokens",
+                          "num_external_computed_tokens"), args))
+            a.update(kwargs)
+            ncb = a.get("new_computed_blocks")
+            lst = mgr.empty_kv_cache_blocks.blocks if ncb is None else ncb.blocks
+            ext = a.get("num_external_computed_tokens") or 0
+            hit = a.get("num_new_computed_tokens") or 0
+            if ncb is not None and getattr(mgr, "retained_hit_group_ids", None):
+                groups = list(lst)
+                for g in mgr.retained_hit_group_ids:
+                    groups[g] = groups[g][:-(-(hit + ext) // mgr.coordinator.single_type_managers[g].block_size)]
+                lst = tuple(groups)
+            local = request.num_computed_tokens + hit
+            total = min(local + ext, mgr.max_model_len)
+            from vllm.v1.request import RequestStatus
+            wm = mgr.watermark_blocks if (a.get("has_scheduled_reqs", True) and request.status in (
+                RequestStatus.WAITING, RequestStatus.PREEMPTED)) else 0
+            whole = self.rest_blocks(mgr, request, lst, local, total)
+            if whole is None:
+                return None
+            main = total + a["num_new_tokens"]
+            step = mgr.coordinator.get_num_blocks_to_allocate(
+                request_id=request.request_id, num_tokens=min(main + (a.get("num_lookahead_tokens") or 0), mgr.max_model_len),
+                new_computed_blocks=lst, num_encoder_tokens=a.get("num_encoder_tokens") or 0,
+                total_computed_tokens=local + ext, num_local_computed_tokens=local, num_tokens_main_model=main,
+                prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1))
+            free = mgr.block_pool.get_num_free_blocks()
+            short = step + wm + (a.get("reserved_blocks") or 0) - free
+            if a.get("full_sequence_must_fit"):
+                short = max(short, whole + wm - free)
+            return short, whole
+        except Exception as e:  # noqa: BLE001
+            self.exact = False
+            _LOG(f"vLLM's block count cannot be asked ({e!r}): take-backs are sized by tokens")
+            return None
 
     @property
     def active(self):
@@ -705,13 +787,20 @@ def patch_kv_manager(module):
         main = grow.main_stream()
         need, rounds, got, t0 = POOL.unit, 0, 0, time.perf_counter()
         s0 = grow._S.get("sync_s", 0.0)
-        # a prompt that is being read takes back what the rest of it needs at once (each round waits for the step on
-        # the GPU): its tokens not yet computed, less the ones a local prefix hit brings now; and with it what the
-        # other prompts still to be read need (a burst of prompts then waits for the GPU once, not once per prompt)
+        # how much comes back at once (each round waits for the step on the GPU): what this allocation is short by
+        # vLLM's own count; for a prompt that is being read what the rest of it needs (its tokens not yet computed,
+        # less the ones a prefix hit brings now), and with it what the other prompts still to be read need (a burst
+        # of prompts then waits for the GPU once, not once per prompt)
         hit = kwargs.get("num_new_computed_tokens", args[1] if len(args) > 1 else 0) or 0
         rest = max(0, request.num_prompt_tokens - request.num_computed_tokens - hit)
-        if rest and POOL.blocks_per_token:
-            bpt, free = POOL.blocks_per_token, self.block_pool.get_num_free_blocks()
+        free = self.block_pool.get_num_free_blocks()
+        exact = POOL.short_now(self, request, args, kwargs)
+        if exact is not None:
+            need = max(1, exact[0])
+            if rest:
+                need = max(need, exact[1] + POOL.prompt_need(request) + 1 - free)
+        elif rest and POOL.blocks_per_token:
+            bpt = POOL.blocks_per_token
             need = max(need, int(rest * bpt) + 1 - free, POOL.prompt_need() - int(hit * bpt) + 1 - free)
         # (held blocks yield too, after the units: also when no unit is out)
         while out is None and main is not None and (POOL.out or DRAINING in POOL.state or POOL.holds):
