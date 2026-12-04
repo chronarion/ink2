@@ -90,6 +90,29 @@ if os.environ.get("INK2_KV_HOST") == "1":
     # share that much text. Nothing here changes which blocks are stored, loaded or computed.
     _KV_REFRESH_S = float(os.environ.get("INK2_KV_HOST_REFRESH_S", "60"))
     _KV_REFRESH_BACK = 128
+    _KV_SCAN_LOADED = os.environ.get("INK2_KV_HOST_SCAN_LOADED", "1") == "1"    # (0: the scan as the image runs it)
+    # INK2_KV_HOST_TRACE=1 (development): calls of the connector's scheduler side and of the load's bookkeeping that
+    # take more than INK2_KV_HOST_TRACE_MS (2) are written to the server's log with their time
+    _KV_TRACE = os.environ.get("INK2_KV_HOST_TRACE", "0") == "1"
+    _KV_TRACE_MS = float(os.environ.get("INK2_KV_HOST_TRACE_MS", "2"))
+    _PAGEIN_TAG = "ink2-pagein-"
+    _PAGEIN_DONE = []           # engine process: page-in requests that have nothing left to do
+
+    def _timed(fn, name):
+        import functools
+        import time
+
+        @functools.wraps(fn)
+        def call(self, *args, **kwargs):
+            t0 = time.perf_counter()
+            try:
+                return fn(self, *args, **kwargs)
+            finally:
+                dt = (time.perf_counter() - t0) * 1e3
+                if dt >= _KV_TRACE_MS:
+                    rid = next((getattr(a, "request_id", None) for a in args if hasattr(a, "request_id")), None)
+                    sys.stderr.write(f"INK2_KVH {name} {dt:.1f} ms" + (f" {rid}" if rid else "") + "\n")
+        return call
 
     def _kv_host_refresh(module):
         import time
@@ -98,6 +121,8 @@ if os.environ.get("INK2_KV_HOST") == "1":
 
         def update_state_after_alloc(self, request, blocks, num_external_tokens):
             n = self._pending_local_hits.get(request.request_id)
+            if num_external_tokens and _KV_SCAN_LOADED:
+                return _loaded(self, request, blocks, num_external_tokens, n)
             if n and _KV_REFRESH_S > 0:
                 seen = self.__dict__.setdefault("_ink2_refreshed", {})
                 hashes = request.block_hashes
@@ -132,9 +157,102 @@ if os.environ.get("INK2_KV_HOST") == "1":
                         state.num_stored_blocks[g] = n // self.group_block_sizes[g]
                 return None
             return update(self, request, blocks, num_external_tokens)
+
+        # A request whose prefix was just LOADED from the host store (a conversation that had left GPU memory): its
+        # store scan would also start at block 0 and classify every loaded block, in every group, as stored already
+        # (measured 12-03: the scan is most of what a 256K-token return adds behind 8 decoding requests, +170 to
+        # +355 ms where the copy itself takes 13 ms of link time). What was loaded from the store is in the store: the
+        # scan starts behind it. A GPU prefix in front of the loaded part keeps the rule above (it is scanned again
+        # unless its conversation was walked within the period).
+        def _loaded(self, request, blocks, num_external_tokens, n):
+            pending = self._pending_cpu_hits.get(request.request_id)
+            local = pending[2] if pending is not None else 0
+            update(self, request, blocks, num_external_tokens)
+            state = getattr(self, "_reqs_to_store", {}).get(request.request_id)
+            if state is None or pending is None or any(state.num_stored_blocks):
+                return None
+            seen = self.__dict__.setdefault("_ink2_refreshed", {})
+            hashes = request.block_hashes
+            now = time.monotonic()
+            if local:
+                last = min(len(hashes), local // self.hash_block_size) - 1
+                back = max(_KV_REFRESH_BACK, 8192 // max(1, self.hash_block_size))
+                if not any(now - seen.get(hashes[i], -1e18) < _KV_REFRESH_S for i in range(last, max(-1, last - back), -1)):
+                    return None
+            for g in self.prefix_cacheable_group_ids:
+                state.num_stored_blocks[g] = (local + num_external_tokens) // self.group_block_sizes[g]
+            # (the load made these copies the most recently used ones: the conversation's next turn need not walk them)
+            last = min(len(hashes), (local + num_external_tokens) // self.hash_block_size) - 1
+            if last >= 0:
+                seen[hashes[last]] = now
+            return None
         cls.update_state_after_alloc = update_state_after_alloc
 
+        # A page-in request (below) that has nothing to load ends at the lookup: the scheduler skips a request whose
+        # connector answers None, and schedule() then finishes it.
+        lookup = cls.get_num_new_matched_tokens
+
+        def get_num_new_matched_tokens(self, request, num_computed_tokens):
+            out = lookup(self, request, num_computed_tokens)
+            if _PAGEIN_TAG in request.request_id and not (out[0] and out[1]):
+                _PAGEIN_DONE.append(request.request_id)
+                return None, False
+            return out
+        cls.get_num_new_matched_tokens = get_num_new_matched_tokens
+        if _KV_TRACE:
+            for name in ("get_num_new_matched_tokens", "update_state_after_alloc", "build_connector_meta",
+                         "update_connector_output", "request_finished_all_groups"):
+                setattr(cls, name, _timed(getattr(cls, name), "connector." + name))
+
     _after_import("vllm.v1.simple_kv_offload.manager", _kv_host_refresh)
+
+    # Page-in at arrival (INK2_KV_HOST_PAGEIN=1, the default with the tier). A conversation that left GPU memory comes
+    # back as a copy from the host store, but the copy starts when the scheduler first sees the request, after the
+    # API server has rendered and tokenized the prompt (1.4 ms per 1,000 tokens: 90 ms at 64K, 390 ms at 256K), and
+    # its bookkeeping then runs in front of the request's first step. Here the API server remembers the token ids of
+    # each conversation's last prompt (by a hash of its messages); when a request arrives that continues one, and
+    # enough other traffic has passed that its blocks may have left GPU memory, it sends those ids to the engine at
+    # once as a page-in request, before it renders the new prompt. In the engine a page-in request takes the normal
+    # path of a request up to its load and no further: with nothing to load it ends at the lookup, otherwise when its
+    # blocks have arrived and are in the prefix cache, where the real request finds them. It never runs a forward. (If
+    # the scheduler should schedule one after all, it is an ordinary request for one token.)
+    _PAGEIN = os.environ.get("INK2_KV_HOST_PAGEIN", "1") == "1"
+
+    def _pagein_scheduler(module):
+        from vllm.v1.request import RequestStatus
+        cls = module.Scheduler
+        blocked, schedule = cls._handle_blocked_waiting_request, cls.schedule
+
+        def _handle_blocked_waiting_request(self, request):
+            remote = request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+            ok = blocked(self, request)
+            if ok and remote and _PAGEIN_TAG in request.request_id:
+                _PAGEIN_DONE.append(request.request_id)     # its blocks are loaded and cached: that was its work
+                return False
+            return ok
+
+        def schedule_(self, *args, **kwargs):
+            out = schedule(self, *args, **kwargs)
+            if _PAGEIN_DONE:
+                ids = list(_PAGEIN_DONE)
+                del _PAGEIN_DONE[:]
+                self.finish_requests(ids, RequestStatus.FINISHED_ABORTED)
+            return out
+        cls._handle_blocked_waiting_request, cls.schedule = _handle_blocked_waiting_request, schedule_
+        if _KV_TRACE:
+            cls._update_waiting_for_remote_kv = _timed(cls._update_waiting_for_remote_kv, "scheduler.load_finished")
+
+    _after_import("vllm.v1.core.sched.scheduler", _pagein_scheduler)
+
+    if _PAGEIN:
+        def _pagein_api(name):
+            def patch(module):
+                from ink2 import pagein
+                getattr(pagein, name)(module)
+            return patch
+        _after_import("vllm.entrypoints.openai.chat_completion.serving", _pagein_api("patch_chat"))
+        _after_import("vllm.entrypoints.openai.completion.serving", _pagein_api("patch_completion"))
+
 
 # INK2_TOKPAR=1: long chat messages turned into tokens in pieces on several cores, the same ids (ink2/tokpar.py; the API
 # server's renderer, patched when it is imported)
