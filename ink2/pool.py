@@ -29,9 +29,9 @@ can load such a block's first bytes (masked: its values never count). With the w
 harmless; with a unit's memory gone it faulted (12-03, arms s-pool and s-pool-dbg1: Xid 31, a kernel's read at the
 first byte of a block of the unit that had left a moment before). So a unit that is out is never left unmapped: the
 stand-in (one zeroed allocation per size of range, mapped at every such range) reads as zeros, and a write there
-faults. A stand-in is always mapped whole: the driver refuses a part of an allocation as its first mapping (12-03, arm
-g-prof-pool-gb: error 801 when the first unit out was not the last, larger one), so the last unit, which carries the
-blocks behind the whole units, has a stand-in of its own size. A range changes hands only while the forward's stream
+faults. A stand-in is always mapped whole: the driver maps an allocation only in full (error 801 for a part of one,
+whatever was mapped before), so the last unit, which carries the blocks behind the whole units and is larger, has a
+stand-in of its own size. A range changes hands only while the forward's stream
 is idle: between the two driver calls nothing is mapped there. A stand-in exists only while a range of its size is
 out, and the stand-ins' bytes and the pager's scratch come out of what the hot parts may commit, so the GPU never has
 less free memory than without the pool.
