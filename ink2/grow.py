@@ -124,7 +124,7 @@ def _words(device):
 
 
 def _scratch(like, n):
-    """scale bytes of up to CHUNK experts, kept (nothing is allocated when a copy is issued)"""
+    """scale bytes of up to CHUNK experts, kept (nothing is allocated when a copy is issued, but the first with the pool)"""
     key = (like.dtype, tuple(like.shape[1:]), like.device)
     t = _S["scratch"].get(key)
     if t is None:
@@ -149,9 +149,10 @@ class LayerGrow:
         self.backed = self.S if not hot.tails else self.H   # slots [0, backed) have device memory
         self.leaving = None                         # event behind the word that left slots [bound, backed) unread
         hot.bound = self.word
-        for name in ("w13", "w2"):                  # the scratch of the coded scales, now
-            if hot.sf6[name]:
-                _scratch(getattr(hot, f"{name}_weight_scale"), 1)
+        if not _pool_enabled():                     # the scratch of the coded scales, now (with the pool: at the first
+            for name in ("w13", "w2"):              # copy, from the bytes the KV cache has lent)
+                if hot.sf6[name]:
+                    _scratch(getattr(hot, f"{name}_weight_scale"), 1)
 
     def need(self, hi):
         """bytes of device memory a commit up to slot hi would map"""
@@ -472,6 +473,7 @@ def _order():
         if _S.get("order") is not None:
             _S["retarget"] = True                   # (the order changed under a budget: its targets are set again)
         _S["order"], _S["order_armed"] = order, armed
+        _S["order_bytes"] = sum(n for _, _, n in order) * 1.02
     return _S["order"]
 
 
@@ -489,20 +491,15 @@ def set_budget(budget):
         taken += 1
     for l, g in ls.items():
         g.target = tgt[l]
-    _S["taken"], _S["budget"], _S["used"] = taken, budget, used
+    _S["taken"], _S["budget"] = taken, budget
     _S["dirty"] = True
 
 
-def wants(budget, unit):
-    """whether another `unit` bytes of budget would let a further step in"""
-    order = _order()
-    taken = _S.get("taken", 0)
-    if taken >= len(order):
-        return False
-    used = _S.get("used")
-    if used is None:
-        used = sum(n for _, _, n in order[:taken]) * 1.02
-    return used + order[taken][2] * 1.02 > budget
+def wants_units(budget, unit):
+    """how many more units of `unit` bytes the steps that do not fit `budget` could use"""
+    _order()
+    short = _S["order_bytes"] - budget
+    return int(-(-short // unit)) if short > 0 else 0
 
 
 def shrink_to(budget, main):
@@ -536,9 +533,10 @@ def shrink_to(budget, main):
     while _S["bytes"] > budget and _S.get("taken", 0) > 0:      # (the estimate was short: one more step goes)
         order = _order()
         _S["taken"] -= 1
-        _S["used"] = None                           # (wants() sums the steps again)
         l, hi, _ = order[_S["taken"]]
         g = ls[l]
         g.target = max(g.H, min(g.target, hi - CHUNK if hi - CHUNK >= g.H else g.H))
         lower()
+    if budget <= 0 and _S["bytes"] == 0:            # (everything went back: so does the scratch; no copy is in flight)
+        _S["scratch"].clear()
     return _S["bytes"] <= budget

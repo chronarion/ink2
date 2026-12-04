@@ -178,6 +178,9 @@ MAXLEN=${MAXLEN:-1048576}
 KV_HOST_GB=${KV_HOST_GB:-0}
 case "$KV_HOST_GB" in ''|*[!0-9]*) echo "KV_HOST_GB is a whole number of GiB (0: off)"; exit 2 ;; esac
 if [ "$KV_HOST_GB" != 0 ]; then export INK2_KV_HOST=1; fi
+if [ "${INK2_GROW_POOL:-0}" = 1 ] && [ "$KV_HOST_GB" = 0 ]; then
+  echo "INK2_GROW_POOL=1 needs KV_HOST_GB: a unit of the KV cache that is lent drops the conversations cached in it, and only the host tier brings them back without reading them again"; exit 2
+fi
 # prompt tokens per step: a prompt is read in chunks of this many tokens. 16,384 with a 3 GB staging buffer reads
 # prompts 40-55% faster than 8,192 with 1.5 GB (12-01: standard 12.6K -> 17.7-18.5K tokens per second, fast 14.5K ->
 # 21.4-22.0K) and takes about 7.5 GiB more (buffers 5 GiB, and one full-length request needs 2.5 GiB more KV cache);

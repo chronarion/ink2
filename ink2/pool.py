@@ -14,9 +14,14 @@ tokens in all), one driver allocation per unit and segment. A unit is then one o
             mapped over its addresses instead, read-only
   (back)    its own memory mapped again, zeroed in stream order, its blocks appended to the pool's free queue
 
-The unit that leaves is the highest one whose blocks are all free at that moment; if none is, the highest unit
-drains. The lowest unit that is out comes back first. Nothing is copied when a unit leaves or returns; what moves is
-which use the bytes are mapped for.
+vLLM hands blocks out oldest-freed first, so after a while every unit has some blocks in use and none would ever be
+free as a whole. Hence the draining state: every unit beyond what the cache needs (below) starts to drain at once, the
+ones with the fewest blocks in use first; new requests then land in the units that stay, and the draining ones leave
+as their requests and holds end. A draining unit whose last blocks are not freed within INK2_GROW_POOL_STUCK seconds
+(a long generation, or a prefix that request after request shares) goes back to the cache and is left alone for five
+times as long, and another unit is chosen. Units that are ready leave together. The lowest unit that is out comes
+back first.
+Nothing is copied when a unit leaves or returns; what moves is which use the bytes are mapped for.
 
 Why a unit that is out still reads as zeros: kernels read blocks that no request owns. vLLM's forward tables keep,
 past a request's last block, the block ids an earlier and longer request left in that row, and an attention kernel
@@ -25,7 +30,8 @@ harmless; with a unit's memory gone it faulted (12-03, arms s-pool and s-pool-db
 first byte of a block of the unit that had left a moment before). So a unit that is out is never left unmapped: the
 stand-in (one allocation of a unit's per-segment size, mapped at every such range) reads as zeros, and a write there
 faults. Its range changes hands only while the forward's stream is idle: between the two driver calls nothing is
-mapped there.
+mapped there. The stand-in exists only while units are out, and its bytes and the pager's scratch come out of what
+the hot parts may commit (RESERVE), so the GPU never has less free memory than without the pool.
 
 Conversations that have just ended keep their blocks for INK2_GROW_POOL_HOLD seconds (30): four returns in five follow
 a tool call within seconds (the agent benchmark's plans), and a unit that holds such blocks does not leave. When the
@@ -37,12 +43,13 @@ are out, take_back() runs inside that call (the scheduler and the model runner a
 expert bounds, waits for the forwards that could still read those slots, releases their memory, maps units, zeroes
 them, returns their blocks, and the allocation is tried again. A request therefore never waits a step longer for
 blocks than it does today, and a running request is never preempted for blocks that the hot parts hold.
-Lending is slow on purpose: a unit starts to drain only after the pool has had INK2_GROW_POOL_SPARE units of free
-blocks beyond it for INK2_GROW_POOL_AFTER seconds, not counting the blocks that the prompts still to be read (of
-running and waiting requests) will need: that memory is never lent. A take-back waits for the step on the GPU and
-leaves the next step's preparation without a step to hide behind, so a prompt that runs out of blocks takes back what
-the rest of it needs at once (12-03, arm s-pool-fix1: a 1M-token prompt that took back a unit per chunk read 15% slower
-than 1.8).
+What the cache needs, in blocks: the ones in use (running requests and holds), the prompts still to be read (of
+running and waiting requests: that memory is never lent), and INK2_GROW_POOL_SPARE units of free blocks. Units start
+to drain only for what the pool has had free beyond that for INK2_GROW_POOL_AFTER seconds; the blocks still in use in
+draining units count as needed (their requests' successors will take blocks from the units that stay). A take-back
+waits for the step on the GPU and leaves the next step's preparation without a step to hide behind, so a prompt that
+runs out of blocks takes back what the rest of it needs at once (12-03, arm s-pool-fix1: a 1M-token prompt that took
+back a unit per chunk read 15% slower than 1.8).
 
   INK2_GROW_POOL          1: on
   INK2_GROW_POOL_KEEP     units the KV cache always keeps (2: the null block's unit and one more)
@@ -50,8 +57,11 @@ than 1.8).
   INK2_GROW_POOL_AFTER    seconds the pool must have had them (1.0)
   INK2_GROW_POOL_MAX      most units out (default: all but KEEP)
   INK2_GROW_POOL_HOLD     seconds a finished request's blocks stay pinned (30; 0: not at all)
-  INK2_GROW_POOL_DRAINS   units that may be draining at once (2: a unit that waits for blocks in use does not stop
-                          the lending)
+  INK2_GROW_POOL_DRAINS   units that may be draining at once (64)
+  INK2_GROW_POOL_STUCK    seconds a unit may drain before it is given back to the cache (120)
+  INK2_GROW_POOL_LEAVE    seconds between two departures (0.5): units that are ready leave together, up to four
+                          at a time (each departure waits for the step on the GPU once, and its driver calls, about
+                          2 ms per unit, run with the GPU idle)
   INK2_GROW_POOL_STORM    (test) every that many forwards a random number of units is taken back
 """
 import os
@@ -68,7 +78,11 @@ AFTER = float(_E("INK2_GROW_POOL_AFTER", "1.0"))
 MAX_OUT = int(_E("INK2_GROW_POOL_MAX", "0"))
 HOLD_S = float(_E("INK2_GROW_POOL_HOLD", "30"))
 STORM = int(_E("INK2_GROW_POOL_STORM", "0"))
-DRAINS = int(_E("INK2_GROW_POOL_DRAINS", "2"))
+DRAINS = int(_E("INK2_GROW_POOL_DRAINS", "64"))
+LEAVE_S = float(_E("INK2_GROW_POOL_LEAVE", "0.5"))
+STUCK_S = float(_E("INK2_GROW_POOL_STUCK", "120"))
+BATCH = 4                       # units that start to drain per forward, and that leave per departure
+RESERVE = 64 << 20              # of the lent bytes, not for expert slots: the pager's scratch (ink2/grow.py)
 SLOW_MS = float(_E("INK2_GROW_POOL_SLOW_MS", "20"))    # an allocation that waited this long for memory is logged
 TRACE = _E("INK2_GROW_POOL_TRACE", "0") == "1"           # (development) addresses, and every unit that leaves or returns
 _LOG = lambda m: sys.stderr.write(f"INK2_POOL {m}\n")
@@ -85,7 +99,8 @@ class Pool:
         self.state = []             # per unit
         self.maps = []              # per unit: [(handle, offset, size)], one per segment, while it is the cache's
         self.ranges = []            # per unit: [(start, end)] byte ranges, one per segment
-        self.stand = None           # (handle, size): the zeroed allocation mapped over units that are out
+        self.stand = None           # (handle, size): the zeroed allocation mapped over units that are out, while any is
+        self.stand_size = 0
         self.stood = []             # per unit: [(offset, size)] where the stand-in is mapped
         self.bytes_out = 0          # device memory released now
         self.holds = None           # deque of (expiry, blocks): finished requests' blocks, pinned for a while
@@ -93,10 +108,17 @@ class Pool:
         self.owned = []             # per unit: blocks out of the pool
         self.event = {}             # unit -> event behind the forwards that could still read it
         self.out = 0                # units whose memory is unmapped
-        self.rich_since = None
-        self.quiet_until = 0.0      # no unit leaves before this time (an allocation has just had to wait)
+        self.rich_since = None      # since when the pool has had units to spare, and the fewest it had since then
+        self.rich_n = 0
+        self.todo = []              # units that are to start draining, a few per forward: (blocks in use then, -unit)
+        self.since = {}             # unit -> when it started to drain
+        self.avoid = {}             # unit -> not chosen again before this time (it did not drain in STUCK_S seconds)
+        self.left_at = 0.0          # when units last left
+        self.said_at = 0.0
+        self.quiet_until = 0.0      # no unit starts to drain before this time (an allocation has just had to wait)
         self.full = None
-        self.stats = dict(lent=0, back=0, take_back=0, take_back_ms=0.0, worst_ms=0.0, waited=0, drains=0)
+        self.stats = dict(lent=0, back=0, take_back=0, take_back_ms=0.0, worst_ms=0.0, waited=0, drains=0, dropped=0,
+                          undrained=0)
         self.waits = []             # (ms in all, ms of it not waiting for the GPU's own work) per allocation that had to
                                     # take memory back (all its rounds), the last 4096
         self.rng = None
@@ -133,7 +155,7 @@ class Pool:
                 maps[u].append(self._commit(buf, a, b))
                 ranges[u].append((a, b))
         self.ranges = ranges
-        self.stand = self._zero_handle(buf, max(b - a for r in ranges for a, b in r))
+        self.stand_size = max(b - a for r in ranges for a, b in r)
         self.stood = [[] for _ in range(units)]
         import collections
         self.holds = collections.deque()
@@ -179,7 +201,9 @@ class Pool:
         return self.pool is not None
 
     def lent_bytes(self):
-        return self.bytes_out
+        """bytes the hot parts may commit: what the units that are out have released, less the stand-in and the
+        pager's scratch"""
+        return max(0, self.bytes_out - self.stand_size - RESERVE) if self.out else 0
 
     # ---- blocks
     def _blocks(self, u):
@@ -187,12 +211,18 @@ class Pool:
         hi = (u + 1) * self.unit if u < last else self.kv.num_committed_blocks
         return self.pool.blocks[u * self.unit:hi]
 
+    def _total(self, u):
+        """blocks of unit u that can leave the pool (all but the null block)"""
+        last = len(self.state) - 1
+        return (self.unit if u < last else self.kv.num_committed_blocks - last * self.unit) - (1 if u == 0 else 0)
+
     def _take(self, block):
         """a free block out of the pool (its cached contents, if any, are dropped)"""
         pool = self.pool
         if pool._reuse_watchers:                    # (whoever still reads a released block is told, as at a reuse)
             pool._notify_reuse((block,))
         if block.block_hash is not None:
+            self.stats["dropped"] += 1
             pool._maybe_evict_cached_block(block)
         pool.free_block_queue.remove(block)
         block.ref_cnt = 1
@@ -207,31 +237,32 @@ class Pool:
                 if self.state[u] == DRAINING:
                     self._take(block)
 
-    def _top_kv(self):
-        for u in range(len(self.state) - 1, -1, -1):
-            if self.state[u] == KV:
-                return u
-        return -1
+    def choose(self, n):
+        """the n KV units that are to leave: the ones with the fewest blocks in use first (a unit with none is out a
+        forward or two after it starts to drain), the highest first among equals, never one of the KEEP lowest"""
+        now, avoid = time.monotonic(), self.avoid
+        for u in [u for u, t in avoid.items() if t <= now]:
+            del avoid[u]
+        cand = sorted((sum(1 for b in self._blocks(u) if b.ref_cnt), -u)
+                      for u in range(KEEP, len(self.state)) if self.state[u] == KV and u not in avoid)
+        self.todo = cand[:max(n, 0)]
 
-    def drain(self):
-        """a KV unit starts to leave: the highest one that has no block in use, else (when no other unit is draining)
-        the highest"""
-        top = self._top_kv()
-        if top < KEEP:
-            return False
-        u = top if DRAINING not in self.state else -1
-        for v in range(top, KEEP - 1, -1):
-            if self.state[v] == KV and all(b.ref_cnt == 0 for b in self._blocks(v)):
-                u = v
-                break
-        if u < 0:
-            return False
-        self.state[u] = DRAINING
-        self.stats["drains"] += 1
-        for block in self._blocks(u):
-            if block.ref_cnt == 0 and not block.is_null:
-                self._take(block)
-        return True
+    def drain(self, n=BATCH):
+        """up to n of the chosen units start to drain: their free blocks leave the pool now (about a millisecond per
+        unit, hence a few per forward), the others as they are freed. Returns how many units."""
+        done = 0
+        while self.todo and done < n:
+            u = -self.todo.pop(0)[1]
+            if self.state[u] != KV:
+                continue
+            self.state[u] = DRAINING
+            self.since[u] = time.monotonic()
+            self.stats["drains"] += 1
+            for block in self._blocks(u):
+                if block.ref_cnt == 0 and not block.is_null:
+                    self._take(block)
+            done += 1
+        return done
 
     def _undrain(self, u):
         """a draining unit stays after all: its blocks go back to the pool (at the end: they are used last)"""
@@ -241,25 +272,36 @@ class Pool:
         self.pool.free_block_queue.append_n(blocks)
         self.state[u] = KV
         self.event.pop(u, None)
+        self.since.pop(u, None)
+        self.stats["undrained"] += 1
         return len(blocks)
 
     def poll(self, main):
-        """before a forward: draining units whose blocks are all out get an event on the forward's stream; units
-        whose event has passed are unmapped"""
+        """before a forward: draining units whose blocks are all out get an event on the forward's stream; the units
+        whose event has passed leave, together"""
         if DRAINING not in self.state:
             return
+        ready, now = [], time.monotonic()
         for u, st in enumerate(self.state):
             if st != DRAINING:
                 continue
-            total = len(self._blocks(u)) - (1 if u == 0 else 0)
-            if len(self.owned[u]) < total:
+            if len(self.owned[u]) < self._total(u):
+                if now - self.since.get(u, now) > STUCK_S:      # (its last blocks stay in use: back to the cache)
+                    if TRACE:
+                        _LOG(f"trace: unit {u} did not drain in {STUCK_S:.0f} s ({self._total(u) - len(self.owned[u])} "
+                             f"blocks still in use): back to the cache at forward {self.ticks}")
+                    self._undrain(u)
+                    self.avoid[u] = now + 5 * STUCK_S
+                    self.stats["stuck"] = self.stats.get("stuck", 0) + 1
                 continue
             ev = self.event.get(u)
             if ev is None:
                 ev = self.event[u] = torch.cuda.Event()
                 ev.record(main)
             elif ev.query():
-                self._unmap(u, main)
+                ready.append(u)
+        if ready and (STORM or now - self.left_at >= LEAVE_S):
+            self._leave(ready[:BATCH], main)
 
     @staticmethod
     def _commit(buf, lo, hi):
@@ -330,36 +372,50 @@ class Pool:
             drv.unmap(buf.base_ptr + a, size)
         self.stood[u] = []
 
-    def _unmap(self, u, main):
-        """unit u leaves: its memory is released and the stand-in takes its addresses (see the module's text), with
-        the forward's stream idle while they change hands"""
-        if TRACE:
-            _LOG(f"trace: unit {u} out at forward {self.ticks}, t {time.monotonic():.3f}")
+    def _leave(self, units, main):
+        """these units leave: their memory is released and the stand-in takes their addresses (see the module's text),
+        with the forward's stream idle while they change hands: one wait for all of them"""
         from ink2 import grow
         t0, s0 = time.perf_counter(), grow._S.get("sync_s", 0.0)
         grow._sync(main)
-        self._drop(self.maps[u])
-        self._stand_in(u)
+        if self.stand is None:                      # (the first unit out: its bytes pay for the stand-in)
+            try:
+                self.stand = self._zero_handle(self.buf, self.stand_size)
+            except Exception as e:  # noqa: BLE001
+                if not self.stats.get("stand_failed"):
+                    _LOG(f"no memory for the stand-in ({e!r}): the units stay with the cache for now")
+                self.stats["stand_failed"] = self.stats.get("stand_failed", 0) + 1
+                self.left_at = time.monotonic() + 30.0
+                return
+        for u in units:
+            if TRACE:
+                _LOG(f"trace: unit {u} out at forward {self.ticks}, t {time.monotonic():.3f}")
+            self._drop(self.maps[u])
+            self._stand_in(u)
+            self.state[u] = OUT
+            self.event.pop(u, None)
+            self.since.pop(u, None)
+            self.out += 1
         st = self.stats
         dt = time.perf_counter() - t0
+        st["lent"] += len(units)
         st["out_n"] = st.get("out_n", 0) + 1
         st["out_ms"] = st.get("out_ms", 0.0) + dt * 1e3
         st["out_own_ms"] = st.get("out_own_ms", 0.0) + (dt - (grow._S.get("sync_s", 0.0) - s0)) * 1e3
-        self.state[u] = OUT
-        self.event.pop(u, None)
-        self.out += 1
-        self.stats["lent"] += 1
-        from ink2 import grow
+        self.left_at = time.monotonic()
         grow.set_budget(self.lent_bytes())
 
     def _map(self, u, main):
         """a unit's own memory again (the stand-in leaves its addresses with the forward's stream idle), zeroed on the
-        forward's stream, its blocks back in the pool"""
+        forward's stream, its blocks back in the pool; returns how many"""
         if TRACE:
             _LOG(f"trace: unit {u} back at forward {self.ticks}, t {time.monotonic():.3f}")
         from ink2 import grow
         grow._sync(main)
         self._stand_out(u)
+        if self.out == 1:                           # (the last unit out: the stand-in's memory goes back first)
+            self.buf._driver.release(self.stand[0])
+            self.stand = None
         for a, b in self.ranges[u]:
             self.maps[u].append(self._commit(self.buf, a, b))
             self.bytes_out -= b - a
@@ -368,29 +424,40 @@ class Pool:
             for a, b in self.ranges[u]:
                 self.full[a:b].zero_()
         self.out -= 1
-        self._undrain(u)
         self.stats["back"] += 1
+        self.stats["undrained"] -= 1
+        return self._undrain(u)
 
     # ---- the KV cache asks
-    def take_back(self, units, main):
-        """the pool needs blocks now: draining units stay, then units that are out come back (lowest first), after the
-        hot parts have let go of the memory they need. Returns the blocks returned to the pool."""
+    def take_back(self, blocks, main):
+        """the pool needs `blocks` blocks now: units that were about to leave stay (the ones that give the most
+        first: nothing waits for those), then units that are out come back (lowest first), after the hot parts have
+        let go of the memory they need. Returns the blocks returned to the pool."""
         from ink2 import grow
         t0 = time.perf_counter()
         got = 0
-        for u, st in enumerate(self.state):
-            if st == DRAINING and units > 0:
+        if DRAINING in self.state:
+            for u in sorted((u for u, st in enumerate(self.state) if st == DRAINING), key=lambda u: -len(self.owned[u])):
+                if got >= blocks:
+                    break
                 got += self._undrain(u)
-                units -= 1
-        back = [u for u, st in enumerate(self.state) if st == OUT][:max(units, 0)]
-        need = sum(b - a for u in back for a, b in self.ranges[u])
-        if back and grow.shrink_to(max(0, self.bytes_out - need), main):
-            for u in back:
-                self._map(u, main)
-                got += len(self._blocks(u))
+        if got < blocks and self.out:
+            back = [u for u, st in enumerate(self.state) if st == OUT][:-(-(blocks - got) // self.unit)]
+            need = sum(b - a for u in back for a, b in self.ranges[u])
+            left = self.bytes_out - need - self.stand_size - RESERVE if len(back) < self.out else 0
+            t1, s1 = time.perf_counter(), grow._S.get("sync_s", 0.0)
+            if back and grow.shrink_to(max(0, left), main):
+                t2 = time.perf_counter()
+                for u in back:
+                    got += self._map(u, main)
+                st = self.stats             # (own work: the hot parts' side without its wait for the GPU; the units' side)
+                st["shrink_ms"] = st.get("shrink_ms", 0.0) + (t2 - t1 - (grow._S.get("sync_s", 0.0) - s1)) * 1e3
+                st["map_ms"] = st.get("map_ms", 0.0) + (time.perf_counter() - t2) * 1e3
+                st["map_n"] = st.get("map_n", 0) + len(back)
         if not got and self.holds:                  # the last resort: conversations that might return lose their hold
-            got = self.expire(None, max(units, 1) * self.unit)
+            got = self.expire(None, max(blocks, self.unit))
         self.rich_since = None
+        del self.todo[:]
         if got:
             ms = (time.perf_counter() - t0) * 1e3
             st = self.stats
@@ -444,27 +511,48 @@ class Pool:
             import numpy as np
             if self.rng is None:
                 self.rng = np.random.default_rng(2)
-            self.take_back(int(self.rng.integers(1, 4)), main)
-        if self.holds and self.holds[0][0] <= time.monotonic():
-            self.expire(time.monotonic())
+            self.take_back(int(self.rng.integers(1, 4)) * self.unit, main)
+        now = time.monotonic()
+        if self.holds and self.holds[0][0] <= now:
+            self.expire(now)
         self.poll(main)
-        limit = MAX_OUT or (len(self.state) - KEEP)
         leaving = self.state.count(DRAINING)
-        free = self.pool.get_num_free_blocks()
-        free_units = free // self.unit
-        if free_units >= SPARE + 1:                 # (what the prompts still to be read need is not lent)
-            free_units = (free - self.prompt_need()) // self.unit
-        from ink2 import grow
-        if (free_units >= SPARE + 1 and self.out + leaving < limit and leaving < DRAINS
-                and time.monotonic() >= self.quiet_until and grow.wants(self.lent_bytes(), self.unit_bytes)):
-            now = time.monotonic()
-            if self.rich_since is None:
-                self.rich_since = now
-            elif now - self.rich_since >= (0.0 if STORM else AFTER):
-                self.drain()
-                self.rich_since = now if STORM else None
-        elif free_units < SPARE + 1:
+        n = min((MAX_OUT or (len(self.state) - KEEP)) - self.out - leaving, DRAINS - leaving)
+        if n >= 1 and now >= self.quiet_until:
+            n = min(n, self.spare_units())
+        if n >= 1:
+            from ink2 import grow
+            n = min(n, grow.wants_units(self.lent_bytes() + leaving * self.unit_bytes, self.unit_bytes))
+        if n < 1 or now < self.quiet_until:
             self.rich_since = None
+            del self.todo[:]
+        elif self.todo:                             # (chosen at the last decision: a few start per forward)
+            del self.todo[n:]
+            self.drain()
+        elif self.rich_since is None:
+            self.rich_since, self.rich_n = now, n
+        else:
+            self.rich_n = min(self.rich_n, n)       # (only what was to spare the whole time)
+            if now - self.rich_since >= (0.0 if STORM else AFTER):
+                self.choose(self.rich_n)
+                self.drain()
+                self.rich_since = None
+
+    def spare_units(self):
+        """whole units of free blocks beyond the SPARE ones and beyond what the cache is known to need: the blocks
+        still in use in units that are leaving (when they are freed they go with their unit, and what follows those
+        requests takes blocks from the units that stay) and the prompts still to be read"""
+        free = self.pool.get_num_free_blocks()
+        floor = (SPARE + 1) * self.unit
+        if free < floor:
+            return 0
+        if DRAINING in self.state:
+            for u, st in enumerate(self.state):
+                if st == DRAINING:
+                    free -= self._total(u) - len(self.owned[u])
+            if free < floor:
+                return 0
+        return (free - self.prompt_need()) // self.unit - SPARE
 
     def waited_for(self, ms, own_ms, blocks, rounds, ok):
         """an allocation took memory back: how long it waited for it in all, and the part that was not the GPU
@@ -486,18 +574,20 @@ class Pool:
             q = lambda f: w[min(len(w) - 1, int(f * len(w)))]
             out.append(f"{what} p50 {q(0.5):.1f} / p99 {q(0.99):.1f} / most {w[-1]:.1f} ms")
         st = self.stats
-        return (f"{len(self.waits)} allocations waited for memory: " + "; ".join(out)
-                + f"; units leaving: {st.get('out_n', 0)}, {st.get('out_ms', 0.0):.0f} ms in all ("
-                + f"{st.get('out_own_ms', 0.0):.0f} ms not waiting for the GPU)")
+        return f"{len(self.waits)} allocations waited for memory: " + "; ".join(out)
 
     def report(self):
         st = self.stats
         n = max(1, st["take_back"])
         return (f"{self.held} blocks held for returning conversations; "
                 f"{self.out} of {len(self.state)} units out ({self.lent_bytes() / 2 ** 30:.1f} GiB), "
-                f"{sum(1 for s in self.state if s == DRAINING)} draining; {st['lent']} left and {st['back']} came back; "
-                f"{st['take_back']} take-backs, {st['take_back_ms'] / n:.1f} ms on average, worst {st['worst_ms']:.1f} ms; "
-                f"{self.latency()}")
+                f"{sum(1 for s in self.state if s == DRAINING)} draining; {st['lent']} left in {st.get('out_n', 0)} "
+                f"departures ({st.get('out_ms', 0.0):.0f} ms in all, {st.get('out_own_ms', 0.0):.0f} ms of it not waiting "
+                f"for the GPU), {st['back']} came back, {st['undrained']} stayed after all ({st.get('stuck', 0)} of them did not "
+                f"drain in time); {st['dropped']} cached blocks "
+                f"dropped with them; {st['take_back']} take-backs, {st['take_back_ms'] / n:.1f} ms on average, worst "
+                f"{st['worst_ms']:.1f} ms ({st.get('map_n', 0)} units mapped again in {st.get('map_ms', 0.0):.0f} ms, the hot "
+                f"parts' releases before them {st.get('shrink_ms', 0.0):.0f} ms); {self.latency()}")
 
 
 _RO = {"ok": None}
@@ -598,29 +688,34 @@ def patch_kv_manager(module):
             return out
         from ink2 import grow
         main = grow.main_stream()
-        units, rounds, got, t0 = 1, 0, 0, time.perf_counter()
+        need, rounds, got, t0 = POOL.unit, 0, 0, time.perf_counter()
         s0 = grow._S.get("sync_s", 0.0)
         # a prompt that is being read takes back what the rest of it needs at once (each round waits for the step on
         # the GPU): its tokens not yet computed, less the ones a local prefix hit brings now
         hit = kwargs.get("num_new_computed_tokens", args[1] if len(args) > 1 else 0) or 0
         rest = max(0, request.num_prompt_tokens - request.num_computed_tokens - hit)
         if rest and POOL.blocks_per_token:
-            short = int(rest * POOL.blocks_per_token) + 1 - self.block_pool.get_num_free_blocks()
-            units = max(1, -(-short // POOL.unit))
+            need = max(need, int(rest * POOL.blocks_per_token) + 1 - self.block_pool.get_num_free_blocks())
         # (held blocks yield too, after the units: also when no unit is out)
         while out is None and main is not None and (POOL.out or DRAINING in POOL.state or POOL.holds):
-            n = POOL.take_back(units, main)
+            n = POOL.take_back(need, main)
             if not n:
                 break
             rounds, got = rounds + 1, got + n
             out = allocate(self, request, *args, **kwargs)
-            units *= 2
+            need *= 2
         if rounds:
             ms = (time.perf_counter() - t0) * 1e3
             POOL.waited_for(ms, ms - (grow._S.get("sync_s", 0.0) - s0) * 1e3, got, rounds, out is not None)
         if out is None:                             # (it waits for blocks that requests hold: nothing leaves meanwhile)
             POOL.stats["waited"] += 1
-            POOL.quiet_until = time.monotonic() + 5.0
+            now = time.monotonic()
+            POOL.quiet_until = now + 5.0
+            if TRACE and now - POOL.said_at >= 1.0:
+                POOL.said_at = now
+                _LOG(f"trace: an allocation for {getattr(request, 'request_id', '?')} still fails at forward {POOL.ticks}: "
+                     f"{self.block_pool.get_num_free_blocks()} free blocks, {POOL.out} units out, "
+                     f"{POOL.state.count(DRAINING)} draining, {POOL.held} blocks held, {rounds} rounds, {got} blocks back")
         return out
     cls.allocate_slots = allocate_slots
 

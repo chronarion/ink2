@@ -95,6 +95,8 @@ if os.environ.get("INK2_KV_HOST") == "1":
     # take more than INK2_KV_HOST_TRACE_MS (2) are written to the server's log with their time
     _KV_TRACE = os.environ.get("INK2_KV_HOST_TRACE", "0") == "1"
     _KV_TRACE_MS = float(os.environ.get("INK2_KV_HOST_TRACE_MS", "2"))
+    # (development, also with INK2_GROW_POOL_TRACE=1) a line for every request that loads blocks from the host store
+    _KV_LOADS = _KV_TRACE or os.environ.get("INK2_GROW_POOL_TRACE", "0") == "1"
     _PAGEIN_TAG = "ink2-pagein-"
     _PAGEIN_DONE = []           # engine process: page-in requests that have nothing left to do
 
@@ -197,6 +199,9 @@ if os.environ.get("INK2_KV_HOST") == "1":
             if _PAGEIN_TAG in request.request_id and not (out[0] and out[1]):
                 _PAGEIN_DONE.append(request.request_id)
                 return None, False
+            if _KV_LOADS and out[0]:
+                sys.stderr.write(f"INK2_KVH load {out[0]} tokens behind {num_computed_tokens} in GPU memory, prompt "
+                                 f"{request.num_prompt_tokens}, {request.request_id}\n")
             return out
         cls.get_num_new_matched_tokens = get_num_new_matched_tokens
         if _KV_TRACE:
