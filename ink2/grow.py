@@ -159,6 +159,8 @@ class LayerGrow:
     def commit(self, hi):
         """device memory under the slots up to hi (driver calls: they do not wait for the GPU); returns the bytes"""
         n = sum(buf.commit_to(hi * per) for buf, per in self.ex.hot.tails.values())
+        if n and _trace() and _S["said"]:
+            _LOG(f"trace: layer {self.layer} committed to slot {hi} (+{n} bytes); bound {self.bound}")
         self.backed = max(self.backed, int(hi))
         return n
 
@@ -168,6 +170,8 @@ class LayerGrow:
         moved has completed, and no promotion is in flight. Returns the bytes."""
         assert self.bound <= lo and (self.flight is None or (self.flight[2] is not None and self.flight[2].query()))
         n = sum(buf.release_to(lo * per) for buf, per in self.ex.hot.tails.values())
+        if _trace():
+            _LOG(f"trace: layer {self.layer} released from slot {lo} ({n} bytes); bound {self.bound}, backed {self.backed}")
         if self.ex.hot.tails:
             self.backed = min(self.backed, max(int(lo), min(buf.committed // per for buf, per in self.ex.hot.tails.values())))
         return n
@@ -224,6 +228,11 @@ class LayerGrow:
         self.promote(self.H, target)
         self.set(target)
         self.target = target
+        if _trace():
+            hot = self.ex.hot
+            _LOG(f"trace: layer {self.layer} H {self.H} S {self.S}: " + "; ".join(
+                f"{name} 0x{buf.base:x} + 0x{buf.reserved:x}, {per} bytes per expert, committed 0x{buf.committed:x}"
+                for name, (buf, per) in sorted(hot.tails.items())))
         if TARGET0 and not _pool_enabled():
             self.target = self.S if TARGET0 == "full" else min(self.S, self.H + int(TARGET0))
         if not _S["said"]:
@@ -237,6 +246,10 @@ class LayerGrow:
         hot = self.ex.hot
         return sum(hot.whole(n)[0].numel() * hot.whole(n).element_size()
                    for n in ("w13_weight", "w2_weight")) + sum(hot.mega_scale_tensor(p)[0].numel() for p in ("w13", "w2"))
+
+
+def _trace():
+    return _E("INK2_GROW_POOL_TRACE", "0") == "1"
 
 
 def attach(layer, ex):

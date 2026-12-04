@@ -55,6 +55,7 @@ MAX_OUT = int(_E("INK2_GROW_POOL_MAX", "0"))
 HOLD_S = float(_E("INK2_GROW_POOL_HOLD", "30"))
 STORM = int(_E("INK2_GROW_POOL_STORM", "0"))
 SLOW_MS = float(_E("INK2_GROW_POOL_SLOW_MS", "20"))    # an allocation that waited this long for memory is logged
+TRACE = _E("INK2_GROW_POOL_TRACE", "0") == "1"           # (development) addresses, and every unit that leaves or returns
 _LOG = lambda m: sys.stderr.write(f"INK2_POOL {m}\n")
 KV, DRAINING, OUT = 0, 1, 2
 
@@ -126,6 +127,10 @@ class Pool:
         self.owned = [[] for _ in range(units)]
         _LOG(f"KV cache mapped in {units} units of {unit} blocks ({self.unit_bytes / 2 ** 20:.0f} MiB, "
              f"{len(kv.segment_strides)} segments) in {time.perf_counter() - t0:.2f} s; the cache keeps at least {KEEP}")
+        if TRACE:
+            _LOG(f"trace: KV reservation 0x{buf.base_ptr:x} + 0x{buf.reserved_size:x}; {n} blocks; segment offsets "
+                 f"{[hex(o) for o in kv.segment_offsets]}, block strides {sorted(set(kv.segment_strides))}; unit u of segment "
+                 f"k: [base + off_k + u * {unit} * stride, + {unit} * stride), head granule first")
 
     def bind(self, scheduler):
         if self.pool is None and self.kv is not None:
@@ -273,6 +278,9 @@ class Pool:
 
     def _unmap(self, u):
         """unit u's memory goes: its body; its head stays as a guard while the unit below is not out"""
+        if TRACE:
+            _LOG(f"trace: unit {u} out at forward {self.ticks}, t {time.monotonic():.3f}; heads mapped: "
+                 f"{[v for v in range(len(self.state)) if self.heads[v]][-6:]}")
         self._drop(self.maps[u])
         self.state[u] = OUT
         self._heads(u)
@@ -285,6 +293,8 @@ class Pool:
     def _map(self, u, main):
         """a unit's memory again: mapped, zeroed on the forward's stream, its blocks back in the pool; the unit above,
         if it is out, gets its head back as the new guard"""
+        if TRACE:
+            _LOG(f"trace: unit {u} back at forward {self.ticks}, t {time.monotonic():.3f}")
         self._back(u, True)
         self._back(u, False)
         got = [(a, b) for a, _, b in self.ranges[u]]        # (a head that stayed mapped as a guard is zeroed as well)
