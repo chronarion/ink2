@@ -581,7 +581,8 @@ class Pool:
         exact = self.short_now(mgr, request, args, kwargs)
         if exact is None:
             return
-        need = exact[1] + self.prompt_need(request) + 1 - mgr.block_pool.get_num_free_blocks()
+        others, free = self.prompt_need(request), mgr.block_pool.get_num_free_blocks()
+        need = exact[1] + others + 1 - free
         if need <= 0:
             return
         t0, s0 = time.perf_counter(), grow._S.get("sync_s", 0.0)
@@ -590,6 +591,9 @@ class Pool:
             ms = (time.perf_counter() - t0) * 1e3
             self.stats["admit"] = self.stats.get("admit", 0) + 1
             self.waited_for(ms, ms - (grow._S.get("sync_s", 0.0) - s0) * 1e3, n, 1, True)
+        if TRACE:
+            _LOG(f"trace: a request of {request.num_prompt_tokens} prompt tokens comes in at forward {self.ticks}: it needs "
+                 f"{exact[1]} blocks, the other prompts {others}, {free} were free: {n} blocks back, {self.out} units out")
 
     # ---- finished requests keep their blocks for a while
     def hold(self, manager, request):
