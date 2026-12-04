@@ -893,6 +893,8 @@ def install():
     from ink2 import attnsub
     attnsub.install()                    # before stage.install() (it wraps the attention step it finds)
     _stage.install()
+    from ink2 import plancap
+    plancap.install()                    # eager calls' expert plans in coarse steps (ink2/plancap.py)
     embed.install()
     convmix.install()
     draft8.install()
