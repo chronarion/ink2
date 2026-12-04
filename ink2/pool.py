@@ -13,10 +13,11 @@ tokens in all), one driver allocation per unit and segment. A unit is then one o
             for the hot parts' budget (ink2/grow.py commits expert slots against it)
   (back)    mapped again, zeroed in stream order, its blocks appended to the pool's free queue
 
-Units leave from the top (the highest unit that is still KV) and come back in reverse, so the units that are out are
-always the top ones. The first granule of the lowest unit that is out stays mapped in every segment (18 MiB): a KV
-kernel that reads a little past the last block it addresses then still reads memory. Nothing is copied when a unit
-leaves or returns; what moves is which use the bytes are mapped for.
+The unit that leaves is the highest one whose blocks are all free at that moment; if none is, the highest unit
+drains. The lowest unit that is out comes back first. The first granule of a unit that is out stays mapped in every
+segment (18 MiB) as long as the unit below it is not out: a KV kernel that reads a little past the last block it
+addresses then still reads memory. Nothing is copied when a unit leaves or returns; what moves is which use the bytes
+are mapped for.
 
 Conversations that have just ended keep their blocks for INK2_GROW_POOL_HOLD seconds (30): four returns in five follow
 a tool call within seconds (the agent benchmark's plans), and a unit that holds such blocks does not leave. When the
@@ -170,10 +171,15 @@ class Pool:
         return -1
 
     def drain(self):
-        """the highest KV unit starts to leave"""
-        u = self._top_kv()
-        if u < KEEP:
+        """a KV unit starts to leave: the highest one that has no block in use, else the highest"""
+        top = self._top_kv()
+        if top < KEEP:
             return False
+        u = top
+        for v in range(top, KEEP - 1, -1):
+            if self.state[v] == KV and all(b.ref_cnt == 0 for b in self._blocks(v)):
+                u = v
+                break
         self.state[u] = DRAINING
         self.stats["drains"] += 1
         for block in self._blocks(u):
@@ -233,13 +239,25 @@ class Pool:
             got.append((lo, hi))
         return got
 
+    def _heads(self, u):
+        """the head granules of units u and u + 1 as the rule wants them: mapped unless the unit is out and the unit
+        below it is out too. Returns the byte ranges mapped anew."""
+        got = []
+        for v in (u, u + 1):
+            if not 0 < v < len(self.state):
+                continue
+            want = self.state[v] != OUT or self.state[v - 1] != OUT
+            if want and not self.heads[v]:
+                got += self._back(v, True)
+            elif not want and self.heads[v]:
+                self._drop(self.heads[v])
+        return got
+
     def _unmap(self, u):
-        """unit u's memory goes: its body, and the head of the unit above if that one is out (unit u's own head stays
-        as the guard behind the KV cache's last block)"""
+        """unit u's memory goes: its body; its head stays as a guard while the unit below is not out"""
         self._drop(self.maps[u])
-        if u + 1 < len(self.state) and self.state[u + 1] == OUT:
-            self._drop(self.heads[u + 1])
         self.state[u] = OUT
+        self._heads(u)
         self.event.pop(u, None)
         self.out += 1
         self.stats["lent"] += 1
@@ -251,14 +269,13 @@ class Pool:
         if it is out, gets its head back as the new guard"""
         self._back(u, True)
         self._back(u, False)
-        got = [(a, b) for a, _, b in self.ranges[u]]        # (its head stayed mapped as the guard: zeroed as well)
-        if u + 1 < len(self.state) and self.state[u + 1] == OUT:
-            got += self._back(u + 1, True)
+        got = [(a, b) for a, _, b in self.ranges[u]]        # (a head that stayed mapped as a guard is zeroed as well)
+        self.state[u] = DRAINING                    # (mapped; its blocks are still owned here)
+        got += self._heads(u)
         with torch.cuda.stream(main):
             for lo, hi in got:
                 self.full[lo:hi].zero_()
         self.out -= 1
-        self.state[u] = DRAINING                    # (its blocks are still owned here)
         self._undrain(u)
         self.stats["back"] += 1
 
@@ -292,8 +309,14 @@ class Pool:
 
     # ---- finished requests keep their blocks for a while
     def hold(self, manager, request):
-        blocks = [b for group in manager.coordinator.get_blocks(request.request_id) for b in group
-                  if not b.is_null and b.block_hash is not None]
+        try:
+            blocks = [b for group in manager.coordinator.get_blocks(request.request_id) for b in group
+                      if not b.is_null and b.block_hash is not None and b.ref_cnt > 0]
+        except Exception as e:  # noqa: BLE001
+            if not self.stats.get("hold_failed"):
+                self.stats["hold_failed"] = 1
+                _LOG(f"blocks of a finished request not found ({e!r}): no hold for such requests")
+            return
         if not blocks:
             return
         self.pool.touch(blocks)
@@ -403,10 +426,7 @@ def patch_kv_manager(module):
 
     def free_(self, request):
         if HOLD_S > 0 and POOL.active and self.block_pool is POOL.pool:
-            try:
-                POOL.hold(self, request)
-            except KeyError:
-                pass                                # (a request without blocks)
+            POOL.hold(self, request)
         return free(self, request)
     cls.free = free_
 
