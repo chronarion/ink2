@@ -28,10 +28,13 @@ past a request's last block, the block ids an earlier and longer request left in
 can load such a block's first bytes (masked: its values never count). With the whole cache mapped that read is
 harmless; with a unit's memory gone it faulted (12-03, arms s-pool and s-pool-dbg1: Xid 31, a kernel's read at the
 first byte of a block of the unit that had left a moment before). So a unit that is out is never left unmapped: the
-stand-in (one allocation of a unit's per-segment size, mapped at every such range) reads as zeros, and a write there
-faults. Its range changes hands only while the forward's stream is idle: between the two driver calls nothing is
-mapped there. The stand-in exists only while units are out, and its bytes and the pager's scratch come out of what
-the hot parts may commit (RESERVE), so the GPU never has less free memory than without the pool.
+stand-in (one zeroed allocation per size of range, mapped at every such range) reads as zeros, and a write there
+faults. A stand-in is always mapped whole: the driver refuses a part of an allocation as its first mapping (12-03, arm
+g-prof-pool-gb: error 801 when the first unit out was not the last, larger one), so the last unit, which carries the
+blocks behind the whole units, has a stand-in of its own size. A range changes hands only while the forward's stream
+is idle: between the two driver calls nothing is mapped there. A stand-in exists only while a range of its size is
+out, and the stand-ins' bytes and the pager's scratch come out of what the hot parts may commit, so the GPU never has
+less free memory than without the pool.
 
 Conversations that have just ended keep their blocks for INK2_GROW_POOL_HOLD seconds (30): four returns in five follow
 a tool call within seconds (the agent benchmark's plans), and a unit that holds such blocks does not leave. When the
@@ -100,8 +103,8 @@ class Pool:
         self.state = []             # per unit
         self.maps = []              # per unit: [(handle, offset, size)], one per segment, while it is the cache's
         self.ranges = []            # per unit: [(start, end)] byte ranges, one per segment
-        self.stand = None           # (handle, size): the zeroed allocation mapped over units that are out, while any is
-        self.stand_size = 0
+        self.stand = {}             # range size -> [handle, mappings]: the zeroed allocations mapped over units that are out
+        self.stand_max = 0          # bytes of one stand-in of every size (what the hot parts never get)
         self.stood = []             # per unit: [(offset, size)] where the stand-in is mapped
         self.bytes_out = 0          # device memory released now
         self.holds = None           # deque of (expiry, blocks): finished requests' blocks, pinned for a while
@@ -156,7 +159,7 @@ class Pool:
                 maps[u].append(self._commit(buf, a, b))
                 ranges[u].append((a, b))
         self.ranges = ranges
-        self.stand_size = max(b - a for r in ranges for a, b in r)
+        self.stand_max = sum({b - a for r in ranges for a, b in r})
         self.stood = [[] for _ in range(units)]
         import collections
         self.holds = collections.deque()
@@ -204,7 +207,7 @@ class Pool:
     def lent_bytes(self):
         """bytes the hot parts may commit: what the units that are out have released, less the stand-in and the
         pager's scratch"""
-        return max(0, self.bytes_out - self.stand_size - RESERVE) if self.out else 0
+        return max(0, self.bytes_out - self.stand_max - RESERVE) if self.out else 0
 
     # ---- blocks
     def _blocks(self, u):
@@ -336,7 +339,7 @@ class Pool:
 
     @staticmethod
     def _zero_handle(buf, size):
-        """the stand-in for units that are out: one driver allocation of `size` bytes, zeroed. Returns (handle, size)"""
+        """a stand-in for ranges of `size` bytes: one driver allocation, zeroed. Returns its handle"""
         drv = buf._driver
         handle = drv.create(size, buf.device_index, 0)
         tmp = drv.reserve(size)
@@ -355,23 +358,37 @@ class Pool:
             raise
         finally:
             drv.free_reserved(tmp, size)
-        return handle, size
+        return handle
+
+    def _stand_ready(self, units):
+        """the stand-ins these units' ranges need exist (made now if not: before any range is given up)"""
+        for u in units:
+            for a, b in self.ranges[u]:
+                if b - a not in self.stand:
+                    self.stand[b - a] = [self._zero_handle(self.buf, b - a), 0]
+
+    def _stand_sweep(self):
+        """stand-ins that cover no range any more go back"""
+        for size in [k for k, ent in self.stand.items() if ent[1] == 0]:
+            self.buf._driver.release(self.stand.pop(size)[0])
 
     def _stand_in(self, u):
-        """the zeroed stand-in mapped over unit u's ranges, read-only"""
+        """the zeroed stand-in of each range's size mapped over unit u's ranges, whole and read-only"""
         drv, buf = self.buf._driver, self.buf
-        handle, size = self.stand
         for a, b in self.ranges[u]:
-            assert b - a <= size
-            drv.map(buf.base_ptr + a, b - a, handle)
+            ent = self.stand[b - a]
+            drv.map(buf.base_ptr + a, b - a, ent[0])
             _read_only(drv, buf.base_ptr + a, b - a, buf.device_index)
+            ent[1] += 1
             self.stood[u].append((a, b - a))
 
     def _stand_out(self, u):
         drv, buf = self.buf._driver, self.buf
         for a, size in self.stood[u]:
             drv.unmap(buf.base_ptr + a, size)
+            self.stand[size][1] -= 1
         self.stood[u] = []
+        self._stand_sweep()
 
     def _leave(self, units, main):
         """these units leave: their memory is released and the stand-in takes their addresses (see the module's text),
@@ -379,15 +396,15 @@ class Pool:
         from ink2 import grow
         t0, s0 = time.perf_counter(), grow._S.get("sync_s", 0.0)
         grow._sync(main)
-        if self.stand is None:                      # (the first unit out: its bytes pay for the stand-in)
-            try:
-                self.stand = self._zero_handle(self.buf, self.stand_size)
-            except Exception as e:  # noqa: BLE001
-                if not self.stats.get("stand_failed"):
-                    _LOG(f"no memory for the stand-in ({e!r}): the units stay with the cache for now")
-                self.stats["stand_failed"] = self.stats.get("stand_failed", 0) + 1
-                self.left_at = time.monotonic() + 30.0
-                return
+        try:                                        # (the units' own bytes pay for the stand-ins)
+            self._stand_ready(units)
+        except Exception as e:  # noqa: BLE001
+            self._stand_sweep()
+            if not self.stats.get("stand_failed"):
+                _LOG(f"no memory for a stand-in ({e!r}): the units stay with the cache for now")
+            self.stats["stand_failed"] = self.stats.get("stand_failed", 0) + 1
+            self.left_at = time.monotonic() + 30.0
+            return
         for u in units:
             if TRACE:
                 _LOG(f"trace: unit {u} out at forward {self.ticks}, t {time.monotonic():.3f}")
@@ -413,10 +430,7 @@ class Pool:
             _LOG(f"trace: unit {u} back at forward {self.ticks}, t {time.monotonic():.3f}")
         from ink2 import grow
         grow._sync(main)
-        self._stand_out(u)
-        if self.out == 1:                           # (the last unit out: the stand-in's memory goes back first)
-            self.buf._driver.release(self.stand[0])
-            self.stand = None
+        self._stand_out(u)                          # (a stand-in that covers nothing any more goes back with it)
         for a, b in self.ranges[u]:
             self.maps[u].append(self._commit(self.buf, a, b))
             self.bytes_out -= b - a
@@ -445,7 +459,7 @@ class Pool:
         if got < blocks and self.out:
             back = [u for u, st in enumerate(self.state) if st == OUT][:-(-(blocks - got) // self.unit)]
             need = sum(b - a for u in back for a, b in self.ranges[u])
-            left = self.bytes_out - need - self.stand_size - RESERVE if len(back) < self.out else 0
+            left = self.bytes_out - need - self.stand_max - RESERVE if len(back) < self.out else 0
             t1, s1 = time.perf_counter(), grow._S.get("sync_s", 0.0)
             if back and grow.shrink_to(max(0, left), main):
                 t2 = time.perf_counter()
