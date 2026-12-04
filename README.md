@@ -1,6 +1,6 @@
 # ink2: Inkling 2 Small on a DGX Station GB300
 
-> **Early release, likely buggy.** This is the thirteenth public version. It has been tested (see
+> **Early release, likely buggy.** This is the fourteenth public version. It has been tested (see
 > [Output quality](#output-quality)), but not under real traffic for long, and it runs a few patches on top of a
 > vLLM preview image. Please report problems as issues.
 
@@ -22,7 +22,7 @@ identical with it on and off). With a new routing kernel and one kernel per step
 10-25% faster than 1.3 at 1-16 requests. [How it works](#how-it-works) has the details.
 
 Around it is vLLM's own Inkling 2 code: prompts are read in 16,384-token chunks while the next layer's experts are
-copied into GPU memory ahead of time (about 22,600-29,400 tokens per second), the KV cache keeps the attention's keys
+copied into GPU memory ahead of time (about 23,400-31,300 tokens per second), the KV cache keeps the attention's keys
 and values as 8-bit numbers, which leaves room for more experts or more context, and the set of experts kept in GPU
 memory follows the text being written. There are four profiles (`PROFILE=...`):
 
@@ -35,10 +35,10 @@ memory follows the text being written. There are four profiles (`PROFILE=...`):
 - **`long-rtx-fast`**: the same as `rtx-fast`. With `KV_BITS=16` it is `rtx-fast` with room for 2.35M tokens in a
   16-bit KV cache, paid for with experts in GPU memory (see [A larger KV cache](#a-larger-kv-cache)).
 - **`rtx`**: the official NVFP4 weights, unchanged, on both GPUs: the next most used experts also run on the RTX, and
-  the model drafts tokens. About 230 / 830 / 1,160 tokens per second, with next-token probabilities as close
+  the model drafts tokens. About 235 / 805 / 1,155 tokens per second, with next-token probabilities as close
   to the 8-bit release as on the GB300 alone.
 - **`gb300`**: the official NVFP4 weights, unchanged, on the GB300 alone, drafting tokens for 1-4 requests. About
-  195 tokens per second for one request, 610 in total for 8 and 860 for 16. It needs nothing but the model
+  210 tokens per second for one request, 615 in total for 8 and 850 for 16. It needs nothing but the model
   itself. `SPEC=` turns drafting off: faster from 8 requests on, slower at 1-4 (see [Speed](#speed)).
 
 The names of 1.4 are still accepted: `PROFILE=standard` is `gb300`, `BAND4=1` is `rtx`, `PROFILE=fast` is `rtx-fast`.
@@ -80,30 +80,35 @@ standard/1), generated tokens per second (8 and 16 requests: all requests togeth
 
 | context | profile | 1 request | 8 requests | 16 requests |
 |---|---|---:|---:|---:|
-| empty | `rtx-fast` | 265.9 | 921.0 | 1,343.6 |
-| | `rtx` | 230.9 | 831.0 | 1,157.9 |
-| | `gb300` | 193.7 | 607.7 | 861.4 |
-| 64K tokens | `rtx-fast` | 244.7 | 818.7 | 1,121.9 |
-| | `rtx` | 234.5 | 707.8 | 973.7 |
-| | `gb300` | 198.2 | 549.2 | 753.8 |
-| 128K tokens | `rtx-fast` | 231.5 | 720.2 | 949.7 |
-| | `rtx` | 214.5 | 657.5 | (skipped, see below) |
-| | `gb300` | 192.3 | 501.8 | (skipped) |
+| empty | `rtx-fast` | 266.8 | 921.8 | 1,341.6 |
+| | `rtx` | 236.1 | 806.4 | 1,154.7 |
+| | `gb300` | 208.0 | 614.8 | 852.2 |
+| 64K tokens | `rtx-fast` | 245.8 | 817.5 | 1,128.3 |
+| | `rtx` | 232.9 | 719.3 | 981.3 |
+| | `gb300` | 200.1 | 557.5 | 764.6 |
+| 128K tokens | `rtx-fast` | 238.3 | 722.0 | 956.0 |
+| | `rtx` | 220.9 | 655.3 | (skipped, see below) |
+| | `gb300` | 200.3 | 503.1 | (skipped) |
 
 `gb300` drafts by default. With `SPEC=` it generates about 4% more at 8 and 16 requests (10-12% more on unrelated
 conversations) and about 23% less for one request.
 
-Prompt reading, tokens per second for a 32K- and a 128K-token prompt (first token after): `rtx-fast` 29,445 (1.1 s)
-and 24,424 (5.3 s); `rtx` 26,656 (1.2 s) and 22,832 (5.6 s); `gb300` 26,529 (1.2 s) and 22,561 (5.7 s).
+Prompt reading, tokens per second for a 32K- and a 128K-token prompt (first token after): `rtx-fast` 31,323 (1.0 s)
+and 25,627 (5.0 s); `rtx` 27,721 (1.2 s) and 23,595 (5.5 s); `gb300` 27,786 (1.2 s) and 23,364 (5.5 s). 16 prompts
+of 30K tokens sent at once are all read after 15.0 s (`rtx-fast`), 16.9 s (`rtx`) and 17.2 s (`gb300`).
+
+A conversation that comes back with one more message, its KV cache still in GPU memory, gets its first token after
+102 / 273 ms at 59K / 231K tokens (`rtx-fast`), 152 / 248 ms (`rtx`) and 158 / 251 ms (`gb300`)
+(`bench/resume_ttft.py`).
 
 Unrelated conversations (`bench/mixed_bench.py`: 52 different prompts of wiki summaries, chat, maths, Chinese and
 code, 1,024 tokens each, temperature 1), generated tokens per second:
 
 | profile | 1 conversation | 8 conversations | 16 conversations |
 |---|---:|---:|---:|
-| `rtx-fast` | 306.4 | 877.3 | 1,207.6 |
-| `rtx` | 264.8 | 690.9 | 936.8 |
-| `gb300` | 205.8 | 421.0 | 507.5 |
+| `rtx-fast` | 306.3 | 869.6 | 1,208.4 |
+| `rtx` | 261.1 | 690.3 | 932.7 |
+| `gb300` | 203.5 | 414.9 | 521.2 |
 
 <details><summary>How it was measured</summary>
 
@@ -113,8 +118,8 @@ context 1M, prompts in 16,384-token chunks, 8-bit KV cache, drafting on). The 16
 tokens of KV cache: `rtx-fast` has 3,153,819 and runs it; `rtx` (1,099,312) and `gb300` (1,133,264) do not, and the
 benchmark skips it. The mixed numbers are from one boot per profile, 90 s per cell after 20 s of warm-up; `gb300`'s
 comparison without drafting is from lil-bench's quick cells (30 s per cell) on one boot each. Boots differ by 2-4%,
-and one request with drafting by up to 6%: `gb300` and `rtx-fast` generate with 1.8's code and measured up to 6% below
-1.8's figures at one request here, but within 1% of 1.8 when both ran in the same hour.
+and one request with drafting by up to 7%: with the same generation code, `rtx-fast` measured 266-280 tokens per
+second at one request and an empty context in the last three releases' checks, `gb300` 194-208.
 
 </details>
 
@@ -383,13 +388,13 @@ Checks run on this release (each profile with its defaults; `gb300` / `rtx` / `r
   With drafting on (every profile) the five that fail set `min_p` or `logit_bias`, which vLLM refuses while
   speculative decoding is on;
 - tool calls 2/2 / 2/2 / 2/2, with thinking on and off;
-- answers independent of request order: one stream 93/96 / 93/96 / 92/96, four streams 180/192 / 175/192 / 174/192
+- answers independent of request order: one stream 93/96 / 93/96 / 92/96, four streams 177/192 / 172/192 / 183/192
   (see [Limitations](#limitations));
 - short prompts answered beside 8 decoding requests (`bench/short_mixed_check.py`): 23/23 / 23/23 / 23/23 (the 24th,
   which is answered wrongly even alone, left out; see [Limitations](#limitations));
-- 16 prompts of 30K tokens at once: 15 / 15 / 15 answered correctly (in each, one request spent its 600-token budget
-  thinking and gave no answer);
-- GSM8K at temperature 1 with 8 requests at once: 193 / 197 / 194 of 200;
+- 16 prompts of 30K tokens at once: 16 / 15 / 15 answered correctly (in `rtx` and `rtx-fast` one request spent its
+  600-token budget thinking and gave no answer);
+- GSM8K at temperature 1 with 8 requests at once: 196 / 196 / 196 of 200;
 - a needle at three depths of 129K- and 513K-token prompts and in the middle of a 996K-token one
   (`bench/needle.py --seed 7 --max-tokens 256`): 7 / 7 / 7 of 7 found;
 - the 8-bit server against a 16-bit cache that holds the same rounded numbers (`gb300` and `rtx-fast`): prompt
@@ -441,7 +446,7 @@ same mean log-likelihood.
   the same time: the attention kernels divide their work by the size of the batch, drafting changes the rows of a
   step, in `rtx-fast` the RTX's kernel divides each expert's work by it too, and in `rtx-fast` and `rtx` the fused
   short convolution + mix adds in an order that depends on it. A greedy answer at a near-tie can then change (the
-  request-order check with four streams: 180/192 / 175/192 / 174/192, `gb300` / `rtx` / `rtx-fast`).
+  request-order check with four streams: 177/192 / 172/192 / 183/192, `gb300` / `rtx` / `rtx-fast`).
   Some near-ties sit differently for good: one of the check's 24 short prompts (how many sides a hexagon has) gets an
   explanation instead of the number even alone, so the check leaves it out.
 - A prompt resumed from a cached prefix is read in other chunks than the same prompt read new, which changes a few
