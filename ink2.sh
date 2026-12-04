@@ -270,14 +270,25 @@ if [ "$KV_BITS" = 8 ]; then export INK2_KV8_PROMPT_TOKENS=${INK2_KV8_PROMPT_TOKE
 #   INK2_DRAFT_GRAPHS=used: the draft step's CUDA graphs only for the request counts that draft (gb300 1-4, rtx and
 #   rtx-fast 1-16; all: 1-32).
 export INK2_ARENA=${INK2_ARENA:-1} INK2_ATTN_SUB=${INK2_ATTN_SUB:-4096} INK2_DRAFT_FEATS=${INK2_DRAFT_FEATS:-1}
+# The attention block of a prompt chunk (everything in a layer but the experts), same outputs bit for bit:
 # INK2_ATTN_PRO=own (default; with INK2_ATTN_SUB on): the parts of a prompt call's attention prologue as kernels of
-# their own (ink2/attnsub.py, ink2/kvtile.py, ink2/relrows.py). The image runs the K / V convolutions and store, the
-# q and r clips and the relative logits as programs of one kernel that reserves the GPU's tensor memory, so each of
-# its processors runs one program of it at a time; as separate kernels they run side by side. The same bytes in the
-# KV cache and the same attention inputs (prompt log-probabilities and greedy texts identical); a 16,384-token
-# chunk's layer takes about 1.9 ms less. Prompt calls from INK2_ATTN_PRO_MIN rows (1,024) take it. image: the
-# image's prologue kernel, as before.
-export INK2_ATTN_PRO=${INK2_ATTN_PRO:-own}
+#   their own (ink2/attnsub.py, ink2/kvtile.py, ink2/relrows.py). The image runs the K / V convolutions and store,
+#   the q and r clips and the relative logits as programs of one kernel that reserves the GPU's tensor memory, so
+#   each of its processors runs one program of it at a time; as separate kernels they run side by side (3.0 -> 1.1 ms
+#   of a 16,384-token chunk's layer). Prompt calls from INK2_ATTN_PRO_MIN rows (1,024) take it. image: the image's
+#   prologue kernel, as before.
+# INK2_ATTN_INPLACE=1: those kernels clip q and r where they lie in the projection's output, so a prompt call
+#   allocates no clipped q (192 MiB of the memory peak at a 16,384-token chunk, which vLLM keeps free 1.75 times).
+#   0: tensors of their own, as the image's step has them.
+# INK2_STAGE_LATE=1: a chunk of more than 8,192 tokens (one that runs outside the CUDA graphs) awaits a layer's
+#   staged experts where the expert step first reads them, and starts the second half of their copy behind the
+#   previous layer's combine (ink2/stage.py): an attention step that is done before the copy no longer waits for it.
+#   0: the second half starts and ends with the attention step, as in 1.8.
+# INK2_CONVSTATE_SINKS=8: the rows of a prompt chunk whose conv state nothing reads again store it into 8 pages in
+#   turn instead of one (ink2/convstate.py): with one page the store is half of a short convolution's time
+#   (16,384 x 4,608 values into 256 KiB from every processor at once). 1: one page, as in 1.8.
+export INK2_ATTN_PRO=${INK2_ATTN_PRO:-own} INK2_ATTN_INPLACE=${INK2_ATTN_INPLACE:-1}
+export INK2_STAGE_LATE=${INK2_STAGE_LATE:-1} INK2_CONVSTATE_SINKS=${INK2_CONVSTATE_SINKS:-8}
 export INK2_FWD_DROP=${INK2_FWD_DROP:-1} INK2_DRAFT_GRAPHS=${INK2_DRAFT_GRAPHS:-used}
 # Expert placement (placement/*.json: tools/mkplace.py, tools/mkplace4.py from decode routing counts). The more experts
 # stay in GPU memory, the fewer rows are read from Grace memory (the slowest part of a decode step at 8-16 requests),
