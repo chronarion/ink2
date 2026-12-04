@@ -143,15 +143,24 @@ def widened(self, md, num_decodes, reqs, rows):
     bt = md.block_table
     src = torch.cat([bt[num_decodes + i, reqs[i][3]:reqs[i][4]] for i in rows])
     widen(kv, src, 0, scratch)
-    new_rows = np.zeros((num_reqs - num_decodes, bt.shape[1]), dtype=np.int32)
+    return scratch.permute(0, 2, 1, 3), scratch_table(bt, num_decodes, num_reqs, reqs, rows)
+
+
+def scratch_table(bt, num_decodes, num_reqs, reqs, rows):
+    """bt with the prefill requests' rows pointing into the scratch: request rows[0]'s pages at 1, 2, ..., the next
+    request's after them; every other entry of those rows 0 (the scratch's zero page). Built on bt's device: a host
+    array copied from pageable memory made the CPU wait for the GPU once it held two requests' rows (128 KiB), in every
+    layer of every step that reads two prompts or more, and the GPU then waited for the CPU (about 2.5 ms a layer)."""
+    full = bt.clone()
+    seg = full[num_decodes:num_reqs]
+    seg.zero_()
     o = 1
     for i in rows:
         _, _, _, lo, hi = reqs[i]
-        new_rows[i, lo:hi] = np.arange(o, o + hi - lo, dtype=np.int32)
+        if hi > lo:
+            seg[i, lo:hi].copy_(torch.arange(o, o + hi - lo, dtype=seg.dtype, device=seg.device))
         o += hi - lo
-    full = bt.clone()
-    full[num_decodes:num_reqs] = torch.from_numpy(new_rows).to(bt.device, non_blocking=True)
-    return scratch.permute(0, 2, 1, 3), full
+    return full
 
 
 def _call_scratch(self, orig, md, q, rel_logits, out, lse, num_splits, use_scheduler, num_decodes, reqs, rows):
