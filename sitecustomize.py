@@ -206,7 +206,10 @@ if os.environ.get("INK2_KV_HOST") == "1":
 
     _after_import("vllm.v1.simple_kv_offload.manager", _kv_host_refresh)
 
-    # Page-in at arrival (INK2_KV_HOST_PAGEIN=1, the default with the tier). A conversation that left GPU memory comes
+    # Page-in at arrival (INK2_KV_HOST_PAGEIN=1; off by default since the API server tokenizes long messages in
+    # pieces (INK2_TOKPAR): the request then reaches the engine about as soon as a page-in would, and on gb300 the
+    # page-in at arrival measured equal at 60K and 22-60 ms later at 240K than the copy at scheduling time, one
+    # sample each). A conversation that left GPU memory comes
     # back as a copy from the host store, but the copy starts when the scheduler first sees the request, after the
     # API server has rendered and tokenized the prompt (1.4 ms per 1,000 tokens: 90 ms at 64K, 390 ms at 256K), and
     # its bookkeeping then runs in front of the request's first step. Here the API server remembers the token ids of
@@ -216,7 +219,7 @@ if os.environ.get("INK2_KV_HOST") == "1":
     # path of a request up to its load and no further: with nothing to load it ends at the lookup, otherwise when its
     # blocks have arrived and are in the prefix cache, where the real request finds them. It never runs a forward. (If
     # the scheduler should schedule one after all, it is an ordinary request for one token.)
-    _PAGEIN = os.environ.get("INK2_KV_HOST_PAGEIN", "1") == "1"
+    _PAGEIN = os.environ.get("INK2_KV_HOST_PAGEIN", "0") == "1"
 
     def _pagein_scheduler(module):
         from vllm.v1.request import RequestStatus
