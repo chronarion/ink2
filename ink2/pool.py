@@ -107,10 +107,8 @@ class Pool:
                 a = off + u * unit * stride
                 b = off + ((u + 1) * unit if u < units - 1 else n) * stride
                 b = -(-b // gran) * gran
-                buf.ensure_committed_range(a, a + gran)
-                heads[u].append(buf._handles[-1])
-                buf.ensure_committed_range(a + gran, b)
-                maps[u].append(buf._handles[-1])
+                heads[u].append(self._commit(buf, a, a + gran))
+                maps[u].append(self._commit(buf, a + gran, b))
                 ranges[u].append((a, a + gran, b))
         self.heads, self.ranges = heads, ranges
         import collections
@@ -213,6 +211,24 @@ class Pool:
             elif ev.query():
                 self._unmap(u)
 
+    @staticmethod
+    def _commit(buf, lo, hi):
+        """one driver allocation mapped at [lo, hi) of the KV cache's reservation (whole granules), with access for
+        this range only (vLLM's own commit grants access over the whole mapped run around it each time, which costs
+        with the run's size); recorded as vLLM records its chunks. Returns the entry."""
+        drv, size = buf._driver, hi - lo
+        handle = drv.create(size, buf.device_index, buf.export_handle_types)
+        try:
+            drv.map(buf.base_ptr + lo, size, handle)
+            drv.set_access(buf.base_ptr + lo, size, buf.device_index)
+        except Exception:
+            drv.release(handle)
+            raise
+        entry = (handle, lo, size)
+        buf._handles.append(entry)
+        buf._mapped_granules.update(range(lo // buf.granularity, hi // buf.granularity))
+        return entry
+
     def _drop(self, entries):
         drv, buf = self.buf._driver, self.buf
         for entry in entries:
@@ -233,8 +249,7 @@ class Pool:
             return got
         for a, m, b in self.ranges[u]:
             lo, hi = (a, m) if head else (m, b)
-            buf.ensure_committed_range(lo, hi)
-            dst.append(buf._handles[-1])
+            dst.append(self._commit(buf, lo, hi))
             self.bytes_out -= hi - lo
             got.append((lo, hi))
         return got
