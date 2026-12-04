@@ -320,6 +320,13 @@ says so if it is below what was asked.
   prompt, say) waited 0.5-1.3 s for a compile the first time it came up. The number is only an upper bound (the
   GEMMs skip the tiles past the last one filled), so it is now rounded up in steps of 1,024 tokens: 9 compiled
   kernels cover every chunk length from 8,193 to 16,384 tokens instead of 257, with the same outputs bit for bit.
+- **Steps that read several prompts no longer wait for the CPU.** With the 8-bit cache, each layer of a prompt chunk
+  widens the pages it reads into a 16-bit buffer and points the attention at that buffer through a block table of its
+  own. The table was filled on the CPU and copied over from ordinary memory: quick for one prompt, but for two or more
+  in one step (a prompt's last chunk beside the next prompt's first, a short question beside a long prompt) the copy
+  made the CPU wait until the GPU had finished everything queued before it, in every layer, and the GPU then waited
+  for the CPU. The table is now filled on the GPU, with the same numbers: on `gb300` 16 prompts of 30K tokens sent at
+  once are read in 17.1 s instead of 18.4 (their first tokens 8% sooner), three in 3.39 s instead of 3.56.
 - **Long messages turned into tokens on several cores.** The image turns a chat's messages into tokens one after
   another on one core, about 1.6 us per token: half a second for a 300K-token conversation before the server starts on
   it, paid again each time the conversation comes back with one more message. Here a message of 16,384 characters or
@@ -406,6 +413,10 @@ Checks run on this release (each profile with its defaults; `gb300` / `rtx` / `r
   159K-token prompts and a needle at three depths of a 129K-token prompt identical in `gb300`, `rtx` and
   `rtx-fast`; in `gb300` also short and resumed prompts (1.5K-6K tokens, and a prompt grown from 5K to 20K tokens
   behind its cached prefix) and the KL test's logits in 32-token steps;
+- the scratch's block table filled on the GPU against the one filled on the CPU: 3,000 random tables equal
+  (`tools/test_scratch_table.py`); the server with and without it (`gb300`): prompt log-probabilities and greedy texts
+  identical (and identical to 1.9), 16 x 30K-token prompts at once 16/16, short prompts beside 8 decoding requests
+  23/23;
 - long messages tokenized in pieces against the image's tokenization: the same ids for 4,606 texts cut at all of
   their 306,206 safe points (wiki text, Chinese, code, chats, random strings) and for 40 rendered conversations
   (`tools/test_tokpar.py`); the server with and without it: the same texts, log-probabilities and prompt lengths for 26
@@ -638,7 +649,7 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `tools/test_attn_pro.py` | those kernels, and the attention step with them, against the image's: KV cache, convolution state, clipped queries, relative-position logits and outputs bit for bit |
 | `tools/test_stage_order.py` | the order of a prompt chunk's staging, without a GPU: an expert step reads the buffer only behind both halves of its copy, each half starts only when its place in the buffer is free, the attention waits for no copy |
 | `ink2/convstate.py`, `tools/test_convstate_sinks.py` | short-convolution state pages only where they are read again; the spare pages' bookkeeping, without a GPU |
-| `tools/test_kv8_store.py`, `test_kv8_decode.py`, `test_kv8_prompt.py`, `test_kv8_cvt.py` | `KV_BITS=8`'s tests: the store against a reference, the decode and prompt paths against the image's kernels on the widened numbers (bit for bit), the decode kernel's widening for every 8-bit number and scale |
+| `tools/test_kv8_store.py`, `test_kv8_decode.py`, `test_kv8_prompt.py`, `test_kv8_cvt.py`, `test_scratch_table.py` | `KV_BITS=8`'s tests: the store against a reference, the decode and prompt paths against the image's kernels on the widened numbers (bit for bit), the decode kernel's widening for every 8-bit number and scale; the prompt path's block table filled on the GPU against the host-built one |
 | `placement/gen-count196-s16.json`, `gen-count205-s16.json` | `gb300`'s placements with the 8-bit KV cache: 10,464 experts in GPU memory beside the draft model (the default), 10,928 without it (`SPEC=`) |
 | `placement/gen-count197-s16.json` ... `gen-count209-s16.json` | larger ones, taken with `MAXBT=8192` (`gen-count201`, `gen-count209` with `SPEC=`), a smaller `MAXLEN` or a smaller `KV_STREAMS` |
 | `placement/gen-count187-s16.json`, `gen-count189-s16.json` | `gb300`'s placements with `KV_BITS=16` and `SPEC=`: 9,968 experts in GPU memory (187 GiB as bytes, 183.4 GiB with 6-bit scale codes) and 10,096 (with `MAXBT=8192`) |
