@@ -121,6 +121,7 @@ class Pool:
         self.since = {}             # unit -> when it started to drain
         self.avoid = {}             # unit -> not chosen again before this time (it did not drain in STUCK_S seconds)
         self.left_at = 0.0          # when units last left
+        self.prev_tokens = 0        # tokens of the forward before this one (the one a departure would wait for)
         self.said_at = 0.0
         self.quiet_until = 0.0      # no unit starts to drain before this time (an allocation has just had to wait)
         self.full = None
@@ -365,9 +366,10 @@ class Pool:
         self.stats["undrained"] += 1
         return len(blocks)
 
-    def poll(self, main):
+    def poll(self, main, chunk=False):
         """before a forward: draining units whose blocks are all out get an event on the forward's stream; the units
-        whose event has passed leave, together"""
+        whose event has passed leave, together, but not beside a prompt chunk (a departure waits for the step on the
+        GPU; behind a chunk that wait costs the prompt the next chunk's preparation, behind a decode step a few ms)"""
         if DRAINING not in self.state:
             return
         ready, now = [], time.monotonic()
@@ -389,7 +391,7 @@ class Pool:
                 ev.record(main)
             elif ev.query():
                 ready.append(u)
-        if ready and (STORM or now - self.left_at >= LEAVE_S):
+        if ready and (STORM or (now - self.left_at >= LEAVE_S and not chunk)):
             self._leave(ready[:BATCH], main)
 
     @staticmethod
@@ -623,11 +625,14 @@ class Pool:
         return n
 
     # ---- the policy's slow side: lend
-    def plan(self, main):
-        """before a forward (the runner's hook, after the pager's tick): units that can leave"""
+    def plan(self, main, tokens=0):
+        """before a forward of `tokens` tokens (the runner's hook, after the pager's tick): units that can leave"""
         if not self.active:
             return
         self.ticks += 1
+        from ink2 import grow
+        chunk = grow.HOLD > 0 and max(tokens, self.prev_tokens) >= grow.HOLD    # (this forward or the one on the GPU)
+        self.prev_tokens = tokens
         if self.ticks % 4096 == 0 or self.ticks == 256:
             _LOG(f"forward {self.ticks}: {self.report()}")
         if STORM and self.ticks % STORM == 0:
@@ -638,7 +643,7 @@ class Pool:
         now = time.monotonic()
         if self.holds and self.holds[0][0] <= now:
             self.expire(now)
-        self.poll(main)
+        self.poll(main, chunk)
         leaving = self.state.count(DRAINING)
         n = min((MAX_OUT or (len(self.state) - KEEP)) - self.out - leaving, DRAINS - leaving)
         if n >= 1 and now >= self.quiet_until:

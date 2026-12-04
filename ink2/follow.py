@@ -513,7 +513,7 @@ def install_runner_hook():
             if _grow.ENABLE:                                # the growing hot parts' pager, after this tick's swaps
                 _grow.tick(n)
                 if _pool.POOL is not None:                  # and the KV cache's units that can leave
-                    _pool.POOL.plan(torch.cuda.current_stream())
+                    _pool.POOL.plan(torch.cuda.current_stream(), n)
         return orig(self, scheduler_output, *args, **kwargs)
     cls.execute_model = execute_model
     if _grow.ENABLE and hasattr(cls, "sample_tokens"):
