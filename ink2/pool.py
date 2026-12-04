@@ -441,7 +441,9 @@ def patch_kv_manager(module):
     allocate, free = cls.allocate_slots, cls.free
 
     def free_(self, request):
-        if HOLD_S > 0 and POOL.active and self.block_pool is POOL.pool:
+        # only a request that has ended is held: the scheduler frees a preempted request's blocks through here too
+        # (while its status still says running), and those must go back to the pool at once
+        if HOLD_S > 0 and POOL.active and self.block_pool is POOL.pool and request.is_finished():
             POOL.hold(self, request)
         return free(self, request)
     cls.free = free_
@@ -453,7 +455,8 @@ def patch_kv_manager(module):
         from ink2 import grow
         main = grow.main_stream()
         units = 1
-        while out is None and main is not None and (POOL.out or DRAINING in POOL.state):
+        # (held blocks yield too, after the units: also when no unit is out)
+        while out is None and main is not None and (POOL.out or DRAINING in POOL.state or POOL.holds):
             if not POOL.take_back(units, main):
                 break
             out = allocate(self, request, *args, **kwargs)
