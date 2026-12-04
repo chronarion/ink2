@@ -9,15 +9,23 @@ tokens in all), one driver allocation per unit and segment. A unit is then one o
   KV        in vLLM's block pool: its blocks are free, cached or in use
   DRAINING  on its way out: its free blocks are taken out of the pool (cached contents are dropped: the host tier has
             them), blocks still in use follow as they are freed, and nothing new is allocated in it
-  OUT       every block is out and every forward issued before that has completed: its memory is unmapped and counts
-            for the hot parts' budget (ink2/grow.py commits expert slots against it)
-  (back)    mapped again, zeroed in stream order, its blocks appended to the pool's free queue
+  OUT       every block is out and every forward issued before that has completed: its memory is released and counts
+            for the hot parts' budget (ink2/grow.py commits expert slots against it); one shared zeroed allocation is
+            mapped over its addresses instead, read-only
+  (back)    its own memory mapped again, zeroed in stream order, its blocks appended to the pool's free queue
 
 The unit that leaves is the highest one whose blocks are all free at that moment; if none is, the highest unit
-drains. The lowest unit that is out comes back first. The first granule of a unit that is out stays mapped in every
-segment (18 MiB) as long as the unit below it is not out: a KV kernel that reads a little past the last block it
-addresses then still reads memory. Nothing is copied when a unit leaves or returns; what moves is which use the bytes
-are mapped for.
+drains. The lowest unit that is out comes back first. Nothing is copied when a unit leaves or returns; what moves is
+which use the bytes are mapped for.
+
+Why a unit that is out still reads as zeros: kernels read blocks that no request owns. vLLM's forward tables keep,
+past a request's last block, the block ids an earlier and longer request left in that row, and an attention kernel
+can load such a block's first bytes (masked: its values never count). With the whole cache mapped that read is
+harmless; with a unit's memory gone it faulted (12-03, arms s-pool and s-pool-dbg1: Xid 31, a kernel's read at the
+first byte of a block of the unit that had left a moment before). So a unit that is out is never left unmapped: the
+stand-in (one allocation of a unit's per-segment size, mapped at every such range) reads as zeros, and a write there
+faults. Its range changes hands only while the forward's stream is idle: between the two driver calls nothing is
+mapped there.
 
 Conversations that have just ended keep their blocks for INK2_GROW_POOL_HOLD seconds (30): four returns in five follow
 a tool call within seconds (the agent benchmark's plans), and a unit that holds such blocks does not leave. When the
@@ -68,10 +76,11 @@ class Pool:
         self.unit = 0               # blocks per unit
         self.unit_bytes = 0
         self.state = []             # per unit
-        self.maps = []              # per unit: [(handle, offset, size)] of its body while mapped
-        self.heads = []             # per unit: the same for its first granule in every segment
-        self.ranges = []            # per unit: [(head start, body start, end)] byte ranges, one per segment
-        self.bytes_out = 0          # device memory unmapped now
+        self.maps = []              # per unit: [(handle, offset, size)], one per segment, while it is the cache's
+        self.ranges = []            # per unit: [(start, end)] byte ranges, one per segment
+        self.stand = None           # (handle, size): the zeroed allocation mapped over units that are out
+        self.stood = []             # per unit: [(offset, size)] where the stand-in is mapped
+        self.bytes_out = 0          # device memory released now
         self.holds = None           # deque of (expiry, blocks): finished requests' blocks, pinned for a while
         self.held = 0
         self.owned = []             # per unit: blocks out of the pool
@@ -105,16 +114,17 @@ class Pool:
         torch.cuda.synchronize()
         units = n // unit                           # whole units; the blocks behind them stay with unit `units - 1`
         buf.release_physical()
-        maps, heads, ranges = ([[] for _ in range(units)] for _ in range(3))
+        maps, ranges = ([[] for _ in range(units)] for _ in range(2))
         for off, stride in zip(kv.segment_offsets, kv.segment_strides):
             for u in range(units):
                 a = off + u * unit * stride
                 b = off + ((u + 1) * unit if u < units - 1 else n) * stride
                 b = -(-b // gran) * gran
-                heads[u].append(self._commit(buf, a, a + gran))
-                maps[u].append(self._commit(buf, a + gran, b))
-                ranges[u].append((a, a + gran, b))
-        self.heads, self.ranges = heads, ranges
+                maps[u].append(self._commit(buf, a, b))
+                ranges[u].append((a, b))
+        self.ranges = ranges
+        self.stand = self._zero_handle(buf, max(b - a for r in ranges for a, b in r))
+        self.stood = [[] for _ in range(units)]
         import collections
         self.holds = collections.deque()
         self.full = kv.buffer.full_view()
@@ -130,7 +140,7 @@ class Pool:
         if TRACE:
             _LOG(f"trace: KV reservation 0x{buf.base_ptr:x} + 0x{buf.reserved_size:x}; {n} blocks; segment offsets "
                  f"{[hex(o) for o in kv.segment_offsets]}, block strides {sorted(set(kv.segment_strides))}; unit u of segment "
-                 f"k: [base + off_k + u * {unit} * stride, + {unit} * stride), head granule first")
+                 f"k: [base + off_k + u * {unit} * stride, + {unit} * stride)")
 
     def bind(self, scheduler):
         if self.pool is None and self.kv is not None:
@@ -217,7 +227,7 @@ class Pool:
                 ev = self.event[u] = torch.cuda.Event()
                 ev.record(main)
             elif ev.query():
-                self._unmap(u)
+                self._unmap(u, main)
 
     @staticmethod
     def _commit(buf, lo, hi):
@@ -249,41 +259,54 @@ class Pool:
             self.bytes_out += size
         del entries[:]
 
-    def _back(self, u, head):
-        """map the head granules (head) or the body of unit u again; returns the byte ranges mapped"""
-        buf, got = self.buf, []
-        dst = self.heads[u] if head else self.maps[u]
-        if dst:
-            return got
-        for a, m, b in self.ranges[u]:
-            lo, hi = (a, m) if head else (m, b)
-            dst.append(self._commit(buf, lo, hi))
-            self.bytes_out -= hi - lo
-            got.append((lo, hi))
-        return got
+    @staticmethod
+    def _zero_handle(buf, size):
+        """the stand-in for units that are out: one driver allocation of `size` bytes, zeroed. Returns (handle, size)"""
+        drv = buf._driver
+        handle = drv.create(size, buf.device_index, 0)
+        tmp = drv.reserve(size)
+        try:
+            drv.map(tmp, size, handle)
+            try:
+                drv.set_access(tmp, size, buf.device_index)
+                if torch.cuda.is_available():
+                    from vllm.utils.extensible_tensor import uint8_tensor_from_ptr
+                    uint8_tensor_from_ptr(tmp, size, buf.device_index).zero_()
+                    torch.cuda.synchronize()
+            finally:
+                drv.unmap(tmp, size)
+        except Exception:
+            drv.release(handle)
+            raise
+        finally:
+            drv.free_reserved(tmp, size)
+        return handle, size
 
-    def _heads(self, u):
-        """the head granules of units u and u + 1 as the rule wants them: mapped unless the unit is out and the unit
-        below it is out too. Returns the byte ranges mapped anew."""
-        got = []
-        for v in (u, u + 1):
-            if not 0 < v < len(self.state):
-                continue
-            want = self.state[v] != OUT or self.state[v - 1] != OUT
-            if want and not self.heads[v]:
-                got += self._back(v, True)
-            elif not want and self.heads[v]:
-                self._drop(self.heads[v])
-        return got
+    def _stand_in(self, u):
+        """the zeroed stand-in mapped over unit u's ranges, read-only"""
+        drv, buf = self.buf._driver, self.buf
+        handle, size = self.stand
+        for a, b in self.ranges[u]:
+            assert b - a <= size
+            drv.map(buf.base_ptr + a, b - a, handle)
+            _read_only(drv, buf.base_ptr + a, b - a, buf.device_index)
+            self.stood[u].append((a, b - a))
 
-    def _unmap(self, u):
-        """unit u's memory goes: its body; its head stays as a guard while the unit below is not out"""
+    def _stand_out(self, u):
+        drv, buf = self.buf._driver, self.buf
+        for a, size in self.stood[u]:
+            drv.unmap(buf.base_ptr + a, size)
+        self.stood[u] = []
+
+    def _unmap(self, u, main):
+        """unit u leaves: its memory is released and the stand-in takes its addresses (see the module's text), with
+        the forward's stream idle while they change hands"""
         if TRACE:
-            _LOG(f"trace: unit {u} out at forward {self.ticks}, t {time.monotonic():.3f}; heads mapped: "
-                 f"{[v for v in range(len(self.state)) if self.heads[v]][-6:]}")
+            _LOG(f"trace: unit {u} out at forward {self.ticks}, t {time.monotonic():.3f}")
+        main.synchronize()
         self._drop(self.maps[u])
+        self._stand_in(u)
         self.state[u] = OUT
-        self._heads(u)
         self.event.pop(u, None)
         self.out += 1
         self.stats["lent"] += 1
@@ -291,18 +314,19 @@ class Pool:
         grow.set_budget(self.lent_bytes())
 
     def _map(self, u, main):
-        """a unit's memory again: mapped, zeroed on the forward's stream, its blocks back in the pool; the unit above,
-        if it is out, gets its head back as the new guard"""
+        """a unit's own memory again (the stand-in leaves its addresses with the forward's stream idle), zeroed on the
+        forward's stream, its blocks back in the pool"""
         if TRACE:
             _LOG(f"trace: unit {u} back at forward {self.ticks}, t {time.monotonic():.3f}")
-        self._back(u, True)
-        self._back(u, False)
-        got = [(a, b) for a, _, b in self.ranges[u]]        # (a head that stayed mapped as a guard is zeroed as well)
+        main.synchronize()
+        self._stand_out(u)
+        for a, b in self.ranges[u]:
+            self.maps[u].append(self._commit(self.buf, a, b))
+            self.bytes_out -= b - a
         self.state[u] = DRAINING                    # (mapped; its blocks are still owned here)
-        got += self._heads(u)
         with torch.cuda.stream(main):
-            for lo, hi in got:
-                self.full[lo:hi].zero_()
+            for a, b in self.ranges[u]:
+                self.full[a:b].zero_()
         self.out -= 1
         self._undrain(u)
         self.stats["back"] += 1
@@ -319,7 +343,7 @@ class Pool:
                 got += self._undrain(u)
                 units -= 1
         back = [u for u, st in enumerate(self.state) if st == OUT][:max(units, 0)]
-        need = sum(b - a for u in back for a, _, b in self.ranges[u])
+        need = sum(b - a for u in back for a, b in self.ranges[u])
         if back and grow.shrink_to(max(0, self.bytes_out - need), main):
             for u in back:
                 self._map(u, main)
@@ -424,6 +448,30 @@ class Pool:
                 f"{sum(1 for s in self.state if s == DRAINING)} draining; {st['lent']} left and {st['back']} came back; "
                 f"{st['take_back']} take-backs, {st['take_back_ms'] / n:.1f} ms on average, worst {st['worst_ms']:.1f} ms; "
                 f"{self.latency()}")
+
+
+_RO = {"ok": None}
+
+
+def _read_only(drv, ptr, size, device_index):
+    """read-only access to a mapped range (CU_MEM_ACCESS_FLAGS_PROT_READ through the driver's own binding); the
+    driver's read-write access if that is refused (said once)"""
+    if _RO["ok"] is not False:
+        try:
+            import ctypes
+            from vllm.utils import vmm_driver as vd
+            desc = vd._MemAccessDesc()
+            desc.location.type = vd._MEM_LOCATION_TYPE_DEVICE
+            desc.location.id = device_index
+            desc.flags = 1
+            drv._check(drv._fns["set_access"](ptr, size, ctypes.byref(desc), 1))
+            _RO["ok"] = True
+            return
+        except Exception as e:  # noqa: BLE001
+            if _RO["ok"] is None:
+                _LOG(f"read-only access refused ({e!r}): the stand-in is mapped read-write")
+            _RO["ok"] = False
+    drv.set_access(ptr, size, device_index)
 
 
 POOL = Pool() if ENABLE else None
