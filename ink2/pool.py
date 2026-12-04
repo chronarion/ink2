@@ -217,6 +217,8 @@ class Pool:
     def poll(self, main):
         """before a forward: draining units whose blocks are all out get an event on the forward's stream; units
         whose event has passed are unmapped"""
+        if DRAINING not in self.state:
+            return
         for u, st in enumerate(self.state):
             if st != DRAINING:
                 continue
@@ -418,7 +420,7 @@ class Pool:
             self.expire(time.monotonic())
         self.poll(main)
         limit = MAX_OUT or (len(self.state) - KEEP)
-        leaving = sum(1 for st in self.state if st == DRAINING)
+        leaving = self.state.count(DRAINING)
         free_units = self.pool.get_num_free_blocks() // self.unit
         from ink2 import grow
         if (free_units >= SPARE + 1 and self.out + leaving < limit and not leaving

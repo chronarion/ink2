@@ -489,7 +489,7 @@ def set_budget(budget):
         taken += 1
     for l, g in ls.items():
         g.target = tgt[l]
-    _S["taken"], _S["budget"] = taken, budget
+    _S["taken"], _S["budget"], _S["used"] = taken, budget, used
     _S["dirty"] = True
 
 
@@ -499,7 +499,9 @@ def wants(budget, unit):
     taken = _S.get("taken", 0)
     if taken >= len(order):
         return False
-    used = sum(n for _, _, n in order[:taken]) * 1.02
+    used = _S.get("used")
+    if used is None:
+        used = sum(n for _, _, n in order[:taken]) * 1.02
     return used + order[taken][2] * 1.02 > budget
 
 
@@ -534,6 +536,7 @@ def shrink_to(budget, main):
     while _S["bytes"] > budget and _S.get("taken", 0) > 0:      # (the estimate was short: one more step goes)
         order = _order()
         _S["taken"] -= 1
+        _S["used"] = None                           # (wants() sums the steps again)
         l, hi, _ = order[_S["taken"]]
         g = ls[l]
         g.target = max(g.H, min(g.target, hi - CHUNK if hi - CHUNK >= g.H else g.H))
