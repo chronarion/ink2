@@ -45,7 +45,10 @@ Giving memory back is driven by the allocation itself: when vLLM cannot allocate
 are out, take_back() runs inside that call (the scheduler and the model runner are one thread): the pager lowers
 expert bounds, waits for the forwards that could still read those slots, releases their memory, maps units, zeroes
 them, returns their blocks, and the allocation is tried again. A request therefore never waits a step longer for
-blocks than it does today, and a running request is never preempted for blocks that the hot parts hold.
+blocks than it does today, and a running request is never preempted for blocks that the hot parts hold. A request
+that is about to get its first blocks takes back what its whole prompt needs before its first chunk (admit()),
+counted by vLLM's own block count: blocks per token differ with a request's length (KV groups of 4- and 64-token
+blocks, some keeping a window only), so the failing allocation is the fallback, not the rule.
 What the cache needs, in blocks: the ones in use (running requests and holds), the prompts still to be read (of
 running and waiting requests: that memory is never lent), and INK2_GROW_POOL_SPARE units of free blocks. Units start
 to drain only for what the pool has had free beyond that for INK2_GROW_POOL_AFTER seconds; the blocks still in use in
@@ -563,6 +566,29 @@ class Pool:
             st["worst_ms"] = max(st["worst_ms"], ms)
         return got
 
+    def admit(self, mgr, request, args, kwargs):
+        """a request is about to get its first blocks: if its whole prompt (and the other prompts still to be read)
+        will not fit in the free blocks, the memory comes back now, in front of its first chunk. A take-back in the
+        middle of a prompt waits for the chunk on the GPU and leaves the next chunk's preparation without a step to
+        hide behind (12-04, arm g-prof-pool-gb: a new 64K prompt read 128 ms longer for one such wait; here the GPU
+        is idle or inside a decode step)."""
+        from ink2 import grow
+        main = grow.main_stream()
+        if main is None:
+            return
+        exact = self.short_now(mgr, request, args, kwargs)
+        if exact is None:
+            return
+        need = exact[1] + self.prompt_need(request) + 1 - mgr.block_pool.get_num_free_blocks()
+        if need <= 0:
+            return
+        t0, s0 = time.perf_counter(), grow._S.get("sync_s", 0.0)
+        n = self.take_back(need, main)
+        if n:
+            ms = (time.perf_counter() - t0) * 1e3
+            self.stats["admit"] = self.stats.get("admit", 0) + 1
+            self.waited_for(ms, ms - (grow._S.get("sync_s", 0.0) - s0) * 1e3, n, 1, True)
+
     # ---- finished requests keep their blocks for a while
     def hold(self, manager, request):
         try:
@@ -684,7 +710,8 @@ class Pool:
                 f"drain in time); {st['dropped']} cached blocks "
                 f"dropped with them; {st['take_back']} take-backs, {st['take_back_ms'] / n:.1f} ms on average, worst "
                 f"{st['worst_ms']:.1f} ms ({st.get('map_n', 0)} units mapped again in {st.get('map_ms', 0.0):.0f} ms, the hot "
-                f"parts' releases before them {st.get('shrink_ms', 0.0):.0f} ms); {self.latency()}")
+                f"parts' releases before them {st.get('shrink_ms', 0.0):.0f} ms; {st.get('admit', 0)} of the take-backs in "
+                f"front of a prompt's first chunk); {self.latency()}")
 
 
 _RO = {"ok": None}
@@ -780,6 +807,13 @@ def patch_kv_manager(module):
         cls.pop_blocks_for_free = pop_blocks_for_free
 
     def allocate_slots(self, request, *args, **kwargs):
+        if (POOL.active and POOL.exact is not False and (POOL.out or DRAINING in POOL.state)
+                and request.num_computed_tokens == 0 and request.num_prompt_tokens > 0):
+            try:                                    # (a request's first blocks: see admit())
+                POOL.admit(self, request, args, kwargs)
+            except Exception as e:  # noqa: BLE001
+                POOL.exact = False
+                _LOG(f"take-back at admission failed ({e!r}): memory comes back when an allocation fails, as before")
         out = allocate(self, request, *args, **kwargs)
         if out is not None or not POOL.active:
             return out
