@@ -243,14 +243,14 @@ says so if it is below what was asked.
   streams in every layer. vLLM's preview keeps its inputs like attention keys and values, one 32 KB slot per token and
   layer, and reserves room for a whole prompt chunk per request in all 48 layers. But a convolution only ever looks
   back 3 tokens, so only the last few tokens of each step (and the points where a cached prompt can be resumed) need a
-  real slot; here every other token's state goes to one shared scratch page. The outputs are unchanged bit for bit
+  real slot; here every other token's state goes to a few shared scratch pages. The outputs are unchanged bit for bit
   (prompt log-probabilities and greedy texts identical), the KV cache holds 35% more tokens in the same memory at the
   same chunk size, and a request at the full
   1M-token context no longer needs more room than the GPU has when prompts are read in larger chunks.
 - **The memory goes where it pays.** The KV cache keeps room for one request at the full 1M tokens plus 4%, so 16
   requests of 64K tokens fit too
   (`KV_STREAMS`; the start-up rule's estimate of the cache was within 0.3% of the measured cache in every launch
-  checked); vLLM may use 0.985 of the GPU's memory (measured to leave at least 3.4 GiB free under load), and
+  checked); vLLM may use 0.985 of the GPU's memory (measured to leave at least 3.1 GiB free under load), and
   everything else holds experts (`rtx-fast` keeps its own set and gives the rest to the cache, see
   [A larger KV cache](#a-larger-kv-cache)). At the start `ink2.sh` picks the largest of the profile's placements that
   still leaves the KV cache its room, from the GPU's free memory, and `KV_STRICT=1` refuses to start below it. `gb300`
@@ -290,6 +290,35 @@ says so if it is below what was asked.
   are the same bit for bit with the buffer on or off; it comes out of the experts kept in GPU memory, not out of the
   KV cache. `MAXBT=8192` halves the chunks and gives the memory to experts instead (faster generation at 8-16
   requests, slower prompts).
+- **The rest of a prompt chunk's layer.** Besides the experts, a layer sets up its attention (keys and values
+  convolved, clipped and stored; queries clipped; relative-position logits), runs it, and runs two short convolutions
+  and two residual mixes. Four things there cost more than they had to, and none of the fixes changes a bit of the
+  output:
+  - The image does the set-up in one kernel whose relative-position part uses the GPU's tensor memory, and a
+    processor runs only one program at a time of a kernel that uses tensor memory: for a 16,384-token chunk 262,144
+    small programs wait in line, most of which never touch it. Here the keys and values, the clips and the
+    relative-position logits are kernels of their own that run side by side (1.1 ms of a layer instead of 3.0).
+  - The copy of the next layer's experts started and ended with the attention, which was as long as the copy. With
+    a shorter attention it would only have waited. Now the copy starts when the previous layer is done and is awaited
+    where the expert step first reads it.
+  - A short convolution keeps its inputs for the next step. A prompt chunk needs that only for its last few tokens,
+    and all its other rows wrote theirs into one spare page that nothing reads, 16,384 rows from every processor at
+    once: half of the convolutions' time. They now take eight spare pages in turn (0.38 ms per layer for both
+    convolutions instead of 0.62).
+  - The clipped queries are written over the unclipped ones instead of into 192 MiB of their own, which the KV cache
+    gets (about 6,800 tokens more).
+
+  Together they read prompts 8-14% faster (lil-bench's 32K- and 128K-token prompts against 1.8 with the same expert
+  placement: `gb300` +13.9% / +11.2%, `rtx` +13.0% / +10.6%, `rtx-fast` +10.2% / +7.8%); generation is as fast as
+  before, and prompt log-probabilities, greedy texts, long greedy continuations and needles are identical in all
+  three profiles. The GPU reads prompts at its power limit, so time won by doing the same work more densely comes back
+  only in part: the attention's set-up takes a third of its time, a whole layer about 15% less.
+- **New prompt lengths compile nothing.** A prompt chunk of more than 8,192 tokens runs outside the CUDA graphs,
+  and the image compiles its routing kernel for the number of tiles the chunk's expert GEMMs may need, a number
+  that changes every 32 tokens: each new length of such a chunk (the 13,616-token last chunk of a 30,000-token
+  prompt, say) waited 0.5-1.3 s for a compile the first time it came up. The number is only an upper bound (the
+  GEMMs skip the tiles past the last one filled), so it is now rounded up in steps of 1,024 tokens: 9 compiled
+  kernels cover every chunk length from 8,193 to 16,384 tokens instead of 257, with the same outputs bit for bit.
 - **Short convolution and residual mix in one kernel (`rtx-fast`).** The image has a fused kernel for the short
   convolution and the following attention-residual mix, used only when the model is split over several GPUs.
   `rtx-fast` uses it on one GPU too: two kernels per layer instead of four, 4-6% more decode steps per second. It adds
@@ -359,6 +388,14 @@ Checks run on this release (each profile with its defaults; `gb300` / `rtx` / `r
   prompt identical in `gb300` (also with `KV_BITS=16`), `rtx` and `rtx-fast`; and each profile's default launch,
   with its larger expert set, against the same profile with fewer experts in GPU memory: prompt log-probabilities and
   greedy texts identical in all three;
+- the faster prompt chunks (the attention's set-up as kernels of their own, the queries clipped in place, the copy
+  awaited at the expert step, the spare pages) against 1.8 with the same expert placements: prompt
+  log-probabilities (8,511 and 15,684 positions), greedy texts (12 prompts), greedy continuations of 22K-, 53K- and
+  159K-token prompts and a needle at three depths of a 129K-token prompt identical in `gb300`, `rtx` and
+  `rtx-fast`; in `gb300` also short and resumed prompts (1.5K-6K tokens, and a prompt grown from 5K to 20K tokens
+  behind its cached prefix) and the KL test's logits in 32-token steps;
+- the coarse expert plans of long prompt chunks against the image's plans: prompt log-probabilities of 25K-, 30K-
+  and 41K-token prompts and the greedy continuation of a 159K-token prompt identical in `gb300`;
 - the tie rule: greedy continuations of a 159K- and a 534K-token prompt identical with the expert set fixed and with
   two random swaps per layer before every step (without the rule only 13 of 48 tokens matched after the 159K one);
 - `rtx-fast` started from two different state directories: greedy texts (12 prompts), prompt log-probabilities
@@ -518,9 +555,14 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `INK2_SF6` | 1 (with `INK2_MEGA=1`) | the block scales of the 4-bit experts in GPU memory as 6-bit codes: an expert takes 2.8% less there, with the same outputs bit for bit (the decode kernel reads the codes as they are; prompt chunks unpack a layer's codes into one shared buffer first); 0: scale bytes |
 | `ALLOC_CONF` | `expandable_segments:True` | PyTorch's allocator options for the server (`PYTORCH_CUDA_ALLOC_CONF`): about 1.5 GiB more free GPU memory under load; empty: PyTorch's defaults |
 | `INK2_STAGE_GB` | 3.0 (1.5 per 8,192 tokens of `MAXBT`; at `MAXBT=8192` and below 1.5, `rtx-fast`: 1.0) | the prompt staging buffer in GB (0: off) |
-| `INK2_STAGE_MIN` | 2048 | prompt chunks of at least this many tokens use the staging buffer |
+| `INK2_STAGE_MIN` | 1024 | prompt chunks of at least this many tokens use the staging buffer |
 | `INK2_ARENA` | 1 | the 8-bit KV cache's prompt buffer (used inside a layer's attention) and the staging path's buffers (used inside its expert step) share one block of GPU memory; 0: a block each |
 | `INK2_ATTN_SUB` | 4096 | a prompt chunk's attention works on at most this many query rows at a time (its relative-position logits and its output); 0: the whole chunk at once |
+| `INK2_ATTN_PRO` | `own` | the set-up of a prompt chunk's attention (keys and values convolved, clipped and stored; queries clipped; relative-position logits) as kernels of their own, which run side by side; `image`: the image's one kernel, of which a processor runs one program at a time |
+| `INK2_ATTN_INPLACE` | 1 | those kernels clip the queries where the projection wrote them, so a prompt chunk allocates no clipped copy (192 MiB of its memory peak at 16,384 tokens); 0: a copy |
+| `INK2_STAGE_LATE` | 1 | a prompt chunk of more than 8,192 tokens waits for a layer's staged experts where its expert step first reads them, and starts the second half of their copy as soon as the previous layer is done; 0: the second half starts and ends with the layer's attention, as in 1.8 |
+| `INK2_CONVSTATE_SINKS` | 8 | rows whose convolution inputs no later step reads store them into this many spare pages in turn; 1: one page for all of them, as in 1.8 (half of a prompt chunk's short-convolution time) |
+| `INK2_PLAN_STEP` | 32 | a prompt chunk of more than 8,192 tokens rounds its expert GEMMs' tile count up to a multiple of this many tiles (1,024 tokens of chunk), so that its routing kernel is compiled for 9 chunk lengths instead of 257, with the same outputs bit for bit; 0: the image's plans |
 | `INK2_DRAFT_FEATS` | 1 | the draft model's input features are written straight into its own buffer; 0: copies first, as the image does |
 | `INK2_FWD_DROP` | 1 | tensors are let go once they are not read again (the previous layer's when the next starts, the attention's inputs once projected); 0: as the image |
 | `INK2_DRAFT_GRAPHS` | used | the draft step's CUDA graphs only for the request counts that draft; `all`: for 1-32 requests |
@@ -570,7 +612,12 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `tools/mkplace.py`, `mkplace4.py`, `mkplace_small.py`, `plsize.py` | a placement from routing counts and a GPU memory budget; the RTX band of `rtx`; a smaller GPU set around a band that stays (`long-rtx-fast`); what a placement takes in GPU memory |
 | `ink2/kv8.py`, `ink2/kv8attn.py`, `ink2/kv8prompt.py` | `KV_BITS=8`: the 8-bit cache's layout and its store; the decode and draft attention kernel that widens it; the prompt chunks' 16-bit buffer |
 | `ink2/arena.py`, `ink2/attnsub.py`, `ink2/peak.py` | the memory of a prompt chunk: one block for the attention's and the expert step's buffers; the prompt attention in pieces of query rows; the draft model's features written in place and the previous layer's tensors let go |
+| `ink2/kvtile.py`, `ink2/relrows.py` | the set-up of a prompt chunk's attention: the key / value store, the query and relative-position clips and the relative-position logits as kernels of their own |
+| `ink2/plancap.py`, `tools/test_plancap.py` | the expert GEMMs' plan of a long prompt chunk in coarse steps; its test without a GPU |
 | `tools/test_attn_sub.py` | the prompt attention in pieces against the image's attention step: output, KV cache and convolution state bit for bit |
+| `tools/test_attn_pro.py` | those kernels, and the attention step with them, against the image's: KV cache, convolution state, clipped queries, relative-position logits and outputs bit for bit |
+| `tools/test_stage_order.py` | the order of a prompt chunk's staging, without a GPU: an expert step reads the buffer only behind both halves of its copy, each half starts only when its place in the buffer is free, the attention waits for no copy |
+| `ink2/convstate.py`, `tools/test_convstate_sinks.py` | short-convolution state pages only where they are read again; the spare pages' bookkeeping, without a GPU |
 | `tools/test_kv8_store.py`, `test_kv8_decode.py`, `test_kv8_prompt.py`, `test_kv8_cvt.py` | `KV_BITS=8`'s tests: the store against a reference, the decode and prompt paths against the image's kernels on the widened numbers (bit for bit), the decode kernel's widening for every 8-bit number and scale |
 | `placement/gen-count196-s16.json`, `gen-count205-s16.json` | `gb300`'s placements with the 8-bit KV cache: 10,464 experts in GPU memory beside the draft model (the default), 10,928 without it (`SPEC=`) |
 | `placement/gen-count197-s16.json` ... `gen-count209-s16.json` | larger ones, taken with `MAXBT=8192` (`gen-count201`, `gen-count209` with `SPEC=`), a smaller `MAXLEN` or a smaller `KV_STREAMS` |
