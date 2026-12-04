@@ -516,3 +516,12 @@ def install_runner_hook():
                     _pool.POOL.plan(torch.cuda.current_stream())
         return orig(self, scheduler_output, *args, **kwargs)
     cls.execute_model = execute_model
+    if _grow.ENABLE and hasattr(cls, "sample_tokens"):
+        orig_sample = cls.sample_tokens
+
+        def sample_tokens(self, *args, **kwargs):
+            # the copies the pager decided before this step's forward start now, behind the forward's pass through the
+            # model: beside sampling and drafting, which read no experts from Grace memory (ink2/grow.py issue())
+            _grow.issue()
+            return orig_sample(self, *args, **kwargs)
+        cls.sample_tokens = sample_tokens

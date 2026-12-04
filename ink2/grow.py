@@ -25,9 +25,14 @@ to that master, so masters and slots never disagree.
 Moving the bound while the server runs (the pager, tick()): before every forward, on the forward's thread,
   1. a promotion whose copy is complete raises its layer's word;
   2. a layer whose target lies below its bound gets its word lowered (at once: nothing waits for a demotion);
-  3. layers below their target start the next copy, at most INK2_GROW_STEP experts per forward in all, on a side
-     stream behind everything the forward's stream has issued (a swap may just have written those masters).
-A slot whose copy is in flight is neither read (the word is below it) nor traded by the follow rule (busy()).
+  3. layers below their target get the next copy, at most INK2_GROW_STEP experts per forward in all, on a side
+     stream behind everything the forward's stream has issued (a swap may just have written those masters). The
+     copy is decided here and started behind this forward's own pass through the model (issue(), from the runner's
+     sample_tokens): it then runs beside sampling and drafting, which read no experts from Grace memory, instead of
+     beside the first layers of the forward, whose expert kernels share the link with it (the decode step's free
+     link window, DESIGN2.md 1.1). If no sample_tokens follows, the next tick starts it.
+A slot whose copy is decided or in flight is neither read (the word is below it) nor traded by the follow rule
+(busy()).
 
   INK2_GROW          a placement file (JSON, the format of INK2_PLACEMENT, the same order of experts): its "hot"
                      counts are the S of each layer; or a number: S = H + that many experts on every layer
@@ -40,6 +45,8 @@ A slot whose copy is in flight is neither read (the word is below it) nor traded
   INK2_GROW_STORM    (test) before every forward that many layers get a random target between H and S
   INK2_GROW_HOLD     no copy starts before a forward of this many tokens or more (8192: a prompt chunk keeps the link
                      busy, and a copy beside it would queue behind the staged copies)
+  INK2_GROW_ISSUE    tail (default): copies start behind the forward's own pass (above); start: at once, behind
+                     everything issued so far (they then run beside the forward's first layers)
 
 With INK2_GROW_VMEM=1 the slots behind H have device memory only while they are needed (ink2/vmem.py), and with
 INK2_GROW_POOL=1 that memory is the KV cache's (ink2/pool.py): the pool says how many bytes are lent (set_budget),
@@ -68,9 +75,12 @@ FREE_GB = float(_E("INK2_GROW_FREE_GB", "4.0"))
 STEP = int(_E("INK2_GROW_STEP", "16"))
 STORM = int(_E("INK2_GROW_STORM", "0"))
 HOLD = int(_E("INK2_GROW_HOLD", "8192"))
+ISSUE = _E("INK2_GROW_ISSUE", "tail")
 _WEIGHTS = ("w13_weight", "w13_weight_scale", "w2_weight", "w2_weight_scale")
 _LOG = lambda m: sys.stderr.write(f"INK2_GROW {m}\n")
 _S = {"spec": None, "words": None, "layers": {}, "scratch": {}, "said": False, "side": None, "rng": None, "next": 0,
+      "pending": [],                # layers whose copy tick() decided and issue() has not started
+      "dirty": True,                # something may be left to do (a target moved, a copy or a release is pending)
       "stats": [0, 0, 0, 0],        # promotions committed, experts promoted, demotions, experts demoted
       "bytes": 0, "short": 0}       # device memory committed behind the placements now; commits put off for lack of it
 
@@ -156,7 +166,7 @@ class LayerGrow:
         """the device memory behind slot lo goes back (whole commit steps). The caller has made sure that no kernel
         and no copy can touch those slots any more: the word is at or below lo, every forward issued before the word
         moved has completed, and no promotion is in flight. Returns the bytes."""
-        assert self.bound <= lo and (self.flight is None or self.flight[2].query())
+        assert self.bound <= lo and (self.flight is None or (self.flight[2] is not None and self.flight[2].query()))
         n = sum(buf.release_to(lo * per) for buf, per in self.ex.hot.tails.values())
         if self.ex.hot.tails:
             self.backed = min(self.backed, max(int(lo), min(buf.committed // per for buf, per in self.ex.hot.tails.values())))
@@ -246,8 +256,8 @@ def _side():
 
 
 def busy(layer):
-    """positions [lo, hi) of this layer whose promotion is in flight: their masters must not change (ink2/follow.py
-    leaves them out of its swaps), or None"""
+    """positions [lo, hi) of this layer whose promotion is decided or in flight: their masters must not change
+    (ink2/follow.py leaves them out of its swaps), or None"""
     g = _S["layers"].get(layer)
     return None if g is None or g.flight is None else g.flight[:2]
 
@@ -256,6 +266,7 @@ def target(layer, bound):
     """where the pager should take a layer's bound (any thread's wish; the forward's thread acts on it in tick())"""
     g = _S["layers"][layer]
     g.target = max(g.H, min(int(bound), g.S))
+    _S["dirty"] = True
 
 
 def tick(tokens=0, hold=False):
@@ -265,6 +276,8 @@ def tick(tokens=0, hold=False):
     if not ls:
         return
     _S["main"] = torch.cuda.current_stream()
+    if _S["pending"]:                                       # (decided at the last tick, never started: start now)
+        issue()
     hold = hold or (HOLD > 0 and tokens >= HOLD)
     if "budget" in _S:
         _order()
@@ -275,10 +288,12 @@ def tick(tokens=0, hold=False):
     _S["ticks"] = _S.get("ticks", 0) + 1
     if _S["ticks"] % LOG_TICKS == 0 or _S["ticks"] == 64:
         _LOG(f"tick {_S['ticks']}: {report()}")
+    if not _S["dirty"]:                                     # every bound at its target, nothing in flight or leaving
+        return
     st = _S["stats"]
     for g in ls.values():
         f = g.flight
-        if f is not None and f[2].query():
+        if f is not None and f[2] is not None and f[2].query():
             g.flight = None
             if f[0] == g.bound and g.target > g.bound:      # (a bound that fell meanwhile leaves the copy unused)
                 up = min(f[1], g.target)
@@ -292,15 +307,16 @@ def tick(tokens=0, hold=False):
             if g.ex.hot.tails:                              # its memory goes back once this word has passed
                 g.leaving = torch.cuda.Event()
                 g.leaving.record(torch.cuda.current_stream())
-        if g.leaving is not None and (g.flight is None or g.flight[2].query()) and g.leaving.query():
+        if g.leaving is not None and (g.flight is None or (g.flight[2] is not None and g.flight[2].query())) \
+                and g.leaving.query():
             g.leaving = None
             if g.backed > g.bound:
                 _S["bytes"] -= g.release(max(g.bound, g.target))
     if hold or STEP <= 0:
+        _S["dirty"] = _busy(ls)
         return
     budget, order, n, start = STEP, sorted(ls), len(ls), _S["next"]
     main = torch.cuda.current_stream()
-    side = None
     for i in range(n):                                      # round robin over the layers, where the last tick stopped
         if budget <= 0:
             break
@@ -322,16 +338,49 @@ def tick(tokens=0, hold=False):
                 _S["short"] += 1
                 break
             _S["bytes"] += g.commit(hi)
-        if side is None:
-            side = _side()
-            side.wait_stream(main)
-        with torch.cuda.stream(side):
+        g.flight = (lo, hi, None)                           # decided; issue() starts the copy
+        _S["pending"].append(g)
+        budget -= hi - lo
+        _S["next"] = (start + i + 1) % n
+    if ISSUE != "tail":
+        issue()
+    _S["dirty"] = _busy(ls)
+
+
+def _busy(ls):
+    """whether a later tick has anything to do"""
+    return any(g.flight is not None or g.leaving is not None or g.target != g.bound for g in ls.values())
+
+
+def issue():
+    """start the copies tick() decided, on the side stream behind everything the forward's stream has been given so
+    far: called from the runner's sample_tokens, right behind the step's pass through the model (or by the next
+    tick, if no sample_tokens came)"""
+    pend = _S["pending"]
+    if not pend:
+        return
+    side = _side()
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        for g in pend:
+            lo, hi, _ = g.flight
             g.promote(lo, hi)
             ev = torch.cuda.Event()
             ev.record(side)
-        g.flight = (lo, hi, ev)
-        budget -= hi - lo
-        _S["next"] = (start + i + 1) % n
+            g.flight = (lo, hi, ev)
+    pend.clear()
+
+
+def _settle(g):
+    """a layer's promotion is done with: a decided copy that was not started is dropped, a started one awaited"""
+    f = g.flight
+    if f is None:
+        return
+    if f[2] is None:
+        _S["pending"].remove(g)
+        g.flight = None
+    else:
+        f[2].synchronize()
 
 
 def _storm():
@@ -344,6 +393,7 @@ def _storm():
     for _ in range(STORM):
         g = ls[keys[int(rng.integers(0, len(keys)))]]
         g.target = int(rng.integers(g.H, g.S + 1))
+    _S["dirty"] = True
 
 
 def report():
@@ -418,6 +468,7 @@ def set_budget(budget):
     for l, g in ls.items():
         g.target = tgt[l]
     _S["taken"], _S["budget"] = taken, budget
+    _S["dirty"] = True
 
 
 def wants(budget, unit):
@@ -449,8 +500,7 @@ def shrink_to(budget, main):
             ev.record(main)
         ev.synchronize()
         for g in ls.values():
-            if g.flight is not None:
-                g.flight[2].synchronize()           # (a copy into slots that may be about to lose their memory)
+            _settle(g)                              # (a copy into slots that may be about to lose their memory)
             g.leaving = None
             keep = max(g.bound, g.target)
             if g.backed > keep:
