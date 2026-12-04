@@ -54,6 +54,7 @@ AFTER = float(_E("INK2_GROW_POOL_AFTER", "1.0"))
 MAX_OUT = int(_E("INK2_GROW_POOL_MAX", "0"))
 HOLD_S = float(_E("INK2_GROW_POOL_HOLD", "30"))
 STORM = int(_E("INK2_GROW_POOL_STORM", "0"))
+SLOW_MS = float(_E("INK2_GROW_POOL_SLOW_MS", "20"))    # an allocation that waited this long for memory is logged
 _LOG = lambda m: sys.stderr.write(f"INK2_POOL {m}\n")
 KV, DRAINING, OUT = 0, 1, 2
 
@@ -79,6 +80,7 @@ class Pool:
         self.quiet_until = 0.0      # no unit leaves before this time (an allocation has just had to wait)
         self.full = None
         self.stats = dict(lent=0, back=0, take_back=0, take_back_ms=0.0, worst_ms=0.0, waited=0, drains=0)
+        self.waits = []             # ms per allocation that had to take memory back (all its rounds), the last 4096
         self.rng = None
         self.ticks = 0
 
@@ -383,13 +385,31 @@ class Pool:
         elif free_units < SPARE + 1:
             self.rich_since = None
 
+    def waited_for(self, ms, blocks, rounds, ok):
+        """an allocation took memory back: how long it waited for it in all"""
+        w = self.waits
+        w.append(ms)
+        if len(w) > 4096:
+            del w[:len(w) - 4096]
+        if ms >= SLOW_MS or not ok:
+            _LOG(f"an allocation waited {ms:.1f} ms for memory ({rounds} rounds, {blocks} blocks back, "
+                 f"{'got it' if ok else 'still short'}); {self.out} units out")
+
+    def latency(self):
+        w = sorted(self.waits)
+        if not w:
+            return "no allocation waited for memory"
+        q = lambda f: w[min(len(w) - 1, int(f * len(w)))]
+        return f"{len(w)} allocations waited for memory: p50 {q(0.5):.1f} ms, p99 {q(0.99):.1f} ms, most {w[-1]:.1f} ms"
+
     def report(self):
         st = self.stats
         n = max(1, st["take_back"])
         return (f"{self.held} blocks held for returning conversations; "
                 f"{self.out} of {len(self.state)} units out ({self.lent_bytes() / 2 ** 30:.1f} GiB), "
                 f"{sum(1 for s in self.state if s == DRAINING)} draining; {st['lent']} left and {st['back']} came back; "
-                f"{st['take_back']} take-backs, {st['take_back_ms'] / n:.1f} ms on average, worst {st['worst_ms']:.1f} ms")
+                f"{st['take_back']} take-backs, {st['take_back_ms'] / n:.1f} ms on average, worst {st['worst_ms']:.1f} ms; "
+                f"{self.latency()}")
 
 
 POOL = Pool() if ENABLE else None
@@ -454,13 +474,17 @@ def patch_kv_manager(module):
             return out
         from ink2 import grow
         main = grow.main_stream()
-        units = 1
+        units, rounds, got, t0 = 1, 0, 0, time.perf_counter()
         # (held blocks yield too, after the units: also when no unit is out)
         while out is None and main is not None and (POOL.out or DRAINING in POOL.state or POOL.holds):
-            if not POOL.take_back(units, main):
+            n = POOL.take_back(units, main)
+            if not n:
                 break
+            rounds, got = rounds + 1, got + n
             out = allocate(self, request, *args, **kwargs)
             units *= 2
+        if rounds:
+            POOL.waited_for((time.perf_counter() - t0) * 1e3, got, rounds, out is not None)
         if out is None:                             # (it waits for blocks that requests hold: nothing leaves meanwhile)
             POOL.stats["waited"] += 1
             POOL.quiet_until = time.monotonic() + 5.0
