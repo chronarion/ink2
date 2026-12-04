@@ -910,6 +910,12 @@ def install():
     graceband.install_runner_check()
     debug.install_profiler_steps()
     debug.install_memory_report()
+    # INK2_HASH_REUSE=1: a returning conversation's prompt block hashes taken over from its previous request
+    # (ink2/hashreuse.py; the engine core builds its hasher after the model, so this comes first)
+    if os.environ.get("INK2_HASH_REUSE", "1") == "1":
+        from ink2 import hashreuse
+        hashreuse.install()
+        _LOG(f"INK2_HASH_REUSE on (prompts of {hashreuse.MIN_TOKENS:,}+ tokens; {hashreuse.TOKENS:,} tokens kept)")
     # INK2_HOOKS=mod1,mod2: extra measurement modules (each with install()), found in INK2_HOOK_PATH (logit dumps,
     # calibration captures)
     hooks = [h for h in os.environ.get("INK2_HOOKS", "").split(",") if h]
