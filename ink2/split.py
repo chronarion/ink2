@@ -904,6 +904,8 @@ def install():
     kv8.install()                        # INK2_KV_BITS=8: before anything compiles the attention prologue
     attn.install()
     pdl.install()
+    from ink2 import warmup
+    warmup.install()                     # after plancap and pdl: their kernels and plans are the ones it compiles
     qkvr8.install()
     pump.install()                       # after qkvr8.install() (it wraps the projection)
     follow.install_runner_hook()
