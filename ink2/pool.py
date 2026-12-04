@@ -48,8 +48,9 @@ running and waiting requests: that memory is never lent), and INK2_GROW_POOL_SPA
 to drain only for what the pool has had free beyond that for INK2_GROW_POOL_AFTER seconds; the blocks still in use in
 draining units count as needed (their requests' successors will take blocks from the units that stay). A take-back
 waits for the step on the GPU and leaves the next step's preparation without a step to hide behind, so a prompt that
-runs out of blocks takes back what the rest of it needs at once (12-03, arm s-pool-fix1: a 1M-token prompt that took
-back a unit per chunk read 15% slower than 1.8).
+runs out of blocks takes back at once what the rest of it and the other prompts still to be read need (12-03, arm
+s-pool-fix1: a 1M-token prompt took back a unit per chunk, and every one of those waits left a chunk's preparation
+without a step to hide behind).
 
   INK2_GROW_POOL          1: on
   INK2_GROW_POOL_KEEP     units the KV cache always keeps (2: the null block's unit and one more)
@@ -691,11 +692,13 @@ def patch_kv_manager(module):
         need, rounds, got, t0 = POOL.unit, 0, 0, time.perf_counter()
         s0 = grow._S.get("sync_s", 0.0)
         # a prompt that is being read takes back what the rest of it needs at once (each round waits for the step on
-        # the GPU): its tokens not yet computed, less the ones a local prefix hit brings now
+        # the GPU): its tokens not yet computed, less the ones a local prefix hit brings now; and with it what the
+        # other prompts still to be read need (a burst of prompts then waits for the GPU once, not once per prompt)
         hit = kwargs.get("num_new_computed_tokens", args[1] if len(args) > 1 else 0) or 0
         rest = max(0, request.num_prompt_tokens - request.num_computed_tokens - hit)
         if rest and POOL.blocks_per_token:
-            need = max(need, int(rest * POOL.blocks_per_token) + 1 - self.block_pool.get_num_free_blocks())
+            bpt, free = POOL.blocks_per_token, self.block_pool.get_num_free_blocks()
+            need = max(need, int(rest * bpt) + 1 - free, POOL.prompt_need() - int(hit * bpt) + 1 - free)
         # (held blocks yield too, after the units: also when no unit is out)
         while out is None and main is not None and (POOL.out or DRAINING in POOL.state or POOL.holds):
             n = POOL.take_back(need, main)
