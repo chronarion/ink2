@@ -13,7 +13,7 @@ costs the engine one lookup.
   INK2_KV_HOST_PAGEIN_VOLUME (0.5)     prompt tokens others must have had computed since the conversation's last
                                        request, as a share of the GPU KV cache, before it counts as possibly gone
   INK2_KV_HOST_PAGEIN_KEEP (33554432)  token ids kept in all (4 bytes each); the least recently used conversations go
-  INK2_KV_HOST_PAGEIN_POOL (98304)     with INK2_GROW_POOL=1 (ink2/pool.py: the KV cache lends its free units to the
+  INK2_KV_HOST_PAGEIN_POOL (16384)     with INK2_GROW_POOL=1 (ink2/pool.py: the KV cache lends its free units to the
                                        experts, so a conversation's blocks leave GPU memory soon after the pool's
                                        hold on them ends): the cache counts as this many tokens for a conversation
                                        whose last request arrived longer ago than the hold (INK2_GROW_POOL_HOLD)
@@ -40,7 +40,7 @@ TIMEOUT = float(_E("INK2_KV_HOST_PAGEIN_TIMEOUT", "15"))
 TRACE = _E("INK2_KV_HOST_TRACE", "0") == "1"
 POOL = _E("INK2_GROW_POOL", "0") == "1"
 POOL_HOLD = float(_E("INK2_GROW_POOL_HOLD", "30"))
-POOL_TOKENS = int(_E("INK2_KV_HOST_PAGEIN_POOL", "98304"))
+POOL_TOKENS = int(_E("INK2_KV_HOST_PAGEIN_POOL", "16384"))
 CHUNK = 4096                    # completions: a text is looked up at these character boundaries
 _LOG = lambda m: sys.stderr.write(f"INK2_PAGEIN {m}\n")
 _CONV = OrderedDict()           # key -> (ids, cache salt, volume when last used, (length, hash) of a text | None, when)
