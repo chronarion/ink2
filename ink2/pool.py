@@ -224,9 +224,11 @@ class Pool:
             _LOG(f"vLLM's block count cannot be asked ({e!r}): prompts are sized by their tokens")
             return None
 
-    def prompt_need(self, but=None):
-        """blocks that the prompts still to be read will take (running and waiting requests, without `but`; a
-        waiting request's whole prompt, as its cache hits are not known before it is scheduled)"""
+    def prompt_need(self, but=None, hits=False):
+        """blocks that the prompts still to be read will take (running and waiting requests, without `but`). A
+        waiting request counts with its whole prompt, as the scheduler looks its cache hits up only when it
+        schedules it; hits=True looks them up here (a walk over its prefix's hashes: for the moment memory comes
+        back, where a conversation that returns with its prefix in GPU memory must not count as a new prompt)."""
         s = self.sched
         if s is None:
             return 0
@@ -237,7 +239,16 @@ class Pool:
                 left = r.num_prompt_tokens - r.num_computed_tokens
                 if left <= 0 or r is but:
                     continue
-                n = self.rest_blocks(mgr, r) if mgr is not None else None
+                n = None
+                if mgr is not None:
+                    if hits and r.num_computed_tokens == 0 and self.exact is not False:
+                        try:
+                            blocks, hit, _ = mgr.coordinator.find_longest_cache_hit(r.block_hashes, r.num_tokens - 1)
+                            n = self.rest_blocks(mgr, r, blocks, hit, hit)
+                        except Exception:  # noqa: BLE001  (no lookup: its whole prompt, as without hits)
+                            n = None
+                    if n is None:
+                        n = self.rest_blocks(mgr, r)
                 if n is None:
                     rest += left
                 else:
@@ -581,10 +592,11 @@ class Pool:
         exact = self.short_now(mgr, request, args, kwargs)
         if exact is None:
             return
-        others, free = self.prompt_need(request), mgr.block_pool.get_num_free_blocks()
-        need = exact[1] + others + 1 - free
-        if need <= 0:
+        free = mgr.block_pool.get_num_free_blocks()
+        if exact[1] + 1 <= free:                    # it fits (the prompts behind it ask when their turn comes)
             return
+        others = self.prompt_need(request, hits=True)   # a wait for the GPU is due: it serves every prompt in the queue
+        need = exact[1] + others + 1 - free
         t0, s0 = time.perf_counter(), grow._S.get("sync_s", 0.0)
         n = self.take_back(need, main)
         if n:
