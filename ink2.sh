@@ -363,10 +363,15 @@ if [ -z "${INK2_PLACEMENT:-}" ]; then
   fi
 fi
 export INK2_PLACEMENT
-# the image's fused short convolution + AttnRes mix at one GPU (ink2/convmix.py): two kernels per layer instead of four,
-# but it adds in another order than the separate kernels and its result for a row depends on the batch (the standard
-# profile's request-order check: 92/96 and 169/192 with it, 96/96 and 189/192 without): fast profile only
-if [ "$PROFILE" = fast ]; then export INK2_CONVMIX=${INK2_CONVMIX:-1}; else export INK2_CONVMIX=${INK2_CONVMIX:-0}; fi
+# the image's fused short convolution + AttnRes mix at one GPU (ink2/convmix.py): two kernels per layer instead of four.
+# It adds in another order than the separate kernels, and its result for a row depends on the batch. Against the
+# separate kernels (12-03): the KL divergence from the 8-bit release within its noise (gb300 whole windows +0.0008,
+# 32-token steps -0.0008; rtx 32-token steps -0.0007); rtx 2-4% faster at 1-16 requests, on lil's cells and on
+# unrelated conversations alike. gb300 keeps the separate kernels by default: there lil's cells gain 2-6% at 1-8
+# requests (none at 16), but unrelated conversations stay within their run-to-run spread (8 requests: 391-426 tok/s in
+# three runs with it, 412-420 in two without), the request-order check with four streams gives 167-172/192 against
+# 176-180, and 0.26 GiB less stays free under load (3.18 GiB in the 16 x 30K burst). INK2_CONVMIX=1 turns it on there.
+if [ "$PROFILE_NAME" = gb300 ]; then export INK2_CONVMIX=${INK2_CONVMIX:-0}; else export INK2_CONVMIX=${INK2_CONVMIX:-1}; fi
 # INK2_DRAFT_FP8=1: the DSpark drafter's dense layers in FP8 (ink2/draft8.py): 1.54 GiB more KV cache (+37K tokens in
 # the fast profile) at the same step rate, but slightly fewer drafts accepted (about -2% tokens per second at 1 and 8
 # requests, quick cells 11-28); speculative sampling keeps the model's own distribution. Off by default.

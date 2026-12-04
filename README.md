@@ -319,11 +319,14 @@ says so if it is below what was asked.
   prompt, say) waited 0.5-1.3 s for a compile the first time it came up. The number is only an upper bound (the
   GEMMs skip the tiles past the last one filled), so it is now rounded up in steps of 1,024 tokens: 9 compiled
   kernels cover every chunk length from 8,193 to 16,384 tokens instead of 257, with the same outputs bit for bit.
-- **Short convolution and residual mix in one kernel (`rtx-fast`).** The image has a fused kernel for the short
-  convolution and the following attention-residual mix, used only when the model is split over several GPUs.
-  `rtx-fast` uses it on one GPU too: two kernels per layer instead of four, 4-6% more decode steps per second. It adds
-  in another order than the separate kernels and its result for a token depends a little on the rest of the batch, so
-  `gb300` and `rtx` keep the separate kernels (its answers then stay independent of what else runs).
+- **Short convolution and residual mix in one kernel (`rtx-fast`, `rtx`).** The image has a fused kernel for the
+  short convolution and the following attention-residual mix, used only when the model is split over several GPUs.
+  `rtx-fast` and `rtx` use it on one GPU too: two kernels per layer instead of four, 4-6% more decode steps per second
+  in `rtx-fast`, and in `rtx` 2-4% more tokens per second at 1-16 requests, on unrelated conversations as well. It adds
+  in another order than the separate kernels and its result for a token depends a little on the rest of the batch; the
+  next-token distributions stay as close to the 8-bit release (in `gb300` and `rtx` it moves the KL divergence by
+  -0.0008 to +0.0008, within the measurement's noise). `gb300` keeps the separate kernels by default
+  (`INK2_CONVMIX=1` turns the fused one on there too).
 
 ## Output quality
 
@@ -337,7 +340,7 @@ goes through the decode path and `rtx`'s band:
 | | whole windows | 32-token steps |
 |---|---:|---:|
 | `gb300` (the official NVFP4 weights) | 0.0177 (96.20%) | 0.0190 (96.03%) |
-| `rtx` (the same weights, part of them on the RTX) | | 0.0190 (95.99%) |
+| `rtx` (the same weights, part of them on the RTX) | | 0.0183 (96.28%) |
 | `rtx-fast` | 0.0216 (95.91%) | 0.0218 (95.75%) |
 
 With `KV_BITS=16` the same measurements give 0.0181 and 0.0177 for `gb300`, 0.0177 for `rtx` and 0.0216 and 0.0210
@@ -364,7 +367,7 @@ Checks run on this release (each profile with its defaults; `gb300` / `rtx` / `r
   With drafting on (every profile) the five that fail set `min_p` or `logit_bias`, which vLLM refuses while
   speculative decoding is on;
 - tool calls 2/2 / 2/2 / 2/2, with thinking on and off;
-- answers independent of request order: one stream 93/96 / 93/96 / 92/96, four streams 176/192 / 174/192 / 173/192
+- answers independent of request order: one stream 93/96 / 93/96 / 92/96, four streams 176/192 / 180/192 / 173/192
   (see [Limitations](#limitations));
 - short prompts answered beside 8 decoding requests (`bench/short_mixed_check.py`): 23/23 / 23/23 / 23/23 (the 24th,
   which is answered wrongly even alone, left out; see [Limitations](#limitations));
@@ -412,8 +415,9 @@ same mean log-likelihood.
 - **Early release.** Expect rough edges; issues are welcome.
 - A request gives the same answer every time it runs alone, but its numbers can change slightly with what else runs at
   the same time: the attention kernels divide their work by the size of the batch, drafting changes the rows of a
-  step, and in `rtx-fast` the RTX's kernel divides each expert's work by it too. A greedy answer at a near-tie can
-  then change (the request-order check with four streams: 176/192 / 174/192 / 173/192, `gb300` / `rtx` / `rtx-fast`).
+  step, in `rtx-fast` the RTX's kernel divides each expert's work by it too, and in `rtx-fast` and `rtx` the fused
+  short convolution + mix adds in an order that depends on it. A greedy answer at a near-tie can then change (the
+  request-order check with four streams: 176/192 / 180/192 / 173/192, `gb300` / `rtx` / `rtx-fast`).
   Some near-ties sit differently for good: one of the check's 24 short prompts (how many sides a hexagon has) gets an
   explanation instead of the number even alone, so the check leaves it out.
 - A prompt resumed from a cached prefix is read in other chunks than the same prompt read new, which changes a few
@@ -570,7 +574,7 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `INK2_QKVR_FP8` | `rtx-fast`: 1, others: 0 | the attention's input projection in 8 bits (FP8), converted at load |
 | `INK2_QKVR_TACTIC` | default | which cuBLAS algorithm the 8-bit projection runs. `default`: cuBLAS's own choice for each call size, the same at every start. `tuned`: FlashInfer times the algorithms at the first start and keeps the winners in the state directory; no faster in the benchmark here, and two state directories can then compute slightly different numbers (the algorithms add in different orders) |
 | `INK2_CONVSTATE` | 1 | short-convolution state pages only where they are read again (0: vLLM's page per token) |
-| `INK2_CONVMIX` | `rtx-fast`: 1, others: 0 | 1: the image's fused short convolution + residual mix (two kernels per layer instead of four) |
+| `INK2_CONVMIX` | `rtx-fast`, `rtx`: 1; `gb300`: 0 | 1: the image's fused short convolution + residual mix (two kernels per layer instead of four) |
 | `INK2_DRAFT_FP8` | 0 | 1: the drafter's dense layers in 8 bits (1.5 GB more KV cache, slightly fewer drafts accepted) |
 | `INK2_DRAFT_CUT` | 0 | 1 (`rtx-fast`): at one request the server drafts up to `INK2_DRAFT_CUT_DRAFTS` (5) tokens and a step checks only the drafts whose rows are likely to yield a token (`INK2_DRAFT_CUT_TAU`, 0.16: the smallest chance worth a row). Ordinary conversations about +4%, the benchmark's essay prompt -1 to -4%; with 4 drafts about even on both |
 | `INK2_DRAFT_TRIM` | 1 | the draft model samples only the positions a step can check (0: all 7; the outputs are the same either way) |
