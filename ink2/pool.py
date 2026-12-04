@@ -604,11 +604,16 @@ class Pool:
                 self.stats["hold_failed"] = 1
                 _LOG(f"blocks of a finished request not found ({e!r}): no hold for such requests")
             return
-        self.hold_blocks(blocks)
+        self.hold_blocks(blocks, request)
 
-    def hold_blocks(self, blocks):
+    def hold_blocks(self, blocks, request=None):
         """a finished request's cached blocks stay pinned for HOLD_S seconds"""
+        n = len(blocks)
         blocks = [b for b in blocks if not b.is_null and b.block_hash is not None and b.ref_cnt > 0]
+        if TRACE and request is not None and self.stats.get("ended", 0) < 400:    # (what a conversation holds at rest)
+            self.stats["ended"] = self.stats.get("ended", 0) + 1
+            _LOG(f"trace: a request of {getattr(request, 'num_tokens', 0)} tokens ended with {n} block entries, "
+                 f"{len(blocks)} of them cached and held")
         if not blocks:
             return
         self.pool.touch(blocks)
@@ -811,7 +816,7 @@ def patch_kv_manager(module):
         def pop_blocks_for_free(self, request):
             blocks = pop(self, request)
             if HOLD_S > 0 and POOL.active and self.block_pool is POOL.pool and request.is_finished():
-                POOL.hold_blocks(blocks)
+                POOL.hold_blocks(blocks, request)
             return blocks
         cls.pop_blocks_for_free = pop_blocks_for_free
 
