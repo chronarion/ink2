@@ -38,7 +38,11 @@ expert bounds, waits for the forwards that could still read those slots, release
 them, returns their blocks, and the allocation is tried again. A request therefore never waits a step longer for
 blocks than it does today, and a running request is never preempted for blocks that the hot parts hold.
 Lending is slow on purpose: a unit starts to drain only after the pool has had INK2_GROW_POOL_SPARE units of free
-blocks beyond it for INK2_GROW_POOL_AFTER seconds.
+blocks beyond it for INK2_GROW_POOL_AFTER seconds, not counting the blocks that the prompts still to be read (of
+running and waiting requests) will need: that memory is never lent. A take-back waits for the step on the GPU and
+leaves the next step's preparation without a step to hide behind, so a prompt that runs out of blocks takes back what
+the rest of it needs at once (12-03, arm s-pool-fix1: a 1M-token prompt that took back a unit per chunk read 15% slower
+than 1.8).
 
   INK2_GROW_POOL          1: on
   INK2_GROW_POOL_KEEP     units the KV cache always keeps (2: the null block's unit and one more)
@@ -46,6 +50,8 @@ blocks beyond it for INK2_GROW_POOL_AFTER seconds.
   INK2_GROW_POOL_AFTER    seconds the pool must have had them (1.0)
   INK2_GROW_POOL_MAX      most units out (default: all but KEEP)
   INK2_GROW_POOL_HOLD     seconds a finished request's blocks stay pinned (30; 0: not at all)
+  INK2_GROW_POOL_DRAINS   units that may be draining at once (2: a unit that waits for blocks in use does not stop
+                          the lending)
   INK2_GROW_POOL_STORM    (test) every that many forwards a random number of units is taken back
 """
 import os
@@ -62,6 +68,7 @@ AFTER = float(_E("INK2_GROW_POOL_AFTER", "1.0"))
 MAX_OUT = int(_E("INK2_GROW_POOL_MAX", "0"))
 HOLD_S = float(_E("INK2_GROW_POOL_HOLD", "30"))
 STORM = int(_E("INK2_GROW_POOL_STORM", "0"))
+DRAINS = int(_E("INK2_GROW_POOL_DRAINS", "2"))
 SLOW_MS = float(_E("INK2_GROW_POOL_SLOW_MS", "20"))    # an allocation that waited this long for memory is logged
 TRACE = _E("INK2_GROW_POOL_TRACE", "0") == "1"           # (development) addresses, and every unit that leaves or returns
 _LOG = lambda m: sys.stderr.write(f"INK2_POOL {m}\n")
@@ -94,6 +101,8 @@ class Pool:
                                     # take memory back (all its rounds), the last 4096
         self.rng = None
         self.ticks = 0
+        self.sched = None           # vLLM's scheduler (its running and waiting requests)
+        self.blocks_per_token = 0.0  # blocks a long prompt takes per token, over all KV groups
 
     # ---- start: the KV cache mapped in units
     def adopt(self, runner):
@@ -147,6 +156,23 @@ class Pool:
         if self.pool is None and self.kv is not None:
             self.pool = scheduler.kv_cache_manager.block_pool
             assert len(self.pool.blocks) >= len(self.state) * self.unit
+            self.sched = scheduler
+            # vLLM's KV size in tokens is the blocks over what a full-length request takes in all groups
+            cfg = getattr(getattr(scheduler, "vllm_config", None), "cache_config", None)
+            kvt = getattr(cfg, "kv_cache_size_tokens", None) or 0
+            self.blocks_per_token = len(self.pool.blocks) / kvt if kvt else 0.0
+
+    def prompt_need(self):
+        """blocks that the prompts still to be read will take (running and waiting requests; a waiting request's
+        whole prompt, as its cache hits are not known before it is scheduled)"""
+        s, bpt = self.sched, self.blocks_per_token
+        if s is None or not bpt:
+            return 0
+        rest = 0
+        for queue in (s.running, s.waiting):
+            for r in queue:
+                rest += max(0, r.num_prompt_tokens - r.num_computed_tokens)
+        return int(rest * bpt)
 
     @property
     def active(self):
@@ -188,15 +214,18 @@ class Pool:
         return -1
 
     def drain(self):
-        """a KV unit starts to leave: the highest one that has no block in use, else the highest"""
+        """a KV unit starts to leave: the highest one that has no block in use, else (when no other unit is draining)
+        the highest"""
         top = self._top_kv()
         if top < KEEP:
             return False
-        u = top
+        u = top if DRAINING not in self.state else -1
         for v in range(top, KEEP - 1, -1):
             if self.state[v] == KV and all(b.ref_cnt == 0 for b in self._blocks(v)):
                 u = v
                 break
+        if u < 0:
+            return False
         self.state[u] = DRAINING
         self.stats["drains"] += 1
         for block in self._blocks(u):
@@ -421,9 +450,12 @@ class Pool:
         self.poll(main)
         limit = MAX_OUT or (len(self.state) - KEEP)
         leaving = self.state.count(DRAINING)
-        free_units = self.pool.get_num_free_blocks() // self.unit
+        free = self.pool.get_num_free_blocks()
+        free_units = free // self.unit
+        if free_units >= SPARE + 1:                 # (what the prompts still to be read need is not lent)
+            free_units = (free - self.prompt_need()) // self.unit
         from ink2 import grow
-        if (free_units >= SPARE + 1 and self.out + leaving < limit and not leaving
+        if (free_units >= SPARE + 1 and self.out + leaving < limit and leaving < DRAINS
                 and time.monotonic() >= self.quiet_until and grow.wants(self.lent_bytes(), self.unit_bytes)):
             now = time.monotonic()
             if self.rich_since is None:
@@ -568,6 +600,13 @@ def patch_kv_manager(module):
         main = grow.main_stream()
         units, rounds, got, t0 = 1, 0, 0, time.perf_counter()
         s0 = grow._S.get("sync_s", 0.0)
+        # a prompt that is being read takes back what the rest of it needs at once (each round waits for the step on
+        # the GPU): its tokens not yet computed, less the ones a local prefix hit brings now
+        hit = kwargs.get("num_new_computed_tokens", args[1] if len(args) > 1 else 0) or 0
+        rest = max(0, request.num_prompt_tokens - request.num_computed_tokens - hit)
+        if rest and POOL.blocks_per_token:
+            short = int(rest * POOL.blocks_per_token) + 1 - self.block_pool.get_num_free_blocks()
+            units = max(1, -(-short // POOL.unit))
         # (held blocks yield too, after the units: also when no unit is out)
         while out is None and main is not None and (POOL.out or DRAINING in POOL.state or POOL.holds):
             n = POOL.take_back(units, main)
