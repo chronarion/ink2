@@ -57,6 +57,7 @@ steps go first (shrink_to()).
 import json
 import os
 import sys
+import time
 
 import torch
 
@@ -384,6 +385,14 @@ def issue():
     pend.clear()
 
 
+def _sync(x):
+    """x.synchronize() (an event or a stream), its time counted in _S["sync_s"]: the part of a take-back that is the
+    GPU finishing work it was given anyway, not latency the take-back adds"""
+    t = time.perf_counter()
+    x.synchronize()
+    _S["sync_s"] = _S.get("sync_s", 0.0) + time.perf_counter() - t
+
+
 def _settle(g):
     """a layer's promotion is done with: a decided copy that was not started is dropped, a started one awaited"""
     f = g.flight
@@ -393,7 +402,7 @@ def _settle(g):
         _S["pending"].remove(g)
         g.flight = None
     else:
-        f[2].synchronize()
+        _sync(f[2])
 
 
 def _storm():
@@ -511,7 +520,7 @@ def shrink_to(budget, main):
                     moved = True
             ev = torch.cuda.Event()
             ev.record(main)
-        ev.synchronize()
+        _sync(ev)
         for g in ls.values():
             _settle(g)                              # (a copy into slots that may be about to lose their memory)
             g.leaving = None

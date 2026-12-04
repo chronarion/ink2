@@ -90,7 +90,8 @@ class Pool:
         self.quiet_until = 0.0      # no unit leaves before this time (an allocation has just had to wait)
         self.full = None
         self.stats = dict(lent=0, back=0, take_back=0, take_back_ms=0.0, worst_ms=0.0, waited=0, drains=0)
-        self.waits = []             # ms per allocation that had to take memory back (all its rounds), the last 4096
+        self.waits = []             # (ms in all, ms of it not waiting for the GPU's own work) per allocation that had to
+                                    # take memory back (all its rounds), the last 4096
         self.rng = None
         self.ticks = 0
 
@@ -303,9 +304,16 @@ class Pool:
         the forward's stream idle while they change hands"""
         if TRACE:
             _LOG(f"trace: unit {u} out at forward {self.ticks}, t {time.monotonic():.3f}")
-        main.synchronize()
+        from ink2 import grow
+        t0, s0 = time.perf_counter(), grow._S.get("sync_s", 0.0)
+        grow._sync(main)
         self._drop(self.maps[u])
         self._stand_in(u)
+        st = self.stats
+        dt = time.perf_counter() - t0
+        st["out_n"] = st.get("out_n", 0) + 1
+        st["out_ms"] = st.get("out_ms", 0.0) + dt * 1e3
+        st["out_own_ms"] = st.get("out_own_ms", 0.0) + (dt - (grow._S.get("sync_s", 0.0) - s0)) * 1e3
         self.state[u] = OUT
         self.event.pop(u, None)
         self.out += 1
@@ -318,7 +326,8 @@ class Pool:
         forward's stream, its blocks back in the pool"""
         if TRACE:
             _LOG(f"trace: unit {u} back at forward {self.ticks}, t {time.monotonic():.3f}")
-        main.synchronize()
+        from ink2 import grow
+        grow._sync(main)
         self._stand_out(u)
         for a, b in self.ranges[u]:
             self.maps[u].append(self._commit(self.buf, a, b))
@@ -423,22 +432,29 @@ class Pool:
         elif free_units < SPARE + 1:
             self.rich_since = None
 
-    def waited_for(self, ms, blocks, rounds, ok):
-        """an allocation took memory back: how long it waited for it in all"""
+    def waited_for(self, ms, own_ms, blocks, rounds, ok):
+        """an allocation took memory back: how long it waited for it in all, and the part that was not the GPU
+        finishing the work it had been given (driver calls, bookkeeping: what a take-back adds to the next step)"""
         w = self.waits
-        w.append(ms)
+        w.append((ms, own_ms))
         if len(w) > 4096:
             del w[:len(w) - 4096]
         if ms >= SLOW_MS or not ok:
-            _LOG(f"an allocation waited {ms:.1f} ms for memory ({rounds} rounds, {blocks} blocks back, "
-                 f"{'got it' if ok else 'still short'}); {self.out} units out")
+            _LOG(f"an allocation waited {ms:.1f} ms for memory, {own_ms:.1f} ms of it its own work ({rounds} rounds, "
+                 f"{blocks} blocks back, {'got it' if ok else 'still short'}); {self.out} units out")
 
     def latency(self):
-        w = sorted(self.waits)
-        if not w:
+        if not self.waits:
             return "no allocation waited for memory"
-        q = lambda f: w[min(len(w) - 1, int(f * len(w)))]
-        return f"{len(w)} allocations waited for memory: p50 {q(0.5):.1f} ms, p99 {q(0.99):.1f} ms, most {w[-1]:.1f} ms"
+        out = []
+        for i, what in ((0, "in all"), (1, "the take-back's own work")):
+            w = sorted(x[i] for x in self.waits)
+            q = lambda f: w[min(len(w) - 1, int(f * len(w)))]
+            out.append(f"{what} p50 {q(0.5):.1f} / p99 {q(0.99):.1f} / most {w[-1]:.1f} ms")
+        st = self.stats
+        return (f"{len(self.waits)} allocations waited for memory: " + "; ".join(out)
+                + f"; units leaving: {st.get('out_n', 0)}, {st.get('out_ms', 0.0):.0f} ms in all ("
+                + f"{st.get('out_own_ms', 0.0):.0f} ms not waiting for the GPU)")
 
     def report(self):
         st = self.stats
@@ -549,6 +565,7 @@ def patch_kv_manager(module):
         from ink2 import grow
         main = grow.main_stream()
         units, rounds, got, t0 = 1, 0, 0, time.perf_counter()
+        s0 = grow._S.get("sync_s", 0.0)
         # (held blocks yield too, after the units: also when no unit is out)
         while out is None and main is not None and (POOL.out or DRAINING in POOL.state or POOL.holds):
             n = POOL.take_back(units, main)
@@ -558,7 +575,8 @@ def patch_kv_manager(module):
             out = allocate(self, request, *args, **kwargs)
             units *= 2
         if rounds:
-            POOL.waited_for((time.perf_counter() - t0) * 1e3, got, rounds, out is not None)
+            ms = (time.perf_counter() - t0) * 1e3
+            POOL.waited_for(ms, ms - (grow._S.get("sync_s", 0.0) - s0) * 1e3, got, rounds, out is not None)
         if out is None:                             # (it waits for blocks that requests hold: nothing leaves meanwhile)
             POOL.stats["waited"] += 1
             POOL.quiet_until = time.monotonic() + 5.0
