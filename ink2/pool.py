@@ -338,13 +338,17 @@ class Pool:
     # ---- finished requests keep their blocks for a while
     def hold(self, manager, request):
         try:
-            blocks = [b for group in manager.coordinator.get_blocks(request.request_id) for b in group
-                      if not b.is_null and b.block_hash is not None and b.ref_cnt > 0]
+            blocks = [b for group in manager.coordinator.get_blocks(request.request_id) for b in group]
         except Exception as e:  # noqa: BLE001
             if not self.stats.get("hold_failed"):
                 self.stats["hold_failed"] = 1
                 _LOG(f"blocks of a finished request not found ({e!r}): no hold for such requests")
             return
+        self.hold_blocks(blocks)
+
+    def hold_blocks(self, blocks):
+        """a finished request's cached blocks stay pinned for HOLD_S seconds"""
+        blocks = [b for b in blocks if not b.is_null and b.block_hash is not None and b.ref_cnt > 0]
         if not blocks:
             return
         self.pool.touch(blocks)
@@ -477,6 +481,18 @@ def patch_kv_manager(module):
             POOL.hold(self, request)
         return free(self, request)
     cls.free = free_
+
+    # with a KV connector and async scheduling a finished request's blocks are usually freed a step later (the step
+    # that still had it in flight must finish first): they leave the manager here, and are held the same way
+    if hasattr(cls, "pop_blocks_for_free"):
+        pop = cls.pop_blocks_for_free
+
+        def pop_blocks_for_free(self, request):
+            blocks = pop(self, request)
+            if HOLD_S > 0 and POOL.active and self.block_pool is POOL.pool and request.is_finished():
+                POOL.hold_blocks(blocks)
+            return blocks
+        cls.pop_blocks_for_free = pop_blocks_for_free
 
     def allocate_slots(self, request, *args, **kwargs):
         out = allocate(self, request, *args, **kwargs)
