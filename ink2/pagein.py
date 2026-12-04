@@ -13,6 +13,10 @@ costs the engine one lookup.
   INK2_KV_HOST_PAGEIN_VOLUME (0.5)     prompt tokens others must have had computed since the conversation's last
                                        request, as a share of the GPU KV cache, before it counts as possibly gone
   INK2_KV_HOST_PAGEIN_KEEP (33554432)  token ids kept in all (4 bytes each); the least recently used conversations go
+  INK2_KV_HOST_PAGEIN_POOL (98304)     with INK2_GROW_POOL=1 (ink2/pool.py: the KV cache lends its free units to the
+                                       experts, so a conversation's blocks leave GPU memory soon after the pool's
+                                       hold on them ends): the cache counts as this many tokens for a conversation
+                                       whose last request arrived longer ago than the hold (INK2_GROW_POOL_HOLD)
   INK2_KV_HOST_PAGEIN_TIMEOUT (15)     seconds after which a page-in request is given up
   request header x-ink2-pagein: 1 | 0  (tests) page this request's conversation in whatever the volume / never
 """
@@ -22,6 +26,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 import uuid
 from array import array
 from collections import OrderedDict
@@ -33,9 +38,12 @@ VOLUME = float(_E("INK2_KV_HOST_PAGEIN_VOLUME", "0.5"))
 KEEP = int(_E("INK2_KV_HOST_PAGEIN_KEEP", str(32 << 20)))
 TIMEOUT = float(_E("INK2_KV_HOST_PAGEIN_TIMEOUT", "15"))
 TRACE = _E("INK2_KV_HOST_TRACE", "0") == "1"
+POOL = _E("INK2_GROW_POOL", "0") == "1"
+POOL_HOLD = float(_E("INK2_GROW_POOL_HOLD", "30"))
+POOL_TOKENS = int(_E("INK2_KV_HOST_PAGEIN_POOL", "98304"))
 CHUNK = 4096                    # completions: a text is looked up at these character boundaries
 _LOG = lambda m: sys.stderr.write(f"INK2_PAGEIN {m}\n")
-_CONV = OrderedDict()           # key -> (ids, cache salt, volume when last used, (length, hash) of a text | None)
+_CONV = OrderedDict()           # key -> (ids, cache salt, volume when last used, (length, hash) of a text | None, when)
 _S = {"tokens": 0, "volume": 0, "sent": 0, "tasks": set(), "said": 0}
 _CTX = contextvars.ContextVar("ink2_pagein", default=None)
 
@@ -117,7 +125,7 @@ def arrival(serving, keys, raw_request=None, text=None):
     hit = find(keys, text)
     if hit is None:
         return None, 0
-    key, (ids, salt, mark, _) = hit
+    key, (ids, salt, mark, _, when) = hit
     _CONV.move_to_end(key)
     force = None
     if raw_request is not None:
@@ -126,6 +134,8 @@ def arrival(serving, keys, raw_request=None, text=None):
         except Exception:  # noqa: BLE001
             force = None
     gone = _S["volume"] - mark >= VOLUME * _capacity(serving)
+    if not gone and POOL:                           # (the pool lends what the cache does not hold: see the module's text)
+        gone = _S["volume"] - mark >= VOLUME * POOL_TOKENS and time.monotonic() - when >= POOL_HOLD
     if force != "0" and len(ids) >= MIN_TOKENS and (gone or force == "1"):
         task = asyncio.get_running_loop().create_task(_send(serving.engine_client, ids, salt))
         _S["tasks"].add(task)
@@ -178,7 +188,7 @@ def remember(key, engine_input, old_key=None, old_tokens=0, text=None):
     if len(ids) < MIN_TOKENS:
         return
     _CONV[key] = (array("i", ids), engine_input.get("cache_salt"), _S["volume"],
-                  None if text is None else (len(text), _text_hash(text, len(text))))
+                  None if text is None else (len(text), _text_hash(text, len(text))), time.monotonic())
     _S["tokens"] += len(ids)
     while _S["tokens"] > KEEP and len(_CONV) > 1:
         _, old = _CONV.popitem(last=False)
