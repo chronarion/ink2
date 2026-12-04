@@ -76,6 +76,7 @@ class Pool:
         self.event = {}             # unit -> event behind the forwards that could still read it
         self.out = 0                # units whose memory is unmapped
         self.rich_since = None
+        self.quiet_until = 0.0      # no unit leaves before this time (an allocation has just had to wait)
         self.full = None
         self.stats = dict(lent=0, back=0, take_back=0, take_back_ms=0.0, worst_ms=0.0, waited=0, drains=0)
         self.rng = None
@@ -372,7 +373,7 @@ class Pool:
         free_units = self.pool.get_num_free_blocks() // self.unit
         from ink2 import grow
         if (free_units >= SPARE + 1 and self.out + leaving < limit and not leaving
-                and grow.wants(self.lent_bytes(), self.unit_bytes)):
+                and time.monotonic() >= self.quiet_until and grow.wants(self.lent_bytes(), self.unit_bytes)):
             now = time.monotonic()
             if self.rich_since is None:
                 self.rich_since = now
@@ -457,8 +458,9 @@ def patch_kv_manager(module):
                 break
             out = allocate(self, request, *args, **kwargs)
             units *= 2
-        if out is None:
+        if out is None:                             # (it waits for blocks that requests hold: nothing leaves meanwhile)
             POOL.stats["waited"] += 1
+            POOL.quiet_until = time.monotonic() + 5.0
         return out
     cls.allocate_slots = allocate_slots
 
