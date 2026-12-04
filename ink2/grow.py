@@ -209,6 +209,7 @@ class LayerGrow:
         on, positions below it are computed from GPU memory"""
         bound = int(bound)
         assert self.H <= bound <= self.S, (self.H, bound, self.S)
+        assert bound <= self.backed, f"INK2_GROW: layer {self.layer}'s bound {bound} above its slots with memory ({self.backed})"
         assert not torch.cuda.is_current_stream_capturing(), "INK2_GROW: the bound moved inside a CUDA graph capture"
         self.word.fill_(bound)
         self.bound = bound
@@ -310,8 +311,8 @@ def tick(tokens=0, hold=False):
         f = g.flight
         if f is not None and f[2] is not None and f[2].query():
             g.flight = None
-            if f[0] == g.bound and g.target > g.bound:      # (a bound that fell meanwhile leaves the copy unused)
-                up = min(f[1], g.target)
+            up = min(f[1], g.target, g.backed)
+            if f[0] == g.bound and up > g.bound:            # (a bound that fell meanwhile leaves the copy unused)
                 st[0] += 1
                 st[1] += up - g.bound
                 g.set(up)
@@ -524,6 +525,8 @@ def shrink_to(budget, main):
             _settle(g)                              # (a copy into slots that may be about to lose their memory)
             g.leaving = None
             keep = max(g.bound, g.target)
+            if g.flight is not None and g.flight[1] > keep:
+                g.flight = None                     # (its slots go: the copy must never raise the bound over them)
             if g.backed > keep:
                 _S["bytes"] -= g.release(keep)
         return moved
