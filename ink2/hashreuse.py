@@ -24,6 +24,21 @@ import numpy as np
 TOKENS = int(os.environ.get("INK2_HASH_REUSE_TOKENS", str(8 << 20)))
 MIN_TOKENS = int(os.environ.get("INK2_HASH_REUSE_MIN", "2048"))
 CANDIDATES = 8
+# Prompts are also found by their prefixes: every STEP tokens a fingerprint chained over the segments before it is
+# indexed, and a new prompt is looked up from its longest such prefix down. A conversation that comes back after more
+# than CANDIDATES other long prompts (one that left GPU memory for them always has) is then still found among the
+# prompts that share its longest prefix (others that share only a system prompt drop out beyond it), instead of
+# having its prompt hashed again (~90 ms of the engine's input thread at 230K tokens).
+STEP = 4096
+
+
+def _chain(tokens):
+    """fingerprints of the first STEP, 2 STEP, ... tokens, each chained over the segments before it"""
+    fps, h = [], 0
+    for k in range(STEP, len(tokens) + 1, STEP):
+        h = hash((h, tokens[k - STEP:k].tobytes()))
+        fps.append(h)
+    return fps
 
 
 class Store:
@@ -35,26 +50,44 @@ class Store:
         self.hits = 0
         self.reused = 0
         self._d = OrderedDict()
+        self._by = {}                     # (key, prefix index, chained fingerprint) -> {entry id: None}
         self._n = 0
         self._lock = threading.Lock()
 
     def put(self, key, tokens, hashes):
         if len(tokens) > self.limit:
             return
+        marks = [(key, k, fp) for k, fp in enumerate(_chain(tokens))]
         with self._lock:
             self._n += 1
-            self._d[self._n] = (key, tokens, hashes)
+            self._d[self._n] = (key, tokens, hashes, marks)
+            for m in marks:
+                self._by.setdefault(m, {})[self._n] = None
             self.used += len(tokens)
             while self.used > self.limit and self._d:
-                _, (_, t, _) = self._d.popitem(last=False)
+                i, (_, t, _, old) = self._d.popitem(last=False)
                 self.used -= len(t)
+                for m in old:
+                    ids = self._by.get(m)
+                    if ids is not None:
+                        ids.pop(i, None)
+                        if not ids:
+                            del self._by[m]
 
     def best(self, key, tokens, block, lookahead):
         """the longest run of leading hashes a stored prompt can give `tokens` (a list, maybe empty)"""
+        marks = [(key, k, fp) for k, fp in enumerate(_chain(tokens))]
         with self._lock:
-            cands = [(i, v) for i, v in reversed(self._d.items()) if v[0] == key][:CANDIDATES]
+            cands = []
+            for m in reversed(marks):    # the prompts sharing the longest indexed prefix (a prompt that shares fewer
+                ids = self._by.get(m)    # tokens cannot give more hashes), the most recent first
+                if ids:
+                    cands = [(i, self._d[i]) for i in reversed(list(ids)) if i in self._d][:CANDIDATES]
+                    break
+            if not cands:
+                cands = [(i, v) for i, v in reversed(self._d.items()) if v[0] == key][:CANDIDATES]
         best_k, best = 0, None
-        for i, (_, t, h) in cands:
+        for i, (_, t, h, _) in cands:
             n = min(len(t), len(tokens))
             if n < block + lookahead:
                 continue
