@@ -106,13 +106,14 @@ def install():
         base_logits = _w8.base_logits_used(self.model, hidden, num_reqs, n_spec, n_use) if _w8.ENABLE else None
         if base_logits is None:
             base_logits = self.model.compute_base_logits(hidden).view(num_reqs, n_spec, -1)
-        context = self.model.model.markov_head.context(hidden, self.f_rnn[:num_reqs])
         idx_map = self.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)
         sample_pos = self.sample_pos[:num_sample].view(num_reqs, n_spec)
         if _fuse.ENABLE and _fuse.sample_ok(self, num_reqs, n_use):
-            # INK2_DRAFT_FUSE (ink2/draftfuse.py): the same loop with the Markov step in one kernel per position
-            _fuse.sample_loop(self, num_reqs, n_spec, n_use, base_logits, context, idx_map, sample_pos)
+            # INK2_DRAFT_FUSE (ink2/draftfuse.py): the same loop, the recurrent head's context for the n_use positions
+            # in one kernel and its step in one kernel per position
+            _fuse.sample_loop(self, num_reqs, n_spec, n_use, base_logits, hidden)
         else:
+            context = self.model.model.markov_head.context(hidden, self.f_rnn[:num_reqs])
             state = hidden.new_zeros(num_reqs, self.model.config.markov_rank)
             prev = self.input_buffers.input_ids[self._anchor_idx[:num_reqs]]
             for i in range(n_use):

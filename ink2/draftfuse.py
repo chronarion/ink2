@@ -15,11 +15,13 @@ and lets its successor launch at once, PDL):
                  rows and layer 0's input norm in one launch (residual and normed input)
   each layer     after the qkv product one launch: q / k norm and rotation (q in place), the 8-bit K / V store and the
                  attention output's zero fill
-  sampling       per sampled position one launch for the recurrent head's step (the previous token's embedding row,
-                 the [state | embedding] product, the context, the gate); the first one also reads the anchor tokens
-                 and writes the step's sampling positions and request slots contiguous for the Gumbel kernel, the
-                 later ones the previous draft token; the fold's int8 product adds the base logits and soft-caps in
-                 its epilogue (ink2/draftw8.py), so its output is the logits the Gumbel kernel samples and caches
+  sampling       one launch for the recurrent head's context of the sampled positions only (the image computes all
+                 seven: concatenation, a copy of the bias, a split product and its sum), then per sampled position one
+                 launch for the head's step (the previous token's embedding row, the [state | embedding] product, the
+                 context, the gate); the first one also reads the anchor tokens and writes the step's sampling
+                 positions and request slots contiguous for the Gumbel kernel, the later ones the previous draft
+                 token; the fold's int8 product adds the base logits and soft-caps in its epilogue (ink2/draftw8.py),
+                 so its output is the logits the Gumbel kernel samples and caches
 
 The draft model's arithmetic is kept where that is free (the same roundings to bf16 as the image's kernels, the same
 order of products), but sums run in other orders and the norms of the flashinfer kernels are computed here with one
@@ -393,6 +395,45 @@ def _markov_kernel(State, StateOut, Lat, Prev, Ids, Anchor, W1, Wr, stride_wr, C
             tl.store(Dt + rows.to(tl.int64) * stride_dt + (STEP - 1), tok, mask=rmask)
 
 
+@triton.jit
+def _dot1(x, w, acc, IDOT: tl.constexpr):
+    """acc += x @ w^T"""
+    if IDOT:
+        acc = tl.dot(x.to(tl.float32), tl.trans(w.to(tl.float32)), acc, input_precision="ieee")
+    else:
+        acc = tl.dot(x, tl.trans(w), acc)
+    return acc
+
+
+@triton.jit(do_not_specialize=["R", "M"])
+def _mctx_kernel(HID, FRNN, Wc, stride_wc, BIAS, OUT, R, M, n_spec, HIDDEN: tl.constexpr, NOUT: tl.constexpr,
+                 BN: tl.constexpr, BK: tl.constexpr, RP: tl.constexpr, IDOT: tl.constexpr, USE_PDL: tl.constexpr):
+    """grid (NOUT / BN,): the recurrent head's context (NOUT = 3 rank) of the first M / R sampled positions,
+    position-major:
+    OUT[i R + r, n] = BIAS[n] + [HID[r n_spec + i] | FRNN[r]] @ Wc[n]^T (fp32; Wc = rnn_proj's [hidden | f_rnn] columns,
+    BIAS fp32), the image's Inkling2MarkovHead.context for those rows"""
+    pid = tl.program_id(0)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+    m = tl.arange(0, RP)
+    mmask = m < M
+    hrow = (m % R).to(tl.int64) * n_spec + m // R              # (r, i) -> the gathered hidden row r n_spec + i
+    frow = (m % R).to(tl.int64)
+    cols = pid * BN + tl.arange(0, BN)
+    wrow = Wc + cols.to(tl.int64)[:, None] * stride_wc
+    acc = tl.zeros((RP, BN), tl.float32)
+    kk = tl.arange(0, BK)
+    for k0 in range(0, HIDDEN, BK):         # the sample rows' hidden columns
+        x = tl.load(HID + hrow[:, None] * HIDDEN + (k0 + kk)[None, :], mask=mmask[:, None], other=0.0)
+        acc = _dot1(x, tl.load(wrow + (k0 + kk)[None, :]), acc, IDOT)
+    for k0 in range(0, HIDDEN, BK):         # the request's f_rnn columns
+        x = tl.load(FRNN + frow[:, None] * HIDDEN + (k0 + kk)[None, :], mask=mmask[:, None], other=0.0)
+        acc = _dot1(x, tl.load(wrow + (HIDDEN + k0 + kk)[None, :]), acc, IDOT)
+    out = acc + tl.load(BIAS + cols)[None, :]
+    tl.store(OUT + m.to(tl.int64)[:, None] * NOUT + cols[None, :], out, mask=mmask[:, None])
+
+
 # --------------------------------------------------------------------------------------------------- launchers
 
 def _pdl():
@@ -486,6 +527,23 @@ def markov_step(state, state_out, lat, prev, ids, anchor, w1, wr, ctx, R, draft_
                                   IDOT=INTERPRET, USE_PDL=pdl, num_warps=4, launch_pdl=pdl)
 
 
+def markov_context(hidden, f_rnn, wc, bias, R, n_spec, n_use):
+    """[n_use, R, 3 rank] fp32: the recurrent head's context of the first n_use of each request's n_spec sampled rows
+    (hidden [R n_spec, H], gathered; f_rnn [>= R, H]; wc [3 rank, 2 H] with unit inner stride; bias fp32)"""
+    N, K2 = wc.shape
+    H = K2 // 2
+    M = R * n_use
+    assert hidden.shape == (R * n_spec, H) and hidden.is_contiguous() and f_rnn.stride(1) == 1 and wc.stride(1) == 1
+    assert f_rnn.stride(0) == H and bias.dtype == torch.float32 and N % 16 == 0 and H % 128 == 0 and M <= MAX_REQS
+    out = torch.empty((n_use, R, N), dtype=torch.float32, device=hidden.device)
+    pdl = _pdl()
+    _mctx_kernel[(N // 16,)](hidden, f_rnn, wc, wc.stride(0), bias, out, R, M, n_spec, HIDDEN=H, NOUT=N, BN=16,
+                             BK=128,
+                             RP=max(16, triton.next_power_of_2(M)), IDOT=INTERPRET, USE_PDL=pdl, num_warps=4,
+                             num_stages=4, launch_pdl=pdl)
+    return out
+
+
 # ------------------------------------------------------------------------------------------------- integration
 
 def _tp1():
@@ -561,16 +619,18 @@ def sample_ok(spec, num_reqs, n_use):
     """the fused Markov loop applies to this call of _sample_sequential"""
     mh = spec.model.model.markov_head
     st = getattr(spec.model, "_ink2_fuse", None)
-    return (st is not None and st.ok and num_reqs <= MAX_REQS and n_use >= 1 and spec.draft_logits is not None
+    return (st is not None and st.ok and num_reqs * n_use <= MAX_REQS and n_use >= 1 and spec.draft_logits is not None
+            and mh.rnn_bias is not None and mh.rnn_bias.dtype == torch.float32
             and spec._d2t_scatter_index is None and spec.draft_watermarker is None
             and getattr(spec, "acceptance_estimator", None) is None and mh.markov_rank >= 16
             and mh.markov_rank & (mh.markov_rank - 1) == 0)
 
 
-def sample_loop(spec, num_reqs, n_spec, n_use, base_logits, context, idx_map, sample_pos):
+def sample_loop(spec, num_reqs, n_spec, n_use, base_logits, hidden):
     """the trimmed sampling loop of ink2/draftw.py (n_use of n_spec positions; drafts sampled from cached logits, the
-    server's mode) with the fused Markov step and, with the int8 fold, the fold + soft-cap epilogue: the same drafts
-    into spec.draft_tokens[:, :n_use] and their logits into the draft logits cache"""
+    server's mode) with the recurrent head's context of the n_use positions in one kernel, its step in one kernel per
+    position and, with the int8 fold, the fold + soft-cap epilogue: the same drafts into spec.draft_tokens[:, :n_use]
+    and their logits into the draft logits cache. hidden: the gathered sample rows [num_reqs x n_spec, hidden]"""
     from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
     model = spec.model
     mh = model.model.markov_head
@@ -579,6 +639,7 @@ def sample_loop(spec, num_reqs, n_spec, n_use, base_logits, context, idx_map, sa
     lat = torch.empty((R, rank), dtype=torch.bfloat16, device=dev)
     pos_t = torch.empty((n_use, R), dtype=torch.int64, device=dev)
     idx_t = torch.empty((n_use, R), dtype=torch.int64, device=dev)
+    context = markov_context(hidden, spec.f_rnn, mh.rnn_proj.weight[:, 2 * rank:], mh.rnn_bias, R, n_spec, n_use)
     f8 = getattr(mh, "_ink2_w8_fold", None)
     sc = model.config.final_logit_softcapping
     vocab = model.config.vocab_size

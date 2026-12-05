@@ -386,8 +386,8 @@ fi
 export INK2_DRAFT_W8 ${INK2_DRAFT_W8_ONLY+INK2_DRAFT_W8_ONLY}
 # INK2_DRAFT_FUSE=1 (off by default until measured): the draft step's small kernels fused (ink2/draftfuse.py): its
 # context step in 3 kernels and its products instead of 37 kernels, the block's embedding and layer 0's norm in one,
-# each layer's q / k norm, RoPE and K / V store in one, one kernel per sampled position for the recurrent head's step,
-# the fold's soft-cap in its epilogue; about 110 small kernels of a step at one request become about 46.
+# each layer's q / k norm, RoPE and K / V store in one, the recurrent head's context in one and its step in one per
+# sampled position, the fold's soft-cap in its epilogue; about 110 small kernels of a step at one request become 43.
 export INK2_DRAFT_FUSE=${INK2_DRAFT_FUSE:-0}
 PL=/ink2engine/placement
 if [ -z "${INK2_PLACEMENT:-}" ]; then

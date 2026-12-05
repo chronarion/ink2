@@ -12,6 +12,8 @@ even here, as the GPU does) or torch references of the same arithmetic:
   - markov: the Markov step (zero state + anchors at step 0, ping-pong states after) == the torch reference of the
     image's step (cat, fp32 product + context, the gate's bf16 roundings); the sampling positions / slots written
     position-major; the previous draft written into draft_tokens;
+  - mctx: the recurrent head's context of the sampled positions (one kernel) == the image's
+    Inkling2MarkovHead.context (fp32 sums in another order);
   - fold: the int8 fold with the soft-cap epilogue == the int8 fold, then the image's add_softcap arithmetic;
   - integ: one draft step of a small drafter built from the image's own classes (dspark.py, speculator.py, draftw's
     sampling loop): the image's methods against the fused ones on the same inputs: f_rnn, every layer's 8-bit cache
@@ -35,7 +37,7 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
 ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
-ALL = ["mix", "qkv", "ctxkv", "embed", "markov", "fold", "integ"]
+ALL = ["mix", "qkv", "ctxkv", "embed", "markov", "mctx", "fold", "integ"]
 SECTIONS = ARGS or ALL
 DEV = torch.device("cuda" if GPU else "cpu")
 if not GPU:
@@ -341,6 +343,23 @@ if "markov" in SECTIONS:
               f"differ, largest {worst} steps)", worst <= 1 and ndiff <= max(2, NUSE * R * RANK // 200))
         check(f"markov R={R}: positions - 1 / request slots position-major; previous drafts into draft_tokens",
               ok_pos and ok_dt)
+
+# ---------------------------------------------------------------------------------------------------------- mctx
+if "mctx" in SECTIONS:
+    import types
+    from vllm.models.inkling2 import dspark as DS
+    RANK, HID, NSPEC = 256, 4608, 7
+    head = types.SimpleNamespace(markov_rank=RANK, rnn_proj=types.SimpleNamespace(
+        weight=bf(3 * RANK, 2 * RANK + 2 * HID, scale=0.02)), rnn_bias=torch.randn(3 * RANK, device=DEV))
+    for R, NUSE in ((1, 3), (4, 1), (16, 1), (8, 2)):
+        hidden = bf(R * NSPEC, HID)
+        f_rnn = bf(64, HID)
+        got = F.markov_context(hidden, f_rnn, head.rnn_proj.weight[:, 2 * RANK:], head.rnn_bias, R, NSPEC, NUSE)
+        ref = DS.Inkling2MarkovHead.context(head, hidden, f_rnn[:R])[:NUSE]
+        err = float((got - ref).abs().max() / ref.abs().max())
+        check(f"mctx R={R} n_use={NUSE}: the recurrent head's context of the used positions == the image's "
+              f"Inkling2MarkovHead.context (largest difference {err:.1e} of the largest value)",
+              got.shape == ref.shape and err < 1e-5)
 
 # ---------------------------------------------------------------------------------------------------------- fold
 if "fold" in SECTIONS:
