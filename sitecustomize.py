@@ -257,6 +257,74 @@ if os.environ.get("INK2_KV_HOST") == "1":
 
         _after_import("vllm.v1.simple_kv_offload.copy_backend", _kv_copy_trace)
 
+        # and a timeline of every request of INK2_KV_HOST_TRACE_LONG prompt tokens or more (32768), in the engine's
+        # monotonic seconds: its arrival in the scheduler, every lookup in the host store (with the tokens found), the
+        # load it issued and the load's end, its first step scheduled, its first token
+        _KVT_LONG = int(os.environ.get("INK2_KV_HOST_TRACE_LONG", "32768"))
+        _KVT = {}               # request id -> "added" | "scheduled"
+
+        def _kvt(event, rid):
+            import time
+            sys.stderr.write(f"INK2_KVT {time.monotonic():.4f} {event} {rid}\n")
+
+        def _kv_timeline(module):
+            cls = module.Scheduler
+            add, sched, upd = cls.add_request, cls.schedule, cls.update_from_output
+
+            def add_request(self, request):
+                if request.num_prompt_tokens >= _KVT_LONG:
+                    _KVT[request.request_id] = "added"
+                    _kvt(f"add {request.num_prompt_tokens}", request.request_id)
+                return add(self, request)
+
+            def schedule(self, *args, **kwargs):
+                out = sched(self, *args, **kwargs)
+                if _KVT:
+                    for r in out.scheduled_new_reqs:
+                        if _KVT.get(r.req_id) == "added":
+                            _KVT[r.req_id] = "scheduled"
+                            _kvt(f"scheduled {out.num_scheduled_tokens.get(r.req_id)}", r.req_id)
+                    meta = out.kv_connector_metadata
+                    ev = getattr(meta, "load_event", -1)
+                    if ev is not None and ev >= 0:
+                        for rid in meta.load_event_to_reqs.get(ev, ()):
+                            if rid in _KVT:
+                                _kvt(f"load_issued {len(meta.load_gpu_blocks)}", rid)
+                return out
+
+            def update_from_output(self, scheduler_output, model_runner_output):
+                if _KVT:
+                    kvo = getattr(model_runner_output, "kv_connector_output", None)
+                    for rid in ((kvo.finished_recving or ()) if kvo is not None else ()):
+                        if rid in _KVT:
+                            _kvt("load_done", rid)
+                out = upd(self, scheduler_output, model_runner_output)
+                for rid, st in list(_KVT.items()):
+                    if st != "scheduled":
+                        continue
+                    req = self.requests.get(rid)
+                    if req is None:
+                        del _KVT[rid]
+                    elif req.num_output_tokens > 0:
+                        _kvt("first_token", rid)
+                        del _KVT[rid]
+                return out
+            cls.add_request, cls.schedule, cls.update_from_output = add_request, schedule, update_from_output
+
+        def _kv_timeline_lookup(module):
+            cls = module.SimpleCPUOffloadScheduler
+            lookup = cls.get_num_new_matched_tokens
+
+            def get_num_new_matched_tokens(self, request, num_computed_tokens):
+                out = lookup(self, request, num_computed_tokens)
+                if request.request_id in _KVT:
+                    _kvt(f"lookup gpu={num_computed_tokens} host={out[0] if out else None}", request.request_id)
+                return out
+            cls.get_num_new_matched_tokens = get_num_new_matched_tokens
+
+        _after_import("vllm.v1.core.sched.scheduler", _kv_timeline)
+        _after_import("vllm.v1.simple_kv_offload.manager", _kv_timeline_lookup)
+
     # Page-in at arrival (INK2_KV_HOST_PAGEIN=1; off by default since the API server tokenizes long messages in
     # pieces (INK2_TOKPAR): the request then reaches the engine about as soon as a page-in would, and on gb300 the
     # page-in at arrival measured equal at 60K and 22-60 ms later at 240K than the copy at scheduling time, one
