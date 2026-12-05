@@ -290,21 +290,21 @@ kernels' tests give the same bits wherever the bound between GPU and Grace memor
   `gb300` also the second). The second kernel (1.15) is written for the GB300's newest matrix instructions: it widens
   each tile of weights straight into the matrix unit's own memory, and each tile of the numbers they are multiplied with
   is fetched once for 128 or 256 rows of weights. Every call takes the kernel that measured faster for its weight and
-  number of rows. With it the attention's input projection and the second feed-forward projection go to 8 bits in every
-  profile, and the attention's output projection in `gb300` (it is faster in 8 bits up to 8 requests; `gb300` drafts for
-  1-4, the other profiles for up to 16 and keep it in 16 bits); only the small context projection (9.4 MB) stays in 16
-  bits everywhere. The full model checks every token the draft model proposes and keeps its own probabilities, so what
-  can change is only how many proposals are accepted, and that stayed the same on code, chat, Chinese, math and prose
-  (tokens per step at one request in `rtx-fast`: 2.55 without 8-bit weights and 2.56 with 1.14's in one pair of runs,
-  2.56 with 1.14's and 2.55 with 1.15's in another; in `gb300` 2.25 without and 2.25 with 1.14's). 1.14's weights,
-  decode steps per second at 1 / 4 / 8 / 16 requests: +3.7 / +3.4 / +0.7 / +0.6% in `rtx-fast`, +3.3 / +2.2% at 1 / 4 in
-  `gb300`; unrelated conversations +0.4 / +2.4 / +2.2 / +1.4% and +2.7 / +4.3%; in `rtx` (the release checks, in the
-  same hour) steps per second +2.3 / +3.1% at 1 / 8 requests and unrelated conversations +1.4 / +2.6 / +1.3% at 1 / 8 /
-  16; `gb300`'s KV cache grew by 1.4% (16,000 tokens). 1.15's against 1.14's in `rtx-fast`: the KV cache holds 3,180,117
-  tokens instead of 3,150,429 (the layers now free more memory than the copy of the output projection takes), decode
-  steps per second +1.0 / +0.4 / +0.7 / +0.6% at 1 / 4 / 8 / 16 requests (measured with an earlier version of the second
-  kernel), and by the kernel benchmark the draft step's products take 73 / 112 / 152 / 155 us less per step at 1 / 4 / 8
-  / 16 requests (`INK2_DRAFT_W8`, `INK2_DRAFT_W8_ONLY`, `INK2_DRAFT_W8_GLUON`).
+  number of rows. With it the attention's input projection and the second feed-forward projection are in 8 bits in every
+  profile, and so is the attention's output projection in `gb300` (it is faster in 8 bits up to 8 requests; `gb300`
+  drafts for 1-4, the other profiles for up to 16 and keep it in 16 bits); only the small context projection (9.4 MB)
+  stays in 16 bits everywhere. The full model checks every token the draft model proposes and keeps its own
+  probabilities, so what can change is only how many proposals are accepted, and that stayed the same on code, chat,
+  Chinese, math and prose (tokens per step at one request in `rtx-fast`: 2.55 without 8-bit weights and 2.56 with 1.14's
+  in one pair of runs, 2.56 with 1.14's and 2.55 with 1.15's in another; in `gb300` 2.25 without and 2.25 with 1.14's).
+  1.14's weights, decode steps per second at 1 / 4 / 8 / 16 requests: +3.7 / +3.4 / +0.7 / +0.6% in `rtx-fast`, +3.3 /
+  +2.2% at 1 / 4 in `gb300`; unrelated conversations +0.4 / +2.4 / +2.2 / +1.4% and +2.7 / +4.3%; in `rtx` (the release
+  checks, in the same hour) steps per second +2.3 / +3.1% at 1 / 8 requests and unrelated conversations +1.4 / +2.6 /
+  +1.3% at 1 / 8 / 16; `gb300`'s KV cache grew by 1.4% (16,000 tokens). 1.15's against 1.14's in `rtx-fast`: the KV
+  cache holds 3,180,117 tokens instead of 3,150,429 (the layers now free more memory than the copy of the output
+  projection takes), decode steps per second +1.0 / +0.4 / +0.7 / +0.6% at 1 / 4 / 8 / 16 requests (measured with an
+  earlier version of the second kernel), and by the kernel benchmark the draft step's products take 73 / 112 / 152 / 155
+  us less per step at 1 / 4 / 8 / 16 requests (`INK2_DRAFT_W8`, `INK2_DRAFT_W8_ONLY`, `INK2_DRAFT_W8_GLUON`).
 - **Fewer, larger kernels in the draft step.** Besides its matrix products, a draft step ran about 110 small kernels at
   one request: norms, rotations, the stores of its keys and values, zero fills, and chains of indexing, copying and
   joining around its embedding and its sequential head. Each does little and costs 1-8 us, most of it in starting up.
