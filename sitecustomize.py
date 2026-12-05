@@ -211,6 +211,32 @@ if os.environ.get("INK2_KV_HOST") == "1":
 
     _after_import("vllm.v1.simple_kv_offload.manager", _kv_host_refresh)
 
+    # With INK2_KV_HOST_TRACE=1 the connector's copies are timed too, on its copy thread: every load, and every store
+    # that takes more than INK2_KV_HOST_TRACE_MS, with its blocks and copy descriptors and the time the call took to
+    # enqueue them (the copy itself runs after it, on the copy engines)
+    if _KV_TRACE:
+        def _kv_copy_trace(module):
+            import time
+            copy = module.copy_blocks
+            store_order = module.CU_MEMCPY_SRC_ACCESS_ORDER_STREAM
+
+            def copy_blocks(src_block_ids, dst_block_ids, params):
+                t0 = time.perf_counter()
+                try:
+                    return copy(src_block_ids, dst_block_ids, params)
+                finally:
+                    dt = (time.perf_counter() - t0) * 1e3
+                    attrs = getattr(params, "attrs", None)
+                    store = attrs is not None and attrs.srcAccessOrder == store_order
+                    if not store or dt >= _KV_TRACE_MS:
+                        n = len(src_block_ids)
+                        segs = getattr(params, "num_layers", None) or getattr(getattr(params, "plan", None), "segs", 0)
+                        sys.stderr.write(f"INK2_KVH copy {'store' if store else 'load'} {n} blocks ({n * segs} "
+                                         f"descriptors) enqueued in {dt:.1f} ms\n")
+            module.copy_blocks = copy_blocks
+
+        _after_import("vllm.v1.simple_kv_offload.copy_backend", _kv_copy_trace)
+
     # Page-in at arrival (INK2_KV_HOST_PAGEIN=1; off by default since the API server tokenizes long messages in
     # pieces (INK2_TOKPAR): the request then reaches the engine about as soon as a page-in would, and on gb300 the
     # page-in at arrival measured equal at 60K and 22-60 ms later at 240K than the copy at scheduling time, one
