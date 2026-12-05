@@ -178,6 +178,14 @@ MAXLEN=${MAXLEN:-1048576}
 KV_HOST_GB=${KV_HOST_GB:-0}
 case "$KV_HOST_GB" in ''|*[!0-9]*) echo "KV_HOST_GB is a whole number of GiB (0: off)"; exit 2 ;; esac
 if [ "$KV_HOST_GB" != 0 ]; then export INK2_KV_HOST=1; fi
+# KV_LEND=1 (gb300 with KV_HOST_GB; experimental, off by default): the KV cache lends the memory conversations are not
+# using to more experts in GPU memory, in pieces of 512 blocks, and takes it back when requests need it (INK2_GROW
+# with the capacities of placement/gen-count220-s16.json, INK2_GROW_VMEM=1, INK2_GROW_POOL=1: ink2/grow.py, pool.py)
+KV_LEND=${KV_LEND:-0}
+if [ "$KV_LEND" = 1 ]; then
+  if [ "$PROFILE_NAME" != gb300 ]; then echo "KV_LEND=1 is for PROFILE=gb300 (the profiles with the RTX keep their own expert sets)"; exit 2; fi
+  export INK2_GROW=${INK2_GROW:-/ink2engine/placement/gen-count220-s16.json} INK2_GROW_VMEM=1 INK2_GROW_POOL=1
+fi
 if [ "${INK2_GROW_POOL:-0}" = 1 ] && [ "$KV_HOST_GB" = 0 ]; then
   echo "INK2_GROW_POOL=1 needs KV_HOST_GB: a unit of the KV cache that is lent drops the conversations cached in it, and only the host tier brings them back without reading them again"; exit 2
 fi
