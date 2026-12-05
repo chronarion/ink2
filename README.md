@@ -80,15 +80,15 @@ standard/1), generated tokens per second (8 and 16 requests: all requests togeth
 
 | context | profile | 1 request | 8 requests | 16 requests |
 |---|---|---:|---:|---:|
-| empty | `rtx-fast` | 286.6 | 936.0 | 1,358.3 |
-| | `rtx` | 256.1 | 826.6 | 1,164.5 |
-| | `gb300` | 224.5 | 613.3 | 864.1 |
-| 64K tokens | `rtx-fast` | 269.9 | 839.4 | 1,112.2 |
-| | `rtx` | 237.0 | 726.1 | 990.6 |
-| | `gb300` | 208.5 | 560.7 | 761.0 |
-| 128K tokens | `rtx-fast` | 253.7 | 730.9 | 957.8 |
-| | `rtx` | 235.0 | 662.0 | (skipped, see below) |
-| | `gb300` | 214.5 | 506.8 | (skipped) |
+| empty | `rtx-fast` | 283.3 | 971.5 | 1,373.5 |
+| | `rtx` | 233.1 | 827.7 | 1,162.8 |
+| | `gb300` | 219.9 | 611.7 | 861.4 |
+| 64K tokens | `rtx-fast` | 263.2 | 845.0 | 1,118.5 |
+| | `rtx` | 241.7 | 729.0 | 996.9 |
+| | `gb300` | 224.4 | 558.0 | 761.3 |
+| 128K tokens | `rtx-fast` | 256.2 | 749.0 | 975.2 |
+| | `rtx` | 236.9 | 677.3 | (skipped, see below) |
+| | `gb300` | 212.8 | 508.0 | (skipped) |
 
 `gb300` drafts by default. With `SPEC=` it generates about 4% more at 8 and 16 requests (10-12% more on unrelated
 conversations) and about 23% less for one request. With `KV_HOST_GB=128 KV_LEND=1` (see
@@ -96,8 +96,8 @@ conversations) and about 23% less for one request. With `KV_HOST_GB=128 KV_LEND=
 generates 213.2 / 653.5 / 906.4 tokens per second at an empty context and 222.1 / 480.2 / 643.0 on unrelated
 conversations.
 
-Prompt reading, tokens per second for a 32K- and a 128K-token prompt (first token after): `rtx-fast` 31,602 (1.0 s)
-and 25,687 (5.0 s); `rtx` 28,095 (1.1 s) and 23,897 (5.4 s); `gb300` 28,169 (1.1 s) and 23,675 (5.4 s). 16 prompts
+Prompt reading, tokens per second for a 32K- and a 128K-token prompt (first token after): `rtx-fast` 31,558 (1.0 s)
+and 25,707 (5.0 s); `rtx` 27,933 (1.2 s) and 23,746 (5.4 s); `gb300` 28,014 (1.2 s) and 23,447 (5.5 s). 16 prompts
 of 30K tokens sent at once are all read after 15.1 s (`rtx-fast`) and 17.3 s (`gb300`).
 
 A conversation that comes back with one more message, its KV cache still in GPU memory, gets its first token after
@@ -114,7 +114,7 @@ code, 1,024 tokens each, temperature 1), generated tokens per second:
 | profile | 1 conversation | 8 conversations | 16 conversations |
 |---|---:|---:|---:|
 | `rtx-fast` | 325.2 | 890.5 | 1,218.8 |
-| `rtx` | 269.4 | 700.2 | 945.0 |
+| `rtx` | 267.4 | 687.7 | 944.3 |
 | `gb300` | 212.5 | 414.3 | 522.3 |
 
 <details><summary>How it was measured</summary>
@@ -127,8 +127,8 @@ at 128K needs 2.13M tokens of KV cache: `rtx-fast` has 3,150,429 and runs it; `r
 20 s of warm-up; `gb300`'s comparison without drafting is from lil-bench's quick cells (30 s per cell) on one boot
 each. Boots differ by 2-4%, and one request with drafting by up to 10%: with the same generation code, `rtx-fast`
 measured 266-280 tokens per second at one request and an empty context in the four releases' checks before this one,
-`gb300` 194-209, and `rtx` at 128K tokens 199-236; this release's 8-bit draft weights add about 3-4% at one request
-(see [How it works](#how-it-works)).
+`gb300` 194-209, and `rtx` at 128K tokens 199-236; 1.14's 8-bit draft weights and 1.15's merged draft kernels each
+add a few percent at one request against the release before them in the same hour (see [How it works](#how-it-works)).
 
 </details>
 
@@ -311,7 +311,8 @@ kernels' tests give the same bits wherever the bound between GPU and Grace memor
   the same on code, chat, Chinese, math and prose (tokens per step at one request in `rtx-fast`: 2.55 before, 2.57
   after; 1.74 and 1.74 at four). Against 1.14 in the same hour, `rtx-fast`: decode steps per second +2.6 / +4.0 / +2.3%
   at 1 / 8 / 16 requests (tokens per second +4.6 / +4.5 / +2.7%), unrelated conversations +3.5 / +1.3 / +1.1%; `gb300`
-  (drafts at 1-4 requests): unrelated conversations +3.8% at one request (`INK2_DRAFT_FUSE`, `INK2_DRAFT_FUSE_MARKOV`).
+  (drafts at 1-4 requests): unrelated conversations +3.8% at one request; `rtx`: decode steps per second +1.7% at one
+  request, at 8-16 requests within the runs' spread (`INK2_DRAFT_FUSE`, `INK2_DRAFT_FUSE_MARKOV`).
 - **The expert set follows the text.** While serving, routing counts are kept for every expert (at no extra cost).
   Every 8 steps an expert that the current text uses a lot can replace a little-used one in GPU memory (up to 16 per 8
   steps in `gb300`, 4 in the other profiles), but only if it is likely to pay back the copy, judged with error margins
