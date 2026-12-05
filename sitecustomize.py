@@ -56,6 +56,15 @@ def _after_import(target, patch):
     sys.meta_path.insert(0, _Late())
 
 
+# INK2_FA4_SPLITS=1 (default): the prompt attention's split-KV combine kernel compiled at start-up for the split counts
+# a long context reaches too (ink2/fa4warm.py)
+if os.environ.get("INK2_FA4_SPLITS", "1") == "1":
+    def _fa4_splits(module):
+        from ink2 import fa4warm
+        fa4warm.install(module)
+
+    _after_import("vllm.models.inkling2.ops.attention", _fa4_splits)
+
 # INK2_KV_HOST=1 (ink2.sh with KV_HOST_GB): vLLM refuses every KV connector beside
 # PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True, because a connector that registers the KV cache for RDMA would be
 # left with stale physical pages if PyTorch's allocator remapped it. The simple CPU offload connector registers nothing

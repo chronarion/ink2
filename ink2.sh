@@ -444,7 +444,13 @@ up() {
   log "INK2 variables: $(env | grep "^INK2_[A-Z0-9_]*=" | sort | tr '\n' ' ')"
   # the KV cache's second home: its store is pinned host memory beside the experts kept in Grace memory (up to about
   # 170 GiB of them). Checked before the start: a server that cannot pin its memory dies late and unclearly.
-  local kvh=() kvh_env=()
+  local kvh=() kvh_env=() fa4_env=()
+  # INK2_FA4_CACHE=1 (default): FA4's compiled prompt-attention kernels kept in the state folder, so that a kernel a
+  # request needed after one start is loaded after the next instead of compiled on the engine's thread
+  if [ "${INK2_FA4_CACHE:-1}" = 1 ]; then
+    mkdir -p "$STATE/vllm/fa4"
+    fa4_env=(-e FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED=1 -e FLASH_ATTENTION_CUTE_DSL_CACHE_DIR=/root/.cache/vllm/fa4)
+  fi
   if [ "$KV_HOST_GB" != 0 ]; then
     local avail need
     avail=$(awk '/MemAvailable/ { printf "%d", $2 / 1048576 }' /proc/meminfo)
@@ -465,7 +471,7 @@ up() {
     -v /data/hf:/data/hf:ro -v $E:/ink2engine:ro -e PYTHONPATH=/ink2engine ${DOCKER_EXTRA:-} \
     -v $STATE/vllm:/root/.cache/vllm -v $STATE/triton:/root/.triton -v $STATE/flashinfer:/root/.cache/flashinfer \
     $(env | grep -o "^INK2_[A-Z0-9_]*" | sed "s/^/-e /" | tr "\n" " ") \
-    -e HF_HUB_OFFLINE=1 -e VLLM_LOGGING_LEVEL=INFO ${ALLOC_CONF:+-e PYTORCH_CUDA_ALLOC_CONF=$ALLOC_CONF} "${kvh_env[@]}" \
+    -e HF_HUB_OFFLINE=1 -e VLLM_LOGGING_LEVEL=INFO "${fa4_env[@]}" ${ALLOC_CONF:+-e PYTORCH_CUDA_ALLOC_CONF=$ALLOC_CONF} "${kvh_env[@]}" \
     --entrypoint ${ENTRY:-vllm} $IMG ${ENTRY_ARGS:-} serve $MODEL --served-model-name inkling-2-small Inkling-2-Small inkling2 \
     --tensor-parallel-size 1 --max-model-len $MAXLEN --max-num-seqs ${MAXSEQS:-32} --max-num-batched-tokens $MAXBT \
     --gpu-memory-utilization $GPU_MEM_UTIL \
