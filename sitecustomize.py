@@ -118,6 +118,8 @@ if os.environ.get("INK2_KV_HOST") == "1":
 
     def _kv_host_refresh(module):
         import time
+        from ink2 import kvsched
+        kvsched.install(module)         # (INK2_KV_SCHED: the hit lists' null heads not walked; before the wrappers below)
         cls = module.SimpleCPUOffloadScheduler
         update = cls.update_state_after_alloc
 
