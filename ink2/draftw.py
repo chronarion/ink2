@@ -30,6 +30,7 @@ import sys
 import torch
 
 from ink2 import dcut as _dcut
+from ink2 import draftfuse as _fuse
 from ink2 import draftw8 as _w8
 
 ENABLE = os.environ.get("INK2_DRAFT_TRIM", "1") == "1"
@@ -108,16 +109,20 @@ def install():
         context = self.model.model.markov_head.context(hidden, self.f_rnn[:num_reqs])
         idx_map = self.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)
         sample_pos = self.sample_pos[:num_sample].view(num_reqs, n_spec)
-        state = hidden.new_zeros(num_reqs, self.model.config.markov_rank)
-        prev = self.input_buffers.input_ids[self._anchor_idx[:num_reqs]]
-        for i in range(n_use):
-            state, bias = self.model.markov_step(state, prev, context[i])
-            if self.draft_logits is None:
-                prev = self.model.markov_argmax(base_logits[:, i], bias)
-            else:
-                logits = self.model.markov_logits(base_logits[:, i], bias)
-                prev = self._sample_logits(logits, idx_map[:, i], sample_pos[:, i], i)
-            self.draft_tokens[:num_reqs, i] = prev
+        if _fuse.ENABLE and _fuse.sample_ok(self, num_reqs, n_use):
+            # INK2_DRAFT_FUSE (ink2/draftfuse.py): the same loop with the Markov step in one kernel per position
+            _fuse.sample_loop(self, num_reqs, n_spec, n_use, base_logits, context, idx_map, sample_pos)
+        else:
+            state = hidden.new_zeros(num_reqs, self.model.config.markov_rank)
+            prev = self.input_buffers.input_ids[self._anchor_idx[:num_reqs]]
+            for i in range(n_use):
+                state, bias = self.model.markov_step(state, prev, context[i])
+                if self.draft_logits is None:
+                    prev = self.model.markov_argmax(base_logits[:, i], bias)
+                else:
+                    logits = self.model.markov_logits(base_logits[:, i], bias)
+                    prev = self._sample_logits(logits, idx_map[:, i], sample_pos[:, i], i)
+                self.draft_tokens[:num_reqs, i] = prev
         if cut:
             # INK2_DRAFT_CUT (ink2/dcut.py): the drafts after each request's cut become -1. A failure outside a
             # capture (the first call compiles the kernels) turns the cut off for good; the graphs are captured after

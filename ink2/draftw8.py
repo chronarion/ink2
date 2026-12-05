@@ -60,6 +60,7 @@ import sys
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice as _libdevice
 
 try:
     from ink2 import draftw8g as _G
@@ -188,9 +189,22 @@ def _rn(y, IDOT: tl.constexpr):
 
 
 @triton.jit
+def _tanh(x, IDOT: tl.constexpr):
+    """libdevice's tanh (the interpreter has no libdevice: there from exp)"""
+    if IDOT:
+        e = tl.exp(-2.0 * tl.abs(x))
+        t = (1.0 - e) / (1.0 + e)
+        y = tl.where(x < 0, -t, t)
+    else:
+        y = _libdevice.tanh(x)
+    return y
+
+
+@triton.jit
 def _epilogue(acc, S, B, Y, rows, cols, M, N: tl.constexpr, EVEN_N: tl.constexpr, HAS_BIAS: tl.constexpr,
-              IDOT: tl.constexpr):
-    """y = bf16(acc * scale (+ bias)) for the tile's rows < M"""
+              IDOT: tl.constexpr, SC: tl.constexpr = False, BASE=None, stride_base=0, softcap=0.0):
+    """y = bf16(acc * scale (+ bias)) for the tile's rows < M. SC: y = bf16(softcap tanh(bf16(y + BASE[row]) /
+    softcap)), the image's add_softcap(BASE, y) (the Markov fold's logits: ink2/draftfuse.py)"""
     if EVEN_N:
         sc = tl.load(S + cols)
     else:
@@ -204,6 +218,12 @@ def _epilogue(acc, S, B, Y, rows, cols, M, N: tl.constexpr, EVEN_N: tl.constexpr
     mask = rows[:, None] < M
     if not EVEN_N:
         mask = mask & (cols[None, :] < N)
+    if SC:
+        base = tl.load(BASE + rows.to(tl.int64)[:, None] * stride_base + cols[None, :], mask=mask, other=0.0)
+        x = _rn(_rn(y, IDOT).to(tl.float32) + base.to(tl.float32), IDOT)
+        x = x / softcap
+        x = _tanh(x, IDOT)
+        y = x * softcap
     tl.store(Y + rows.to(tl.int64)[:, None] * N + cols[None, :], _rn(y, IDOT), mask=mask)
 
 
@@ -212,8 +232,9 @@ def _w8_kernel(X, W, S, B, Y, P, C, M, RG, stride_xa, stride_xb, WS,
                N: tl.constexpr, K: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
                SPLIT: tl.constexpr, EVEN_N: tl.constexpr, HAS_BIAS: tl.constexpr, CVT: tl.constexpr,
                SWAP: tl.constexpr, WSPEC: tl.constexpr, USE_PDL: tl.constexpr, FENCE: tl.constexpr,
-               IDOT: tl.constexpr, ROT: tl.constexpr):
-    """Y[M, N] = bf16(X[M, K] @ (W[N, K] int8 x S[N])^T (+ B[N])). Row m of X is at X + (m // RG) * stride_xa +
+               IDOT: tl.constexpr, ROT: tl.constexpr, BASE=None, stride_base=0, softcap=0.0,
+               SC: tl.constexpr = False):
+    """Y[M, N] = bf16(X[M, K] @ (W[N, K] int8 x S[N])^T (+ B[N])) (SC: soft-capped with BASE added, see _epilogue). Row m of X is at X + (m // RG) * stride_xa +
     (m % RG) * stride_xb (a 2D X: RG 1). Grid (N / BN, SPLIT, M / BM). SWAP: the product as W X^T (the weight's
     rows are the MMA's rows, the activations' rows its columns), transposed once at the end. WSPEC: Triton's warp
     specialization of the K loop (loads, widening and tcgen05 MMAs in warps of their own). SPLIT > 1: P is the
@@ -257,7 +278,7 @@ def _w8_kernel(X, W, S, B, Y, P, C, M, RG, stride_xa, stride_xb, WS,
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()   # (the next kernel still waits for this one's end to read its output)
     if SPLIT == 1:
-        _epilogue(acc, S, B, Y, rows, cols, M, N, EVEN_N, HAS_BIAS, IDOT)
+        _epilogue(acc, S, B, Y, rows, cols, M, N, EVEN_N, HAS_BIAS, IDOT, SC, BASE, stride_base, softcap)
     else:
         pmask = rmask[:, None]
         if not EVEN_N:
@@ -273,7 +294,7 @@ def _w8_kernel(X, W, S, B, Y, P, C, M, RG, stride_xa, stride_xb, WS,
             for s in tl.static_range(SPLIT):
                 tot += tl.load(P + (s * WS + rows).to(tl.int64)[:, None] * N + cols[None, :], mask=pmask, other=0.0,
                                cache_modifier=".cg")
-            _epilogue(tot, S, B, Y, rows, cols, M, N, EVEN_N, HAS_BIAS, IDOT)
+            _epilogue(tot, S, B, Y, rows, cols, M, N, EVEN_N, HAS_BIAS, IDOT, SC, BASE, stride_base, softcap)
             tl.store(C + tile, 0)
 
 
@@ -524,10 +545,13 @@ def _ws(device, n, k, split, tiles):
     return ws
 
 
-def w8_linear(x, w8, bias=None, rows_per_group=0, out=None, _rot=0, _orig_linear=None, _kind=None):
+def w8_linear(x, w8, bias=None, rows_per_group=0, out=None, _rot=0, _orig_linear=None, _kind=None, softcap=None,
+              base=None):
     """bf16 x @ (w8 dequantized)^T (+ bias) -> bf16 [M, N]. x: [M, K] with unit inner stride, or [R, P, K] (any
     strides of the first two dims) for M = R x P rows; rows_per_group (P) is then taken from x. _kind (tests, warm-up):
-    "triton" / "gluon" forces that kernel (gluon: with the table's or the override's configuration)"""
+    "triton" / "gluon" forces that kernel (gluon: with the table's or the override's configuration). softcap (with
+    base [M, N], unit inner stride): the output is the image's add_softcap(base, product), in the Triton kernel's
+    epilogue (ink2/draftfuse.py: the Markov fold's logits)"""
     if x.dim() == 3:
         r, p, k = x.shape
         m, rg, sa, sb = r * p, p, x.stride(0), x.stride(1)
@@ -540,10 +564,14 @@ def w8_linear(x, w8, bias=None, rows_per_group=0, out=None, _rot=0, _orig_linear
         out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
     if m == 0:
         return out
+    sc = softcap is not None
+    if sc:
+        assert base is not None and base.shape == (m, n) and base.stride(1) == 1 and m <= MAX_ROWS, \
+            (None if base is None else tuple(base.shape), m, n)
     if m > MAX_ROWS:
         return _big(x, w8, bias, out, _orig_linear)
     cvt, ptxas = _cvt(x.device)
-    g = gconfig(n, k, m) if _kind != "triton" and x.is_cuda else None
+    g = gconfig(n, k, m) if _kind != "triton" and x.is_cuda and not sc else None
     if g is not None and _gluon_arch(x.device) and _G.usable(x):
         split = g[2]
         if split > 1:
@@ -567,7 +595,8 @@ def w8_linear(x, w8, bias=None, rows_per_group=0, out=None, _rot=0, _orig_linear
                          WS_ROWS, N=n, K=k, BM=bm, BN=bn, BK=bk, SPLIT=split, EVEN_N=n % bn == 0,
                          HAS_BIAS=bias is not None, CVT=cvt, SWAP=bool(swap), WSPEC=bool(wspec) and not INTERPRET,
                          USE_PDL=pdl, FENCE=not INTERPRET, IDOT=INTERPRET,
-                         ROT=_rot,
+                         ROT=_rot, BASE=base if sc else None, stride_base=base.stride(0) if sc else 0,
+                         softcap=float(softcap) if sc else 0.0, SC=sc,
                          num_warps=warps, num_stages=stages, launch_pdl=pdl)
     return out
 

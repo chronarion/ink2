@@ -964,6 +964,8 @@ def install():
     draftw8.install()                    # INK2_DRAFT_W8=1: the drafter's weights in int8 (off by default)
     draftw.install()
     draftw.install_graphs()
+    from ink2 import draftfuse
+    draftfuse.install()                  # INK2_DRAFT_FUSE=1: the draft step's small kernels fused (off by default)
     convstate.install()                  # before pdl.install() (ink2/convstate.py)
     kv8.install()                        # INK2_KV_BITS=8: before anything compiles the attention prologue
     attn.install()
