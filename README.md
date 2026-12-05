@@ -172,6 +172,40 @@ scenarios with 16 x 30K prompt bursts every 8 minutes (no errors, host memory fl
 
 </details>
 
+### Lending the KV cache's spare memory to experts (`KV_LEND=1`, gb300)
+
+With the second home on, `gb300` can also lend the part of its GPU KV cache that conversations are not using to more
+experts in GPU memory, and take it back as soon as requests need it. It is off by default and needs `KV_HOST_GB`: a
+lent piece of the cache drops the conversations cached in it, and only the second home brings them back without
+reading them again.
+
+    PROFILE=gb300 KV_HOST_GB=128 KV_LEND=1 ./ink2.sh up
+
+The cache is lent in pieces of 512 blocks (0.6 GiB each), up to 1,264 more experts in all. An expert copied into lent
+memory also stays in Grace memory, so the outputs are the same with and without it; when a piece goes back to the
+cache, its experts are read from Grace memory again first. What it gives on `gb300` (against the same server without
+it): decoding at empty context 3-11% faster at 1-16 requests (16 requests: 955 instead of 869 tokens per second), at
+64K context 6-7%, unrelated conversations 17-25%; prompt reading, the first token of new 64K and 240K prompts and the
+1M-token needle unchanged. On the 25-minute department benchmark with `KV_HOST_GB=128` the day was the same with and
+without it (median first token 0.67 and 0.68 s, decoding 36 and 35 tokens per second, the same prompt tokens computed),
+because agent traffic needs its KV cache: most of the time the lent memory had come back, and conversations it had
+held came back from the second home. What it costs: on unrelated conversations it is 1.4-3.3% slower than a fixed
+expert set of the same size, because memory is lent and taken back as new prompts arrive; when a burst of prompts
+needs memory, pieces come back in front of them (over 2 hours of the benchmark's scenarios: 1,321 times, 16 ms on
+average and 0.5 s at worst, mostly waiting for the step the GPU is running); a 240K-token conversation coming back
+behind 8 decoding requests waited 61 ms longer (one sample).
+
+<details><summary>How it was measured</summary>
+
+The decoding, prompt and return cells: the release panel's cells on 1.9's code with and without it, both with
+`KV_HOST_GB=64`, in adjacent runs, and against the fixed expert set of the same size (every slot filled at load; it
+leaves only 73K tokens of KV cache). The agent benchmark (department, full, `KV_HOST_GB=128`) with and without it on
+1.11's code, and 2 hours of all its scenarios with 16 x 30K prompt bursts every 8 minutes and a 1M-token prompt sent
+while 34 of the cache's 40 pieces were lent (no errors, no preemptions, GPU memory as without, host memory flat). The
+kernels' tests give the same bits wherever the bound between GPU and Grace memory is, under swaps and while it moves.
+
+</details>
+
 ## How it works
 
 - **Three places for expert weights (`rtx-fast`).** Each of the 48 MoE layers has 384 experts. The ones the model
@@ -657,9 +691,10 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `INK2_SF6` | 1 (with `INK2_MEGA=1`) | the block scales of the 4-bit experts in GPU memory as 6-bit codes: an expert takes 2.8% less there, with the same outputs bit for bit (the decode kernel reads the codes as they are; prompt chunks unpack a layer's codes into one shared buffer first); 0: scale bytes |
 | `ALLOC_CONF` | `expandable_segments:True` | PyTorch's allocator options for the server (`PYTORCH_CUDA_ALLOC_CONF`): about 1.5 GiB more free GPU memory under load; empty: PyTorch's defaults |
 | `KV_HOST_GB` | 0 (off) | a second home for the KV cache in the Grace side's memory, in GiB (64 holds about 3.6M tokens). Every block is copied there as it fills; a conversation whose blocks have left GPU memory then comes back as a copy instead of being read again (64K tokens: 0.3 s instead of 2.9 s), with the same outputs. Needs that much host memory free beside the experts kept there; the start says so if it is missing |
+| `KV_LEND` | 0 | `gb300` with `KV_HOST_GB`: 1 lends the KV cache's spare memory to more experts in GPU memory ([Lending the KV cache's spare memory to experts](#lending-the-kv-caches-spare-memory-to-experts-kv_lend1-gb300)); it sets `INK2_GROW` to `placement/gen-count220-s16.json`, `INK2_GROW_VMEM=1` and `INK2_GROW_POOL=1` |
 | `INK2_KV_HOST_PAGEIN` | 0 | with `KV_HOST_GB`, 1: the API server keeps each conversation's last prompt as token ids (found again by a hash of the request's messages, or of a completion's text). When a request continues a conversation whose blocks may have left GPU memory, those ids go to the engine at once, so the copy from the host store starts before the new prompt is rendered and tokenized; the engine ends such a page-in request when the blocks are in GPU memory, without computing anything (`ink2/pagein.py`). Off by default: with long messages tokenized in pieces (`INK2_TOKPAR`) the request itself reaches the engine about as soon as the page-in would, and on gb300 the page-in at arrival measured the same at 60K tokens and 22-60 ms later at 240K than the copy started by the scheduler (one sample each). 0: the copy starts when the scheduler first sees the request. `INK2_KV_HOST_PAGEIN_MIN`, `_VOLUME`, `_KEEP`, `_TIMEOUT` (8192, 0.5, 33554432, 15): the shortest conversation paged in ahead, in tokens; how much other requests must have had computed since the conversation's last request, as a share of the GPU KV cache; token ids kept in all; seconds after which a page-in request is given up. With `INK2_GROW_POOL=1` a conversation whose last request arrived longer ago than the pool's hold counts the cache as `INK2_KV_HOST_PAGEIN_POOL` (16384) tokens, since the pool lends what the cache does not hold |
 | `INK2_KV_HOST_REFRESH_S`, `INK2_KV_HOST_SCAN_LOADED` | 60, 1 | with `KV_HOST_GB`: a conversation's host copies are walked block by block (to keep them the most recently used) at most this often; a request whose prefix was just copied in from the host store does not have that prefix checked block by block again (0: the image's check, about 0.8 ms per 1,000 tokens at the request's first step) |
-| `INK2_KV_HOST_TRACE` | 0 | development, with `KV_HOST_GB`: the slow calls of the tier's bookkeeping in the server's log |
+| `INK2_KV_HOST_TRACE` | 0 | development, with `KV_HOST_GB`: the slow calls of the tier's bookkeeping in the server's log, and every copy from the second home (and every slow one to it) with the time it took to hand to the copy engines |
 | `INK2_GROW` | (off) | experimental, `gb300`: each layer's part in GPU memory can hold more experts than its placement says. The value is a placement file built from the same routing counts, whose counts are the capacities, or a number of experts per layer. Decode steps compute the positions below a bound from GPU memory and the rest from Grace memory; the bound is a word the routing kernel reads at every call, so it can move while the server runs, and the slots behind the placement's count hold copies of experts that also stay in Grace memory (`ink2/grow.py`). Prompt chunks keep the placement's split. The megakernel's tests give the same bits wherever the bound is, under swaps and while it moves |
 | `INK2_GROW_BOUND`, `INK2_GROW_TARGET`, `INK2_GROW_STEP`, `INK2_GROW_HOLD`, `INK2_GROW_ISSUE` | full, (unset), 16, 8192, tail | with `INK2_GROW`: where the bound starts (`full`, `none` or a number of experts above the placement's count) and where the pager takes it afterwards; how many experts' copies may start per forward; no copy starts before a forward of this many tokens (a prompt chunk keeps the link to Grace memory busy); `tail`: a forward's copies start behind its pass through the model, beside sampling and drafting, which read nothing from Grace memory (`start`: before the forward, beside its first layers) |
 | `INK2_GROW_VMEM` | 0 | with `INK2_GROW`: 1 gives the slots behind the placement's count device memory only while the bound needs them (address space reserved at load, memory mapped and unmapped in steps, `ink2/vmem.py`) |
@@ -743,6 +778,7 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `placement/gen-count196-s16.json`, `gen-count205-s16.json` | `gb300`'s placements with the 8-bit KV cache: 10,464 experts in GPU memory beside the draft model (the default), 10,928 without it (`SPEC=`) |
 | `placement/gen-count197-s16.json` ... `gen-count209-s16.json` | larger ones, taken with `MAXBT=8192` (`gen-count201`, `gen-count209` with `SPEC=`), a smaller `MAXLEN` or a smaller `KV_STREAMS` |
 | `placement/gen-count187-s16.json`, `gen-count189-s16.json` | `gb300`'s placements with `KV_BITS=16` and `SPEC=`: 9,968 experts in GPU memory (187 GiB as bytes, 183.4 GiB with 6-bit scale codes) and 10,096 (with `MAXBT=8192`) |
+| `placement/gen-count220-s16.json` | `KV_LEND=1`: how many experts each layer of `gb300` may hold in GPU memory when the KV cache lends its spare memory (11,728 in all, the same order of experts as the placements) |
 | `placement/gen-count194-s16.json`, `gen-count188-s16.json`, `gen-count184-s16.json`, `gen-count180-s16.json`, `gen-count176-s16.json` | the next smaller ones |
 | `placement/gen-count177-s16.json`, `gen-count182-s16.json` | `gb300` with drafting and `KV_BITS=16`: 9,440 experts, which leave room for the draft model (9,680 with `MAXBT=8192`) |
 | `placement/gen-count169-s16.json`, `gen-count167-s64.json`, `gen-count159-s64.json`, `gen-count154-s64.json`, `gen-count150-s16.json`, `gen-count138-s16.json` | smaller ones, taken when the GPU has less free memory or `KV_STREAMS` asks for a larger KV cache |
