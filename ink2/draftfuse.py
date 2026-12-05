@@ -108,8 +108,18 @@ def _rint(x, IDOT: tl.constexpr):
 
 @triton.jit
 def _rbf(x, IDOT: tl.constexpr):
-    """x rounded to the nearest bf16, as fp32 (the image's _round_bf16)"""
+    """x rounded to the nearest bf16, as fp32 (x.to(bf16).to(fp32): the GPU compiler may fold the pair away, as it
+    does in the image's _qk_norm_rope_kernel, whose arithmetic this follows)"""
     return _rn(x, IDOT).to(tl.float32)
+
+
+@triton.jit
+def _rbits(x):
+    """x rounded to the nearest bf16 (ties to even), as fp32, on the bits: a rounding the compiler cannot fold away
+    (and then fuse the product into the next sum); the image's _round_bf16 of its Markov gate kernel"""
+    bits = x.to(tl.uint32, bitcast=True)
+    bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
+    return bits.to(tl.float32, bitcast=True)
 
 
 @triton.jit
@@ -373,18 +383,18 @@ def _markov_kernel(State, StateOut, Lat, Prev, Ids, Anchor, W1, Wr, stride_wr, C
     acc_o = tl.sum(tl.where(sel == 2, acc3, 0.0), 1)
     cm = rmask[:, None]
     ctx = Ctx + rows[:, None] * (3 * RANK) + cols[None, :]
-    gate = _rbf(tl.load(ctx, mask=cm, other=0.0) + acc_g, IDOT)
-    cand = _rbf(tl.load(ctx + RANK, mask=cm, other=0.0) + acc_c, IDOT)
-    out = _rbf(tl.load(ctx + 2 * RANK, mask=cm, other=0.0) + acc_o, IDOT)
+    gate = _rbits(tl.load(ctx, mask=cm, other=0.0) + acc_g)
+    cand = _rbits(tl.load(ctx + RANK, mask=cm, other=0.0) + acc_c)
+    out = _rbits(tl.load(ctx + 2 * RANK, mask=cm, other=0.0) + acc_o)
     sp = rows[:, None] * RANK + cols[None, :]
     if FIRST:
         state = tl.zeros((RP, BC), tl.float32)
     else:
         state = tl.load(State + sp, mask=cm, other=0.0).to(tl.float32)
-    gate = _rbf(_div_rn(1.0, 1.0 + _exp(-gate, IDOT), IDOT), IDOT)
-    cand = _rbf(_tanh(cand, IDOT), IDOT)
-    keep = _rbf(gate * state, IDOT)
-    update = _rbf(_rbf(1.0 - gate, IDOT) * cand, IDOT)
+    gate = _rbits(_div_rn(1.0, 1.0 + _exp(-gate, IDOT), IDOT))     # (the image's gate: each torch op rounded)
+    cand = _rbits(_tanh(cand, IDOT))
+    keep = _rbits(gate * state)
+    update = _rbits(_rbits(1.0 - gate) * cand)
     tl.store(StateOut + sp, _rn(keep + update, IDOT), mask=cm)
     tl.store(Lat + sp, _rn(_tanh(out, IDOT), IDOT), mask=cm)
     if pid == 0:
