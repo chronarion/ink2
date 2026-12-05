@@ -23,11 +23,17 @@ this can change how many drafts are accepted, never what the model samples.
   result gets an int8 copy (its bf16 copy freed) and the step's addmm(fold_bias, latent, fold_weight.T) becomes the
   kernel with the bias in its epilogue.
 INK2_DRAFT_W8_HEAD=0 / INK2_DRAFT_W8_FOLD=0 keep the head's / the fold's bf16 products; INK2_DRAFT_W8_ONLY=<list>
-converts only the listed weights (below). ink2.sh's defaults are the weights whose int8 product beats the bf16 one at
-every row count the profile drafts at (GB300 sweep 12-05): gate_up, the head copy and the fold for the profiles that
-draft at 1-16 requests (8-128 rows), and down too for gb300 (1-4 requests, 8-32 rows). Measured 12-05 against
-INK2_DRAFT_W8=0 on v1.13: rtx-fast decode steps +3.7 / +3.4 / +0.7 / +0.6% per second at 1 / 4 / 8 / 16 requests,
-gb300 +3.3 / +2.2% at 1 / 4; drafts accepted per step by kind of text within noise.
+converts only the listed weights (below). ink2.sh's defaults are the weights whose int8 product (the faster of the
+two kernels below, as the tables pick it) beats the bf16 one at every row count the profile drafts at (GB300 sweep
+12-05, second window): qkv, gate_up, down, the head copy and the fold for the profiles that draft at 1-16 requests
+(8-128 rows), and o too for gb300 (1-4 requests, 8-32 rows; o loses only at 128 rows); kv_proj_ctx (a 9.4 MB weight)
+keeps bf16 everywhere. Measured 12-05 against INK2_DRAFT_W8=0 on v1.13 (1.14's set: gate_up, head, fold, gb300 also
+down, Triton kernel): rtx-fast decode steps +3.7 / +3.4 / +0.7 / +0.6% per second at 1 / 4 / 8 / 16 requests, gb300
++3.3 / +2.2% at 1 / 4. Against 1.14's set (rtx-fast, adjacent boots): qkv, gate_up, down, head, fold with the Gluon
+kernel of the first sweep, KV cache 3,150,429 -> 3,180,117 tokens, decode steps +1.0 / +0.4 / +0.7 / +0.6% per
+second at 1 / 4 / 8 / 16 requests; the table below is the second sweep's (the kernel's split-K fix), whose products
+add up to 73 / 73 / 112 / 152 / 155 us less per draft step than 1.14's at 1 / 2 / 4 / 8 / 16 requests. Drafts
+accepted per step by kind of text within noise in both pairs.
 
 The kernel (_w8_kernel, Triton): one program per BN output rows, K share and BM rows (BM 8 to 128 by the call's
 rows; masked loads of the rows past the call read nothing); the int8 tile is widened to bf16 in registers (the packed
@@ -43,13 +49,15 @@ INK2_DRAFT_W8_ROWS (256) rows (only the context projection of prompt chunks, out
 into a bf16 temporary and take the image's linear; larger weights would be multiplied in 256-row pieces.
 
 Tile configurations per (N, K, row class) come from _CFG (filled from the GPU sweep, tools/bench_draftw8.py) or the
-heuristic _default_cfg; INK2_DRAFT_W8_CFG=<json> overrides them ({"N,K,BM": [BN, BK, SPLIT, warps, stages, SWAP,
-WSPEC]}).
+heuristic _default_cfg.
 
 On Blackwell GPUs (sm_100 / sm_103) a second kernel can take a (N, K, row class): ink2/draftw8g.py (Gluon; the
-weight's rows as tcgen05's M, the widened weight in tensor memory, see its docstring), where _GCFG or the file's
-{"g:N,K,BM": [BN, BK, SPLIT, weight stages, activation stages]} has an entry; calls it cannot take (more than 128
-rows, activations that are not one TMA tensor) keep the Triton kernel. INK2_DRAFT_W8_GLUON=0 never uses it.
+weight's rows as tcgen05's M, the widened weight in tensor memory, see its docstring), where _GCFG has an entry (the
+classes where it beat the Triton kernel by 2% or more in the GB300 sweep); calls it cannot take (more than 128 rows,
+activations that are not one TMA tensor) keep the Triton kernel. INK2_DRAFT_W8_GLUON=0 never uses it.
+INK2_DRAFT_W8_CFG=<json> overrides both tables per class: {"N,K,BM": [BN, BK, SPLIT, warps, stages, SWAP, WSPEC]}
+(the Triton kernel with that configuration) and {"g:N,K,BM": [BN, BK, SPLIT, weight stages, activation stages]} (the
+Gluon kernel); a class the file names takes the file's kernel (with both entries, the Gluon one).
 INK2_DRAFT_W8_CVT=auto | unpack | fp32 | plain picks the widening sequence (auto: the unpack where possible)."""
 import contextlib
 import functools
@@ -75,8 +83,9 @@ CVT_MODE = os.environ.get("INK2_DRAFT_W8_CVT", "auto")         # auto | unpack |
 CFG_FILE = os.environ.get("INK2_DRAFT_W8_CFG", "")
 PDL = os.environ.get("INK2_DRAFT_W8_PDL", "1") == "1"
 # INK2_DRAFT_W8_ONLY: the weights converted, a comma list of qkv_proj, kv_proj_ctx, o_proj, gate_up_proj, down_proj,
-# head, fold (empty: all). The GPU sweep (12-05) has int8 ahead of bf16 for the head (2-28 rows), the fold and gate_up
-# at every row class, down up to 32 rows, qkv up to 16, o at 8, kv_proj_ctx at none: the others keep the image's path.
+# head, fold (empty: all). The GPU sweep (12-05, second window, the faster of the two kernels) has int8 ahead of bf16
+# for qkv, gate_up, down, the head and the fold at every row class, o up to 64 rows, kv_proj_ctx at none: the others
+# keep the image's path.
 ONLY = [w for w in os.environ.get("INK2_DRAFT_W8_ONLY", "").replace(" ", "").split(",") if w]
 INTERPRET = os.environ.get("TRITON_INTERPRET", "0") == "1"
 # INK2_DRAFT_W8_GLUON=0: never the Gluon kernel (ink2/draftw8g.py), whatever the tables say
@@ -348,9 +357,36 @@ _CFG = {
 }
 _CFG_OVERRIDE = {}
 # (N, K, BM) -> (BN, BK, SPLIT, WST, XST): the Gluon kernel (ink2/draftw8g.py: tcgen05 with the widened weight in
-# tensor memory) where it beats the Triton kernel above; calls it cannot take (more than 128 rows, activations that are
-# not one TMA tensor, GPUs before sm_100) keep the Triton entry. Empty until measured on the GPU.
-_GCFG = {}
+# tensor memory) where its best candidate beat the Triton kernel's best by 2% or more in tools/bench_draftw8.py's sweep
+# on a GB300 (12-05: 152 SMs, cold L2, in CUDA graphs; each candidate checked against the reference first); calls it
+# cannot take (more than 128 rows, activations that are not one TMA tensor, GPUs before sm_100) keep the Triton entry.
+# Classes without an entry (gate_up at 8-16 rows, down at 8, kv_proj_ctx at 8 and 128, the head at 8-16, the fold)
+# keep the Triton kernel: faster there, or within 2%.
+_GCFG = {
+    (2048, 4608, 16): (128, 128, 6, 6, 4),
+    (2048, 4608, 32): (128, 128, 6, 6, 4),
+    (2048, 4608, 64): (128, 128, 6, 6, 4),
+    (4608, 6144, 8): (128, 128, 4, 7, 4),
+    (4608, 6144, 16): (128, 128, 4, 7, 4),
+    (4608, 6144, 32): (128, 128, 3, 7, 4),
+    (4608, 6144, 64): (128, 128, 3, 7, 4),
+    (4608, 6144, 128): (128, 128, 3, 7, 3),
+    (4608, 18432, 16): (128, 128, 4, 7, 4),
+    (4608, 18432, 32): (128, 128, 4, 7, 4),
+    (4608, 18432, 64): (128, 128, 3, 7, 4),
+    (4608, 18432, 128): (128, 128, 3, 7, 3),
+    (8192, 4608, 8): (256, 128, 4, 3, 4),
+    (8192, 4608, 16): (128, 128, 2, 7, 4),
+    (8192, 4608, 32): (128, 128, 2, 7, 4),
+    (8192, 4608, 64): (128, 128, 2, 7, 4),
+    (8192, 4608, 128): (128, 128, 1, 7, 3),
+    (36864, 4608, 32): (256, 128, 1, 3, 4),
+    (36864, 4608, 64): (256, 128, 1, 3, 4),
+    (36864, 4608, 128): (256, 128, 1, 3, 3),
+    (201024, 4608, 32): (256, 128, 1, 3, 4),
+    (201024, 4608, 64): (256, 128, 1, 3, 4),
+    (201024, 4608, 128): (256, 128, 1, 3, 3)
+}
 _GCFG_OVERRIDE = {}
 
 
@@ -425,11 +461,17 @@ def config(n, k, m):
 
 
 def gconfig(n, k, m):
-    """the Gluon kernel's (BN, BK, SPLIT, WST, XST) for a call of m rows, or None (the Triton kernel)"""
+    """the Gluon kernel's (BN, BK, SPLIT, WST, XST) for a call of m rows, or None (the Triton kernel). The overrides
+    (INK2_DRAFT_W8_CFG, the bench, the tests) come first: a class with a Gluon override takes it, a class with only a
+    Triton override takes the Triton kernel, whatever _GCFG says"""
     if not GLUON or INTERPRET or _G is None or m > G_ROWS:
         return None
-    bm = row_class(m)
-    return _GCFG_OVERRIDE.get((n, k, bm)) or _GCFG.get((n, k, bm))
+    key = (n, k, row_class(m))
+    if key in _GCFG_OVERRIDE:
+        return _GCFG_OVERRIDE[key]
+    if key in _CFG_OVERRIDE:
+        return None
+    return _GCFG.get(key)
 
 
 # ------------------------------------------------------------------------------------------------- the assembler

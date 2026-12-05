@@ -13,7 +13,11 @@
   - the graph path: no host synchronisation (item / tolist / cpu / bool / synchronize raise) and no new workspace;
   - the integration on a stand-in of the image's dspark module: load_weights converts the five projections (bf16
     storage freed), dspark's linear routes them to the kernel, attach_target builds the head and fold copies,
-    compute_base_logits and the Markov step use them, other weights keep the image's path.
+    compute_base_logits and the Markov step use them, other weights keep the image's path;
+  - the tile table of the Gluon kernel (table): every entry a drafter shape and one of draftw8g's candidates for a
+    152-SM GB300 within its limits; which kernel a call takes (the table's class, none above 128 rows, none with
+    INK2_DRAFT_W8_GLUON=0) and INK2_DRAFT_W8_CFG's precedence (a file's Gluon entry over the table, a file's Triton
+    entry for a class of the table: the Triton kernel); no kernel runs.
 GPU only (--gpu): every int8 code through each widening sequence the GPU has (unpack, fp32, plain) == the code; the
 kernel in a CUDA graph (captured, replayed 3 times) == eager, bit for bit; full-size calls at every row class.
 The Gluon kernel (ink2/draftw8g.py, Blackwell GPUs only; its CPU model is tools/test_draftw8g_model.py), with --gpu:
@@ -28,7 +32,8 @@ The Gluon kernel (ink2/draftw8g.py, Blackwell GPUs only; its CPU model is tools/
    CPU (Triton's interpreter), in the serving image, with this repository mounted, one core:
      TRITON_INTERPRET=1 python3 -I tools/test_draftw8.py [sections]
    GPU: python3 -I tools/test_draftw8.py --gpu [sections]
-   sections: quant shapes full split view odd big sync integ cvt graph gshapes gfull gsplit gview gsync ggraph godd
+   sections: quant table shapes full split view odd big sync integ cvt graph gshapes gfull gsplit gview gsync ggraph
+   godd
    (default: all that apply)"""
 import os
 import sys
@@ -44,7 +49,7 @@ import torch  # noqa: E402
 from ink2 import draftw8 as W  # noqa: E402
 
 ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
-ALL = ["quant", "shapes", "full", "split", "view", "odd", "big", "sync", "integ"] + (
+ALL = ["quant", "table", "shapes", "full", "split", "view", "odd", "big", "sync", "integ"] + (
     ["cvt", "graph", "gshapes", "gfull", "gsplit", "gview", "gsync", "ggraph", "godd"] if GPU else [])
 SECTIONS = ARGS or ALL
 DEV = torch.device("cuda" if GPU else "cpu")
@@ -183,6 +188,55 @@ if "quant" in SECTIONS:
     check("quant: each nonzero row's largest value at +-127, zero row -> codes 0, scale 0", amax_ok and zero_ok)
     rel = (deq - w.double()).norm() / w.double().norm()
     print(f"     relative RMS error of the weights {rel.item():.5f}")
+
+if "table" in SECTIONS:
+    # gconfig's choice only (no kernel runs, so the interpreter's switch is lifted for the section)
+    import json
+    import tempfile
+    from ink2 import draftw8g as G
+    shapes = {(n, k) for _, n, k, _ in SHAPES}
+    bad = [(key, cfg) for key, cfg in W._GCFG.items()
+           if key[:2] not in shapes or key[2] not in (8, 16, 32, 64, 128) or cfg not in G.candidates(*key, 152)
+           or G.check_cfg(key[0], key[1], cfg, G.rows_padded(key[2]))]
+    check(f"table: the {len(W._GCFG)} Gluon entries are drafter shapes and candidates of a 152-SM GB300 within its "
+          f"limits", not bad and len(W._GCFG) > 0, repr(bad))
+    saved = (W.INTERPRET, W.GLUON, W.CFG_FILE, dict(W._CFG_OVERRIDE), dict(W._GCFG_OVERRIDE))
+    W.INTERPRET, W.GLUON = False, True
+    W._CFG_OVERRIDE.clear()
+    W._GCFG_OVERRIDE.clear()
+    try:
+        picks = all(W.gconfig(n, k, m) == cfg for (n, k, bm), cfg in W._GCFG.items() for m in (bm // 2 + 1, bm))
+        rest = [(nm, m) for nm, n, k, _ in SHAPES for m in (1, 8, 16, 32, 64, 128)
+                if (n, k, W.row_class(m)) not in W._GCFG and W.gconfig(n, k, m) is not None]
+        big = all(W.gconfig(n, k, 129) is None and W.gconfig(n, k, 256) is None for n, k, _ in W._GCFG)
+        check("table: a call takes the Gluon kernel exactly where the table has its row class (none above 128 rows)",
+              picks and not rest and big, repr(rest))
+        W.GLUON = False
+        check("table: INK2_DRAFT_W8_GLUON=0: no call takes the Gluon kernel",
+              all(W.gconfig(n, k, bm) is None for n, k, bm in W._GCFG))
+        W.GLUON = True
+        base = dict(W._GCFG)
+        tri = (64, 128, 1, 8, 3, 1, 0)
+        f = {"g:36864,4608,32": [128, 128, 1, 7, 4],            # a Gluon entry for a class of the table
+             "36864,4608,64": list(tri),                         # a Triton entry for a class of the table
+             "4608,18432,8": [64, 256, 6, 4, 4, 0, 0], "g:4608,18432,8": [128, 128, 4, 7, 4]}   # both, no table entry
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+            json.dump(f, fh)
+        W.CFG_FILE = fh.name
+        W._load_cfg_file()
+        os.unlink(fh.name)
+        check("table: INK2_DRAFT_W8_CFG: the file's Gluon entry over the table, its Triton entry for a class of the "
+              "table takes the Triton kernel with that configuration, with both the Gluon one; other classes as the "
+              "table",
+              W.gconfig(36864, 4608, 32) == (128, 128, 1, 7, 4) and W.gconfig(36864, 4608, 64) is None
+              and W.config(36864, 4608, 64)[1:] == tri and W.gconfig(4608, 18432, 8) == (128, 128, 4, 7, 4)
+              and W.gconfig(36864, 4608, 128) == base[(36864, 4608, 128)] and W._GCFG == base)
+    finally:
+        W.INTERPRET, W.GLUON, W.CFG_FILE = saved[:3]
+        W._CFG_OVERRIDE.clear()
+        W._CFG_OVERRIDE.update(saved[3])
+        W._GCFG_OVERRIDE.clear()
+        W._GCFG_OVERRIDE.update(saved[4])
 
 if "shapes" in SECTIONS:
     for name, n, k, b in SHAPES:
