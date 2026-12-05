@@ -37,6 +37,8 @@ ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
 ALL = ["quant", "shapes", "full", "split", "view", "odd", "big", "sync", "integ"] + (["cvt", "graph"] if GPU else [])
 SECTIONS = ARGS or ALL
 DEV = torch.device("cuda" if GPU else "cpu")
+if not GPU:
+    torch.set_num_threads(1)        # (one core: more threads than the container's CPU share slow it down 1000x)
 if not GPU:         # CPU torch has no addmm(..., out_dtype): bf16 operands in fp32 (exact products), fp32 sums
     _addmm = torch.addmm
 
@@ -55,6 +57,10 @@ SHAPES = [("qkv", 8192, 4608, False), ("o", 4608, 6144, False), ("gate_up", 3686
 # rows of a call: 8 x requests (layers), n_use x requests (head: 3 at 1 request, 1 at 2-16), requests (fold)
 ROWS = {"qkv": [8, 16, 32, 64, 128], "o": [8, 32, 64, 128], "gate_up": [8, 24, 64, 128], "down": [8, 32, 56, 128],
         "kv_ctx": [1, 8, 17, 40, 128], "head": [3, 4, 16, 7, 28, 56, 112], "fold": [1, 4, 8, 16, 32]}
+if GPU:             # the profile run's 32-request calls too (256 rows: no split, two row tiles)
+    ROWS["qkv"].append(256)
+    ROWS["kv_ctx"].append(200)
+    ROWS["head"].append(224)
 
 
 def check(name, ok, detail=""):
@@ -117,12 +123,12 @@ def acts(m, k):
 def run_shape(tag, n, k, m, bias=False, truncate=True, rot=0, swap=None):
     """the kernel at (N, K, m rows) with the real shape's configuration (swap: with SWAP forced to 0 / 1); truncate:
     the first rows of the weight only (4 tiles), the same configuration (a program's work does not depend on N)"""
-    bm, bn, bk, split, warps, stages, sw = W.config(n, k, m)
+    bm, bn, bk, split, warps, stages, sw, ws = W.config(n, k, m)
     if swap is not None:
         sw = swap
     n2 = min(n, 4 * bn) if truncate else n
     if n2 != n or swap is not None:
-        W._CFG_OVERRIDE[(n2, k, bm)] = (bn, bk, split, warps, stages, sw)
+        W._CFG_OVERRIDE[(n2, k, bm)] = (bn, bk, split, warps, stages, sw, ws)
     w = weight(n2, k)
     w8 = W.W8.of(w)
     b = (torch.randn(n2, device=DEV) * 3).to(torch.bfloat16) if bias else None
@@ -186,7 +192,7 @@ if "full" in SECTIONS:
 if "split" in SECTIONS:
     for name, n, k, b in SHAPES:
         for m, sw in ((8, 0), (8, 1), (128, 0)):
-            bm, bn, bk, split, warps, stages, _ = W.config(n, k, m)
+            bm, bn, bk, split, warps, stages, _, _ = W.config(n, k, m)
             if split == 1:
                 continue
             y0, x0, w80, b0 = run_shape(f"split {name}", n, k, m, bias=b, swap=sw)
@@ -218,7 +224,8 @@ if "view" in SECTIONS:
 if "odd" in SECTIONS:
     for n, k, m, cfg in ((200, 512, 20, (64, 128, 4, 4, 4, 0)), (72, 256, 5, (64, 256, 1, 4, 4, 1)),
                          (130, 1024, 33, (128, 128, 2, 8, 3, 1)), (64, 768, 70, (64, 256, 3, 8, 3, 0)),
-                         (100, 512, 3, (32, 128, 2, 4, 4, 1))):
+                         (100, 512, 3, (32, 128, 2, 4, 4, 1)), (96, 512, 200, (32, 128, 2, 4, 4, 1)),
+                         (64, 256, 256, (64, 128, 2, 4, 4, 0))):
         W._CFG_OVERRIDE[(n, k, W.row_class(m))] = cfg
         w8 = W.W8.of(weight(n, k))
         x = acts(m, k)
@@ -259,9 +266,9 @@ if "sync" in SECTIONS:
     cases = []
     for name, n, k, b in SHAPES:
         for m in (8, 128):
-            bm, bn, bk, split, warps, stages, sw = W.config(n, k, m)
+            bm, bn, bk, split, warps, stages, sw, ws = W.config(n, k, m)
             n2 = min(n, 4 * bn)
-            W._CFG_OVERRIDE[(n2, k, bm)] = (bn, bk, split, warps, stages, sw)
+            W._CFG_OVERRIDE[(n2, k, bm)] = (bn, bk, split, warps, stages, sw, ws)
             cases.append((name, W.W8.of(weight(n2, k)), acts(m, k), (torch.randn(n2, device=DEV).to(
                 torch.bfloat16) if b else None)))
     W.reserve(DEV, sorted({(c[1].n, c[1].k) for c in cases}))

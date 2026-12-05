@@ -32,7 +32,7 @@ SHAPES = [("qkv", 8192, 4608, False), ("o", 4608, 6144, False), ("gate_up", 3686
           ("fold", 201024, 256, True)]
 # rows of the calls at 1, 2, 4, 8, 16 requests (head: the used rows with INK2_DRAFT_TRIM, then all 7 per request)
 ROWS = {"qkv": [8, 16, 32, 64, 128], "o": [8, 16, 32, 64, 128], "gate_up": [8, 16, 32, 64, 128],
-        "down": [8, 16, 32, 64, 128], "kv_ctx": [8, 16, 32, 64, 128], "head": [3, 2, 4, 8, 16, 7, 28, 56, 112],
+        "down": [8, 16, 32, 64, 128], "kv_ctx": [8, 16, 32, 64, 128], "head": [3, 2, 4, 8, 16, 7, 14, 28, 56, 112],
         "fold": [1, 2, 4, 8, 16]}
 torch.backends.cuda.matmul.allow_tf32 = False
 L2 = torch.cuda.get_device_properties(DEV).L2_cache_size
@@ -69,6 +69,7 @@ def timed(fn_list, reps=7):
         b.synchronize()
         ts.append(a.elapsed_time(b) * 1e3 / len(fn_list))
     del g
+    torch.cuda.empty_cache()                # (the graph's outputs: hundreds of graphs in a sweep)
     return statistics.median(ts)
 
 
@@ -77,7 +78,7 @@ def grid(n, k, bm):
     out = []
     bns = [b for b in ((32, 64, 128) if bm <= 32 else (64, 128, 256)) if n % b == 0] or [64]
     bks = [b for b in ((128, 256) if bm <= 32 else (64, 128)) if k % b == 0] or [k]
-    warps = (4,) if bm <= 32 else (4, 8)
+    warps = (4,) if bm <= 32 else (8,)
     stage_list = (3, 4, 6) if (WIDE and bm <= 16) else ((4,) if bm <= 32 else (3,))
     for bn in bns:
         tiles = -(-n // bn)
@@ -92,19 +93,23 @@ def grid(n, k, bm):
                 for wp in warps:
                     for st in stage_list:
                         for sw in (0, 1):
-                            out.append((bn, bk, sp, wp, st, sw))
+                            out.append((bn, bk, sp, wp, st, sw, 0))
+                            if sw and bm >= 64 and bn >= 64:       # (tcgen05 shapes: Triton's warp specialization)
+                                out.append((bn, bk, sp, wp, st, sw, 1))
     return out
 
 
 def fits(cfg, n, k, bm):
-    bn, bk, sp, wp, st, sw = cfg
+    bn, bk, sp, wp, st, sw, ws = cfg
     if bm > 32 and bk > 128:
         bk = 128
     if bm <= 32 and wp > 4:
         wp = 4
+    if bm < 64:
+        ws = 0
     if k % (sp * bk):
         return None
-    return (bn, bk, sp, wp, st, sw)
+    return (bn, bk, sp, wp, st, sw, ws)
 
 
 def candidates(n, k, bm, ranked):
@@ -131,12 +136,12 @@ def precompile(cfgs, n, k, x, w8, bias):
     ws_p, ws_c = W._WS[DEV]
 
     def one(cfg):
-        bn, bk, sp, wp, st, sw = cfg
+        bn, bk, sp, wp, st, sw, ws = cfg
         W._w8_kernel.warmup(x, w8.q, w8.scale, bias if bias is not None else w8.scale, x, ws_p if sp > 1 else x,
                             ws_c if sp > 1 else x, x.shape[0], 1, x.stride(0), 0, W.WS_ROWS, grid=(1,), N=n, K=k,
                             BM=W.row_class(x.shape[0]), BN=bn, BK=bk, SPLIT=sp, EVEN_N=n % bn == 0,
-                            HAS_BIAS=bias is not None, CVT=cvt, SWAP=bool(sw), USE_PDL=W.PDL, FENCE=True,
-                            IDOT=False, ROT=0, num_warps=wp, num_stages=st, launch_pdl=W.PDL)
+                            HAS_BIAS=bias is not None, CVT=cvt, SWAP=bool(sw), WSPEC=bool(ws), USE_PDL=W.PDL,
+                            FENCE=True, IDOT=False, ROT=0, num_warps=wp, num_stages=st, launch_pdl=W.PDL)
     with W._ptxas(ptxas), cf.ThreadPoolExecutor(4) as ex:
         list(ex.map(one, cfgs))
 
@@ -229,17 +234,15 @@ def main():
                             W._CFG_OVERRIDE.pop((n, k, bm), None)
                     W._CVT_FORCE[:] = []
             good = [r for r in row["int8"] if r["ok"]]
-            if good and bm not in swept:
+            if good and bm not in swept:    # the class's configuration: the winner at its swept row count
                 swept[bm] = tuple(min(good, key=lambda r: r["us"])["cfg"])
+                best[(n, k, bm)] = (swept[bm], min(r["us"] for r in good))
                 for r in sorted(good, key=lambda r: r["us"])[:3]:
                     if tuple(r["cfg"]) not in ranked:
                         ranked.append(tuple(r["cfg"]))
             if good:
                 b = min(good, key=lambda r: r["us"])
                 row["best"] = b
-                key = (n, k, bm)
-                if key not in best or b["us"] < best[key][1]:
-                    best[key] = (tuple(b["cfg"]), b["us"])
                 d = row["int8"][0]
                 print(f"{name:8s} N={n:6d} K={k:5d} M={m:3d}: bf16 {t16:7.1f} us ({row['bf16_TBs']:.2f} TB/s) | "
                       f"int8 default {d['us']:7.1f} us ({d['TBs']:.2f} TB/s) | best {b['us']:7.1f} us "
@@ -251,11 +254,36 @@ def main():
         del wbs, w8s, wb, w8
         torch.cuda.empty_cache()
     print("_CFG = {" + ", ".join(f"({n}, {k}, {bm}): {cfg}" for (n, k, bm), (cfg, _) in sorted(best.items())) + "}")
+    step_estimate(results)
     if OUT:
         with open(OUT, "w") as f:
             json.dump({"gpu": torch.cuda.get_device_name(DEV), "sms": SMS, "l2": L2, "cvt": W._cvt(DEV)[0],
                        "results": results,
                        "best": {f"{n},{k},{bm}": list(cfg) for (n, k, bm), (cfg, _) in best.items()}}, f, indent=1)
+
+
+def step_estimate(results):
+    """the drafter's GEMM time per decode step, bf16 (the image: base logits of all 7 positions) against int8 (the
+    sampled positions' rows), from the table: rtx-fast samples 3 positions at 1 request and 1 at 2-16, gb300 2 at 1-4"""
+    def t(name, m, kind):
+        row = results.get(name, {}).get(m)
+        if row is None:
+            return None
+        return row["bf16_us"] if kind == "bf16" else row.get("best", {}).get("us")
+    for prof, uses in (("rtx-fast", {1: 3, 2: 1, 4: 1, 8: 1, 16: 1}), ("gb300", {1: 2, 2: 2, 4: 2})):
+        for r, n_use in uses.items():
+            tot = {}
+            for kind in ("bf16", "int8"):
+                parts = [t(nm, 8 * r, kind) for nm in ("qkv", "o", "gate_up", "down", "kv_ctx")]
+                head = t("head", 7 * r if kind == "bf16" else n_use * r, kind)
+                fold = t("fold", r, kind)
+                if None in parts or head is None or fold is None:
+                    tot = None
+                    break
+                tot[kind] = 5 * sum(parts) + head + n_use * fold
+            if tot:
+                print(f"STEP {prof} {r:2d} request(s): drafter GEMMs bf16 {tot['bf16']:7.1f} us, int8 "
+                      f"{tot['int8']:7.1f} us: {tot['int8'] - tot['bf16']:+7.1f} us per step")
 
 
 if __name__ == "__main__":

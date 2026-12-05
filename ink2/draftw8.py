@@ -38,7 +38,8 @@ INK2_DRAFT_W8_ROWS (256) rows (only the context projection of prompt chunks, out
 into a bf16 temporary and take the image's linear; larger weights would be multiplied in 256-row pieces.
 
 Tile configurations per (N, K, row class) come from _CFG (filled from the GPU sweep, tools/bench_draftw8.py) or the
-heuristic _default_cfg; INK2_DRAFT_W8_CFG=<json> overrides them ({"N,K,BM": [BN, BK, SPLIT, warps, stages, SWAP]}).
+heuristic _default_cfg; INK2_DRAFT_W8_CFG=<json> overrides them ({"N,K,BM": [BN, BK, SPLIT, warps, stages, SWAP,
+WSPEC]}).
 INK2_DRAFT_W8_CVT=auto | unpack | fp32 | plain picks the widening sequence (auto: the unpack where possible)."""
 import contextlib
 import functools
@@ -188,11 +189,12 @@ def _epilogue(acc, S, B, Y, rows, cols, M, N: tl.constexpr, EVEN_N: tl.constexpr
 def _w8_kernel(X, W, S, B, Y, P, C, M, RG, stride_xa, stride_xb, WS,
                N: tl.constexpr, K: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
                SPLIT: tl.constexpr, EVEN_N: tl.constexpr, HAS_BIAS: tl.constexpr, CVT: tl.constexpr,
-               SWAP: tl.constexpr, USE_PDL: tl.constexpr, FENCE: tl.constexpr, IDOT: tl.constexpr,
-               ROT: tl.constexpr):
+               SWAP: tl.constexpr, WSPEC: tl.constexpr, USE_PDL: tl.constexpr, FENCE: tl.constexpr,
+               IDOT: tl.constexpr, ROT: tl.constexpr):
     """Y[M, N] = bf16(X[M, K] @ (W[N, K] int8 x S[N])^T (+ B[N])). Row m of X is at X + (m // RG) * stride_xa +
     (m % RG) * stride_xb (a 2D X: RG 1). Grid (N / BN, SPLIT, M / BM). SWAP: the product as W X^T (the weight's
-    rows are the MMA's rows, the activations' rows its columns), transposed once at the end. SPLIT > 1: P is the
+    rows are the MMA's rows, the activations' rows its columns), transposed once at the end. WSPEC: Triton's warp
+    specialization of the K loop (loads, widening and tcgen05 MMAs in warps of their own). SPLIT > 1: P is the
     fp32 workspace [SPLIT, WS, N] (M <= WS), C the tiles' arrival counters (0 between calls). ROT (tests only)
     rotates the K shares over the programs, so that another share's program arrives last"""
     KS: tl.constexpr = K // SPLIT
@@ -212,7 +214,7 @@ def _w8_kernel(X, W, S, B, Y, P, C, M, RG, stride_xa, stride_xb, WS,
         acc_t = tl.zeros((BN, BM), dtype=tl.float32)
     else:
         acc = tl.zeros((BM, BN), dtype=tl.float32)
-    for k in range(0, KS, BK):
+    for k in tl.range(0, KS, BK, warp_specialize=WSPEC):
         if EVEN_N:
             w = tl.load(w_ptrs + k, eviction_policy="evict_first")
         else:
@@ -276,12 +278,13 @@ def _load_cfg_file():
     with open(CFG_FILE) as f:
         for key, val in json.load(f).items():
             n, k, bm = (int(v) for v in key.split(","))
-            _CFG_OVERRIDE[(n, k, bm)] = _cfg6(val)
+            _CFG_OVERRIDE[(n, k, bm)] = _cfg7(val)
 
 
-def _cfg6(c):
+def _cfg7(c):
+    """(BN, BK, SPLIT, num_warps, num_stages[, SWAP[, WSPEC]]) -> all seven"""
     c = tuple(int(v) for v in c)
-    return c if len(c) == 6 else c + (0,)
+    return c + (0,) * (7 - len(c))
 
 
 def row_class(m):
@@ -320,18 +323,18 @@ def _default_cfg(n, k, bm):
             split -= 1
     warps = 4 if bm <= 32 else 8
     stages = 4 if bm <= 32 else 3
-    return bn, bk, split, warps, stages, 0
+    return bn, bk, split, warps, stages, 0, 0
 
 
 def config(n, k, m):
-    """(BM, BN, BK, SPLIT, num_warps, num_stages, SWAP) of a call of m rows"""
+    """(BM, BN, BK, SPLIT, num_warps, num_stages, SWAP, WSPEC) of a call of m rows"""
     bm = row_class(m)
     cfg = _CFG_OVERRIDE.get((n, k, bm)) or _CFG.get((n, k, bm)) or _default_cfg(n, k, bm)
-    bn, bk, split, warps, stages, swap = _cfg6(cfg)
+    bn, bk, split, warps, stages, swap, wspec = _cfg7(cfg)
     if m > WS_ROWS:
         split = 1
     assert k % (split * bk) == 0, (n, k, m, cfg)
-    return bm, bn, bk, split, warps, stages, swap
+    return bm, bn, bk, split, warps, stages, swap, wspec
 
 
 # ------------------------------------------------------------------------------------------------- the assembler
@@ -407,7 +410,7 @@ def reserve(device, shapes):
     need_p, need_c = 0, 0
     for n, k in shapes:
         for bm in (8, 16, 32, 64, 128):
-            _, bn, _, split, _, _, _ = config(n, k, bm)
+            _, bn, _, split, _, _, _, _ = config(n, k, bm)
             if split > 1:
                 need_p = max(need_p, split * WS_ROWS * n)
             need_c = max(need_c, -(-n // bn) * -(-max(MAX_ROWS, bm) // bm))
@@ -441,7 +444,7 @@ def w8_linear(x, w8, bias=None, rows_per_group=0, out=None, _rot=0, _orig_linear
         return out
     if m > MAX_ROWS:
         return _big(x, w8, bias, out, _orig_linear)
-    bm, bn, bk, split, warps, stages, swap = config(n, k, m)
+    bm, bn, bk, split, warps, stages, swap, wspec = config(n, k, m)
     cvt, ptxas = _cvt(x.device)
     if split > 1:
         ws = _WS.get(x.device)
@@ -457,8 +460,8 @@ def w8_linear(x, w8, bias=None, rows_per_group=0, out=None, _rot=0, _orig_linear
     with _ptxas(ptxas):
         _w8_kernel[grid](x, w8.q, w8.scale, bias if bias is not None else w8.scale, out, p, c, m, rg, sa, sb,
                          WS_ROWS, N=n, K=k, BM=bm, BN=bn, BK=bk, SPLIT=split, EVEN_N=n % bn == 0,
-                         HAS_BIAS=bias is not None, CVT=cvt, SWAP=bool(swap), USE_PDL=pdl, FENCE=not INTERPRET,
-                         IDOT=INTERPRET,
+                         HAS_BIAS=bias is not None, CVT=cvt, SWAP=bool(swap), WSPEC=bool(wspec) and not INTERPRET,
+                         USE_PDL=pdl, FENCE=not INTERPRET, IDOT=INTERPRET,
                          ROT=_rot,
                          num_warps=warps, num_stages=stages, launch_pdl=pdl)
     return out
@@ -599,7 +602,7 @@ def warm(device):
     n = 0
     for nk in shapes:
         w8, bias = _STATE["shapes"][nk]
-        for m in (8, 16, 32, 64, 128):
+        for m in (8, 16, 32, 64, 128) + ((MAX_ROWS,) if MAX_ROWS > WS_ROWS else ()):   # (the last: no split)
             w8_linear(torch.zeros((m, w8.k), dtype=torch.bfloat16, device=device), w8, bias)
             n += 1
         if w8.n * w8.k <= (32 << 20):
