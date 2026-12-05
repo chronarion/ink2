@@ -1,6 +1,6 @@
 # ink2: Inkling 2 Small on a DGX Station GB300
 
-> **Early release, likely buggy.** This is the eighteenth public version. It has been tested (see
+> **Early release, likely buggy.** This is the nineteenth public version. It has been tested (see
 > [Output quality](#output-quality)), but not under real traffic for long, and it runs a few patches on top of a
 > vLLM preview image. Please report problems as issues.
 
@@ -113,9 +113,9 @@ code, 1,024 tokens each, temperature 1), generated tokens per second:
 
 | profile | 1 conversation | 8 conversations | 16 conversations |
 |---|---:|---:|---:|
-| `rtx-fast` | 319.2 | 884.8 | 1,218.1 |
+| `rtx-fast` | 325.2 | 890.5 | 1,218.8 |
 | `rtx` | 269.4 | 700.2 | 945.0 |
-| `gb300` | 207.7 | 416.0 | 533.3 |
+| `gb300` | 212.5 | 414.3 | 522.3 |
 
 <details><summary>How it was measured</summary>
 
@@ -309,9 +309,9 @@ kernels' tests give the same bits wherever the bound between GPU and Grace memor
   another order, so a draft can differ in the last bit of a number. As with the 8-bit weights, the full model checks
   every draft and keeps its own probabilities, so what can change is only how many drafts are accepted, and that stayed
   the same on code, chat, Chinese, math and prose (tokens per step at one request in `rtx-fast`: 2.55 before, 2.57
-  after; 1.74 and 1.74 at four). Unrelated conversations: +3.0 / +1.1 / +1.5 / -0.6% decode steps per second at 1 / 4 /
-  8 / 16 requests, the last within the runs' spread (measured with every large draft weight in 8 bits; the merged
-  kernels do not depend on which weights are) (`INK2_DRAFT_FUSE`, `INK2_DRAFT_FUSE_MARKOV`).
+  after; 1.74 and 1.74 at four). Against 1.14 in the same hour, `rtx-fast`: decode steps per second +2.6 / +4.0 / +2.3%
+  at 1 / 8 / 16 requests (tokens per second +4.6 / +4.5 / +2.7%), unrelated conversations +3.5 / +1.3 / +1.1%; `gb300`
+  (drafts at 1-4 requests): unrelated conversations +3.8% at one request (`INK2_DRAFT_FUSE`, `INK2_DRAFT_FUSE_MARKOV`).
 - **The expert set follows the text.** While serving, routing counts are kept for every expert (at no extra cost).
   Every 8 steps an expert that the current text uses a lot can replace a little-used one in GPU memory (up to 16 per 8
   steps in `gb300`, 4 in the other profiles), but only if it is likely to pay back the copy, judged with error margins
@@ -607,6 +607,12 @@ Checks run on this release (each profile with its defaults; `gb300` / `rtx` / `r
   everyday prompts, tool calls, request order (92/96 one stream, 173/192 four), short prompts beside 8 requests
   (23/23), GSM8K (195/200), needles (7/7) and unrelated conversations; with the second home (`gb300` at 128 GiB,
   `rtx-fast` at 160) QA, 16 x 30K at once and returns after eviction;
+- 1.15's merged draft kernels against the ones they replace on the GPU (60 checks: the same cache bytes, queries and
+  drafts, within one bf16 step elsewhere; CUDA graph replays as eager), the 8-bit products (252 checks) and 140 calls
+  with new random weights against float64; the release checks in `rtx-fast` (QA, API options, tool calls, request order
+  92/96 and 172/192, short prompts beside 8 requests, 16 x 30K at once, raw prompts, returning conversations, needles
+  7/7, decode cells, unrelated conversations) and in `gb300` and `rtx` (QA, 16 x 30K at once, decode cells, unrelated
+  conversations), each profile against 1.14 in the same hour;
 - the coarse expert plans of long prompt chunks against the image's plans: prompt log-probabilities of 25K-, 30K-
   and 41K-token prompts and the greedy continuation of a 159K-token prompt identical in `gb300`;
 - the tie rule: greedy continuations of a 159K- and a 534K-token prompt identical with the expert set fixed and with
