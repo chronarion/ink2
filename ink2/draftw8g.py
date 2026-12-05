@@ -29,7 +29,6 @@ columns. The unpack needs PTX ISA 9.1 (ptxas 13.1; draftw8._assembler picks the 
 sequence (draftw8._FP32_ASM) widens the codes."""
 import functools
 
-import torch
 import triton
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
