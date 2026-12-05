@@ -88,8 +88,10 @@ PDL = os.environ.get("INK2_DRAFT_W8_PDL", "1") == "1"
 # keep the image's path.
 ONLY = [w for w in os.environ.get("INK2_DRAFT_W8_ONLY", "").replace(" ", "").split(",") if w]
 INTERPRET = os.environ.get("TRITON_INTERPRET", "0") == "1"
-# INK2_DRAFT_W8_GLUON=0: never the Gluon kernel (ink2/draftw8g.py), whatever the tables say
-GLUON = os.environ.get("INK2_DRAFT_W8_GLUON", "1") == "1"
+# INK2_DRAFT_W8_GLUON=1 (development, off by default): the Gluon kernel (ink2/draftw8g.py) for the classes of its
+# table. Off: with weights or activations written just before a call it gave wrong values in a few outputs of a call
+# now and then (gate_up at 64 and 128 rows in the GPU tests, with or without PDL; a race not found yet)
+GLUON = os.environ.get("INK2_DRAFT_W8_GLUON", "0") == "1"
 _LOG = lambda m: sys.stderr.write(f"INK2_DRAFT_W8 {m}\n")
 _NAMES = ("qkv_proj", "kv_proj_ctx", "o_proj", "gate_up_proj", "down_proj")
 WS_ROWS = 128                   # the workspace's rows: split-K only for calls of up to this many rows

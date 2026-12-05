@@ -369,25 +369,20 @@ place_pick() {
   }'
 }
 # INK2_DRAFT_W8 (default 1 whenever the profile drafts; 0 turns it off; SPEC= leaves it off): the draft model reads
-# its largest weights as int8 with one scale per row, activations in bf16 (ink2/draftw8.py, and on the GB300 a Gluon
-# kernel, ink2/draftw8g.py, for the row counts where the sweep found it faster than the Triton one): only the weights
-# whose int8 product beats the bf16 one at every row count the profile drafts at (GB300 sweep 12-05, second window;
-# kv_proj_ctx loses at every row count, o_proj at 128 rows): rtx-fast, long-rtx-fast and rtx (1-16 requests) qkv,
-# gate_up, down, an int8 copy of the LM head for the base logits (the target keeps its bf16 head) and the fold; gb300
-# (1-4 requests) those and o. INK2_DRAFT_W8_ONLY=<list> picks others from qkv_proj, kv_proj_ctx, o_proj,
-# gate_up_proj, down_proj, head, fold (empty: all); INK2_DRAFT_W8_GLUON=0 keeps the Triton kernel for every call.
-# Memory each converted weight frees: qkv 0.176, kv_proj_ctx 0.044, o 0.132, gate_up 0.791, down 0.396, the fold
-# 0.048 GiB; the head copy takes 0.863 GiB. Measured 12-05 against INK2_DRAFT_W8=0 (v1.13, adjacent boots; 1.14's
-# set: gate_up, head, fold, gb300 also down, the Triton kernel): rtx-fast decode steps/s +3.7 / +3.4 / +0.7 / +0.6% at
-# 1 / 4 / 8 / 16 requests, unrelated conversations +0.4 / +2.4 / +2.2 / +1.4%; gb300 +3.3 / +2.2% steps/s at 1 / 4,
-# conversations +2.7 / +4.3%, KV cache +1.4%. 1.15's rtx-fast set against 1.14's (adjacent boots, the Gluon kernel
-# before its split-K fix): KV cache 3,150,429 -> 3,180,117 tokens, decode steps/s +1.0 / +0.4 / +0.7 / +0.6%; with
-# the fix the sweep puts the draft step's products 73 / 73 / 112 / 152 / 155 us below 1.14's at 1 / 2 / 4 / 8 / 16
-# requests. Drafts accepted per step by kind of text (code, chat, Chinese, math, prose) within noise.
+# its largest weights as int8 with one scale per row, activations in bf16 (ink2/draftw8.py): only the weights whose
+# int8 product beats the bf16 one at every row count the profile drafts at (GB300 sweep 12-05): rtx-fast,
+# long-rtx-fast and rtx (1-16 requests) gate_up, an int8 copy of the LM head for the base logits (the target keeps its
+# bf16 head) and the fold; gb300 (1-4 requests) those and down. INK2_DRAFT_W8_ONLY=<list> picks others from qkv_proj,
+# kv_proj_ctx, o_proj, gate_up_proj, down_proj, head, fold (empty: all). Measured 12-05 against INK2_DRAFT_W8=0
+# (adjacent boots): rtx-fast decode steps/s +3.7 / +3.4 / +0.7 / +0.6% at 1 / 4 / 8 / 16 requests, unrelated
+# conversations +0.4 / +2.4 / +2.2 / +1.4%; gb300 +3.3 / +2.2% steps/s at 1 / 4, conversations +2.7 / +4.3%, KV cache
+# +1.4%. Drafts accepted per step by kind of text (code, chat, Chinese, math, prose) within noise. The Gluon kernel
+# (INK2_DRAFT_W8_GLUON=1, ink2/draftw8g.py) that would let the other weights go to int8 is development only (see
+# ink2/draftw8.py).
 if [ -n "${SPEC:-}" ]; then INK2_DRAFT_W8=${INK2_DRAFT_W8:-1}; else INK2_DRAFT_W8=0; fi
 if [ "$INK2_DRAFT_W8" = 1 ] && [ -z "${INK2_DRAFT_W8_ONLY+set}" ]; then
-  if [ "$PROFILE_NAME" = gb300 ]; then INK2_DRAFT_W8_ONLY=qkv_proj,o_proj,gate_up_proj,down_proj,head,fold
-  else INK2_DRAFT_W8_ONLY=qkv_proj,gate_up_proj,down_proj,head,fold; fi
+  if [ "$PROFILE_NAME" = gb300 ]; then INK2_DRAFT_W8_ONLY=gate_up_proj,down_proj,head,fold
+  else INK2_DRAFT_W8_ONLY=gate_up_proj,head,fold; fi
 fi
 export INK2_DRAFT_W8 ${INK2_DRAFT_W8_ONLY+INK2_DRAFT_W8_ONLY}
 # INK2_DRAFT_FUSE (default 1 whenever the profile drafts; 0 turns it off; SPEC= leaves it off): the draft step's small
