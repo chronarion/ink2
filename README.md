@@ -279,21 +279,47 @@ kernels' tests give the same bits wherever the bound between GPU and Grace memor
   1-4% slower (the benchmark's essay prompt), so it is off by default.
 - **The draft model reads 8-bit weights.** At every step that drafts, the draft model reads its weights from GPU memory:
   its five layers (3.3 GB in 16 bits) and the full model's output projection, which gives its first guesses (1.85 GB).
-  Its largest weights are now kept as 8-bit numbers with one scale per row: the first projection of each layer's
-  feed-forward part (in `gb300` also the second), the projection of its sequential head (the part that adjusts each
-  guess to the one before it), and a copy of the output projection (the full model keeps its own 16-bit one). The
-  numbers it multiplies them with stay in 16 bits and the products are added in 32 bits, so the only change is that each
-  weight is rounded to one of 255 levels of its row. The output projection is also applied only to the positions a step
-  checks. A kernel of its own widens the 8-bit numbers to 16 bits as it reads them, one instruction for two. The full
-  model checks every token the draft model proposes and keeps its own probabilities, so what can change is only how many
-  proposals are accepted, and that stayed the same on code, chat, Chinese, math and prose (tokens per step at one
-  request: 2.55 before and 2.56 after in `rtx-fast`, 2.25 and 2.25 in `gb300`). Decode steps per second at 1 / 4 / 8 /
-  16 requests: +3.7 / +3.4 / +0.7 / +0.6% in `rtx-fast`, +3.3 / +2.2% at 1 / 4 in `gb300`; unrelated conversations +0.4
-  / +2.4 / +2.2 / +1.4% and +2.7 / +4.3%; in `rtx` (the release checks, in the same hour) steps per second +2.3 / +3.1%
-  at 1 / 8 requests and unrelated conversations +1.4 / +2.6 / +1.3% at 1 / 8 / 16. `gb300`'s KV cache grows by 1.4%
-  (16,000 tokens); in `rtx-fast` the 8-bit copy of the output projection takes the memory the layers free. The other
-  weights stay in 16 bits: with 8-16 requests the 8-bit kernel is slower than the 16-bit one for them (`INK2_DRAFT_W8`,
-  `INK2_DRAFT_W8_ONLY`).
+  Its large weights are kept as 8-bit numbers with one scale per row: in each layer the attention's input projection and
+  both projections of the feed-forward part (in `gb300` also the attention's output projection), the projection of its
+  sequential head (the part that adjusts each guess to the one before it), and a copy of the output projection (the full
+  model keeps its own 16-bit one). The numbers it multiplies them with stay in 16 bits and the products are added in 32
+  bits, so the only change is that each weight is rounded to one of 255 levels of its row. The output projection is also
+  applied only to the positions a step checks. Kernels of their own widen the 8-bit numbers to 16 bits as they read
+  them, one instruction for two. The first (1.14) works well for a few requests, but at 8-16 requests it was slower than
+  the 16-bit product for most of the layers' weights, so 1.14 converted only the first feed-forward projection (in
+  `gb300` also the second). The second kernel (1.15) is written for the GB300's newest matrix instructions: it widens
+  each tile of weights straight into the matrix unit's own memory, and each tile of the numbers they are multiplied with
+  is fetched once for 128 or 256 rows of weights. Every call takes the kernel that measured faster for its weight and
+  number of rows. With it the attention's input projection and the second feed-forward projection go to 8 bits in every
+  profile, and the attention's output projection in `gb300` (it is faster in 8 bits up to 8 requests; `gb300` drafts for
+  1-4, the other profiles for up to 16 and keep it in 16 bits); only the small context projection (9.4 MB) stays in 16
+  bits everywhere. The full model checks every token the draft model proposes and keeps its own probabilities, so what
+  can change is only how many proposals are accepted, and that stayed the same on code, chat, Chinese, math and prose
+  (tokens per step at one request in `rtx-fast`: 2.55 without 8-bit weights and 2.56 with 1.14's in one pair of runs,
+  2.56 with 1.14's and 2.55 with 1.15's in another; in `gb300` 2.25 without and 2.25 with 1.14's). 1.14's weights,
+  decode steps per second at 1 / 4 / 8 / 16 requests: +3.7 / +3.4 / +0.7 / +0.6% in `rtx-fast`, +3.3 / +2.2% at 1 / 4 in
+  `gb300`; unrelated conversations +0.4 / +2.4 / +2.2 / +1.4% and +2.7 / +4.3%; in `rtx` (the release checks, in the
+  same hour) steps per second +2.3 / +3.1% at 1 / 8 requests and unrelated conversations +1.4 / +2.6 / +1.3% at 1 / 8 /
+  16; `gb300`'s KV cache grew by 1.4% (16,000 tokens). 1.15's against 1.14's in `rtx-fast`: the KV cache holds 3,180,117
+  tokens instead of 3,150,429 (the layers now free more memory than the copy of the output projection takes), decode
+  steps per second +1.0 / +0.4 / +0.7 / +0.6% at 1 / 4 / 8 / 16 requests (measured with an earlier version of the second
+  kernel), and by the kernel benchmark the draft step's products take 73 / 112 / 152 / 155 us less per step at 1 / 4 / 8
+  / 16 requests (`INK2_DRAFT_W8`, `INK2_DRAFT_W8_ONLY`, `INK2_DRAFT_W8_GLUON`).
+- **Fewer, larger kernels in the draft step.** Besides its matrix products, a draft step ran about 110 small kernels at
+  one request: norms, rotations, the stores of its keys and values, zero fills, and chains of indexing, copying and
+  joining around its embedding and its sequential head. Each does little and costs 1-8 us, most of it in starting up.
+  Merged kernels now do the same work: the part that takes in the full model's features (the five layers' mixes, then
+  their keys' norms, rotations and stores) in 2 kernels besides its 5 products instead of 37 kernels; the embedding of
+  the drafted block with the first layer's norm in one; in each layer the norms and rotations of the queries and keys,
+  the stores of the keys and values and the zero fill in one; the sequential head's context in one and each of its steps
+  in one, and its last soft-cap inside the 8-bit product before it. A step at one request launches 74 kernels instead of
+  144 and takes 739 us instead of 866, and 775 instead of 895 us at 4 requests, 848 instead of 974 at 8, 915 instead of
+  1,066 at 16 (`rtx-fast`). The merged kernels round to 16 bits where the kernels they replace do, but some sums run in
+  another order, so a draft can differ in the last bit of a number. As with the 8-bit weights, the full model checks
+  every draft and keeps its own probabilities, so what can change is only how many drafts are accepted, and that stayed
+  the same on code, chat, Chinese, math and prose (tokens per step at one request in `rtx-fast`: 2.55 before, 2.57
+  after; 1.74 and 1.74 at four). Unrelated conversations: +3.0 / +1.1 / +1.5 / -0.6% decode steps per second at 1 / 4 /
+  8 / 16 requests, the last within the runs' spread (`INK2_DRAFT_FUSE`, `INK2_DRAFT_FUSE_MARKOV`).
 - **The expert set follows the text.** While serving, routing counts are kept for every expert (at no extra cost).
   Every 8 steps an expert that the current text uses a lot can replace a little-used one in GPU memory (up to 16 per 8
   steps in `gb300`, 4 in the other profiles), but only if it is likely to pay back the copy, judged with error margins
@@ -789,7 +815,10 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `INK2_DRAFT_CUT` | 0 | 1 (`rtx-fast`): at one request the server drafts up to `INK2_DRAFT_CUT_DRAFTS` (5) tokens and a step checks only the drafts whose rows are likely to yield a token (`INK2_DRAFT_CUT_TAU`, 0.16: the smallest chance worth a row). Ordinary conversations about +4%, the benchmark's essay prompt -1 to -4%; with 4 drafts about even on both |
 | `INK2_DRAFT_TRIM` | 1 | the draft model samples only the positions a step can check (0: all 7; the outputs are the same either way) |
 | `INK2_DRAFT_W8` | 1 with drafting | the draft model's largest weights in 8 bits with one scale per row, the numbers it multiplies them with in 16 bits (`ink2/draftw8.py`): the text is the full model's either way, only how many drafts are accepted can change; 0: its 16-bit weights. Off without drafting (`SPEC=`) and with `INK2_DRAFT_FP8=1` |
-| `INK2_DRAFT_W8_ONLY` | `rtx-fast`, `long-rtx-fast`, `rtx`: `gate_up_proj,head,fold`; `gb300`: `gate_up_proj,down_proj,head,fold` | which weights `INK2_DRAFT_W8` converts, from `qkv_proj`, `kv_proj_ctx`, `o_proj`, `gate_up_proj`, `down_proj`, `head` (an 8-bit copy of the output projection for the draft model's first guesses) and `fold` (its sequential head's projection); empty: all of them. The defaults are those whose 8-bit product is faster at every number of requests the profile drafts for; what they free goes to the KV cache |
+| `INK2_DRAFT_W8_ONLY` | `rtx-fast`, `long-rtx-fast`, `rtx`: `qkv_proj,gate_up_proj,down_proj,head,fold`; `gb300`: `qkv_proj,o_proj,gate_up_proj,down_proj,head,fold` | which weights `INK2_DRAFT_W8` converts, from `qkv_proj`, `kv_proj_ctx`, `o_proj`, `gate_up_proj`, `down_proj`, `head` (an 8-bit copy of the output projection for the draft model's first guesses) and `fold` (its sequential head's projection); empty: all of them. The defaults are those whose 8-bit product is faster at every number of requests the profile drafts for; what they free goes to the KV cache |
+| `INK2_DRAFT_W8_GLUON` | 1 | on the GB300 (and other GPUs of its generation, sm_100 / sm_103) the 8-bit products take the second kernel (`ink2/draftw8g.py`) for the weights and numbers of rows where it measured faster than the first (the table `_GCFG` in `ink2/draftw8.py`); 0: the first kernel for every call. `INK2_DRAFT_W8_CFG` (a JSON file, development) replaces either kernel's tile sizes for the weights and numbers of rows it names |
+| `INK2_DRAFT_FUSE` | 1 with drafting | the draft step's small kernels merged into a few (`ink2/draftfuse.py`): 74 kernels per step at one request instead of 144; the text is the full model's either way, only how many drafts are accepted can change; 0: the image's kernels. Off without drafting (`SPEC=`); with `KV_BITS=16` the attention's parts keep the image's kernels |
+| `INK2_DRAFT_FUSE_MARKOV` | 1 | with `INK2_DRAFT_FUSE`: each step of the draft model's sequential head as one kernel; 0: the image's step (the head's context and the soft-cap stay merged) |
 | `INK2_ATTN_PAR` | `rtx-fast`: 1, others: 0 | 1: in the 8 full-attention layers the key and value projections run beside the query projection in steps of up to 8 rows (0: one after the other; the outputs are the same either way) |
 | `INK2_L2PUMP` | 0 | 1 (experiment): prefetch the next layer's 8-bit attention projection behind the megakernel (about +1.5% at one request; off because kernels of this kind have stalled a server, see `ink2/pump.py`) |
 | `INK2_BAND_EARLY` | 0 | 1 (`rtx-fast`): the RTX stages and rotates a step's rows while the routing kernel runs (about +1-2% at one request) |
@@ -838,8 +867,10 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `ink2/warmup.py` | `INK2_WARMUP`: the split-merge's and the route kernel's variants compiled at start-up |
 | `ink2/fa4warm.py` | `INK2_FA4_SPLITS`: the prompt attention's split-merge for the split counts a launch reaches, compiled at start-up |
 | `ink2/kvsched.py` | `INK2_KV_SCHED`: the second home's bookkeeping without walking null blocks |
-| `ink2/draftw8.py`, `tools/test_draftw8.py` | `INK2_DRAFT_W8`: the draft model's 8-bit weights and their kernel; its test, without a GPU through Triton's interpreter and with `--gpu` on the GPU (every weight's shape at every number of rows against a reference, every 8-bit number's widening, CUDA graphs) |
-| `tools/bench_draftw8.py` | the 8-bit kernel against the 16-bit one for every weight and number of rows, and the search for its tile sizes |
+| `ink2/draftw8.py`, `tools/test_draftw8.py` | `INK2_DRAFT_W8`: the draft model's 8-bit weights, their first kernel and the tables that pick a kernel and its tile sizes for each weight and number of rows; its test, without a GPU through Triton's interpreter and with `--gpu` on the GPU (both kernels: every weight's shape at every number of rows against a reference, every 8-bit number's widening, the split sums' order, CUDA graphs; the tables' choices) |
+| `ink2/draftw8g.py`, `tools/test_draftw8g_model.py` | the second kernel of the 8-bit products (Gluon, for the GB300's tensor-memory matrix instructions); a model of it without a GPU: every weight and input tile read and every output written once, its pipeline's waits and hand-overs under random completion orders, the split sums' counters, its arithmetic |
+| `tools/bench_draftw8.py` | both 8-bit kernels against the 16-bit product for every weight and number of rows, and the search for their tile sizes |
+| `ink2/draftfuse.py`, `tools/test_draftfuse.py`, `tools/integ_draftfuse.py` | `INK2_DRAFT_FUSE`: the draft step's merged kernels; their test against the image's kernels (without a GPU through Triton's interpreter, with `--gpu` on the GPU), with one draft step of a small draft model built from the image's own classes run with the image's methods and with the merged ones (the same caches, attention inputs, logits and drafts; on the GPU also captured in a CUDA graph and replayed) |
 | `bench/resume_ttft.py` | time to the first token of long new prompts, of long conversations that come back and of a growing agent conversation, with the outputs saved for comparing two servers |
 | `tools/test_attn_sub.py` | the prompt attention in pieces against the image's attention step: output, KV cache and convolution state bit for bit |
 | `tools/test_attn_pro.py` | those kernels, and the attention step with them, against the image's: KV cache, convolution state, clipped queries, relative-position logits and outputs bit for bit |
