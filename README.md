@@ -1,6 +1,6 @@
 # ink2: Inkling 2 Small on a DGX Station GB300
 
-> **Early release, likely buggy.** This is the fifteenth public version. It has been tested (see
+> **Early release, likely buggy.** This is the sixteenth public version. It has been tested (see
 > [Output quality](#output-quality)), but not under real traffic for long, and it runs a few patches on top of a
 > vLLM preview image. Please report problems as issues.
 
@@ -91,7 +91,10 @@ standard/1), generated tokens per second (8 and 16 requests: all requests togeth
 | | `gb300` | 203.0 | 512.8 | (skipped) |
 
 `gb300` drafts by default. With `SPEC=` it generates about 4% more at 8 and 16 requests (10-12% more on unrelated
-conversations) and about 23% less for one request.
+conversations) and about 23% less for one request. With `KV_HOST_GB=128 KV_LEND=1` (see
+[Lending the KV cache's spare memory to experts](#lending-the-kv-caches-spare-memory-to-experts-kv_lend1-gb300)) it
+generates 213.2 / 653.5 / 906.4 tokens per second at an empty context and 222.1 / 480.2 / 643.0 on unrelated
+conversations.
 
 Prompt reading, tokens per second for a 32K- and a 128K-token prompt (first token after): `rtx-fast` 31,287 (1.0 s)
 and 25,544 (5.0 s); `rtx` 28,297 (1.1 s) and 23,883 (5.4 s); `gb300` 27,695 (1.2 s) and 23,294 (5.5 s). 16 prompts
@@ -183,10 +186,11 @@ reading them again.
 
 The cache is lent in pieces of 512 blocks (0.6 GiB each), up to 1,264 more experts in all. An expert copied into lent
 memory also stays in Grace memory, so the outputs are the same with and without it; when a piece goes back to the
-cache, its experts are read from Grace memory again first. What it gives on `gb300` (against the same server without
-it): decoding at empty context 3-11% faster at 1-16 requests (16 requests: 955 instead of 869 tokens per second), at
-64K context 6-7%, unrelated conversations 17-25%; prompt reading, the first token of new 64K and 240K prompts and the
-1M-token needle unchanged. On the 25-minute department benchmark with `KV_HOST_GB=128` the day was the same with and
+cache, its experts are read from Grace memory again first. What it gives on `gb300` (against the same server with
+only the second home, in the same hour): decoding at empty context 2-8% faster at 1-16 requests (16 requests: 906
+instead of 838 tokens per second), at 64K context 5-10%, unrelated conversations 7-25% (16 conversations: 643 instead
+of 514 tokens per second); prompt reading within 1%, the first token of new 64K and 240K prompts and the needles
+unchanged. On the 25-minute department benchmark with `KV_HOST_GB=128` the day was the same with and
 without it (median first token 0.67 and 0.68 s, decoding 36 and 35 tokens per second, the same prompt tokens computed),
 because agent traffic needs its KV cache: most of the time the lent memory had come back, and conversations it had
 held came back from the second home. What it costs: on unrelated conversations it is 1.4-3.3% slower than a fixed
@@ -197,8 +201,9 @@ behind 8 decoding requests waited 61 ms longer (one sample).
 
 <details><summary>How it was measured</summary>
 
-The decoding, prompt and return cells: the release panel's cells on 1.9's code with and without it, both with
-`KV_HOST_GB=64`, in adjacent runs, and against the fixed expert set of the same size (every slot filled at load; it
+The decoding, prompt and return cells: this release's checks with and without it, both with `KV_HOST_GB=128`, in
+adjacent runs (on 1.9's code, both with `KV_HOST_GB=64`, the gains were 3-11%, 6-7% and 17-25%), and against the fixed
+expert set of the same size (every slot filled at load; it
 leaves only 73K tokens of KV cache). The agent benchmark (department, full, `KV_HOST_GB=128`) with and without it on
 1.11's code, and 2 hours of all its scenarios with 16 x 30K prompt bursts every 8 minutes and a 1M-token prompt sent
 while 34 of the cache's 40 pieces were lent (no errors, no preemptions, GPU memory as without, host memory flat). The
