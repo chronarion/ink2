@@ -122,7 +122,7 @@ benchmark skips it. The mixed numbers are from one boot per profile, 90 s per ce
 comparison without drafting is from lil-bench's quick cells (30 s per cell) on one boot each. Boots differ by 2-4%,
 and one request with drafting by up to 10%: with the same generation code, `rtx-fast` measured 266-280 tokens per
 second at one request and an empty context in the last four releases' checks, `gb300` 194-209, and `rtx` at 128K
-tokens 199-223.
+tokens 199-236 (198.9 in this release's checks, 220.9 / 235.5 / 225.6 in three runs on another boot).
 
 </details>
 
