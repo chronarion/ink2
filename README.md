@@ -1,6 +1,6 @@
 # ink2: Inkling 2 Small on a DGX Station GB300
 
-> **Early release, likely buggy.** This is the seventeenth public version. It has been tested (see
+> **Early release, likely buggy.** This is the eighteenth public version. It has been tested (see
 > [Output quality](#output-quality)), but not under real traffic for long, and it runs a few patches on top of a
 > vLLM preview image. Please report problems as issues.
 
@@ -80,15 +80,15 @@ standard/1), generated tokens per second (8 and 16 requests: all requests togeth
 
 | context | profile | 1 request | 8 requests | 16 requests |
 |---|---|---:|---:|---:|
-| empty | `rtx-fast` | 272.9 | 932.1 | 1,333.1 |
-| | `rtx` | 245.4 | 796.8 | 1,158.1 |
-| | `gb300` | 209.3 | 613.2 | 849.4 |
-| 64K tokens | `rtx-fast` | 250.4 | 826.5 | 1,141.4 |
-| | `rtx` | 224.9 | 721.1 | 968.1 |
-| | `gb300` | 195.5 | 564.1 | 775.6 |
-| 128K tokens | `rtx-fast` | 247.7 | 730.1 | 948.5 |
-| | `rtx` | 198.9 | 659.0 | (skipped, see below) |
-| | `gb300` | 203.0 | 512.8 | (skipped) |
+| empty | `rtx-fast` | 286.6 | 936.0 | 1,358.3 |
+| | `rtx` | 256.1 | 826.6 | 1,164.5 |
+| | `gb300` | 224.5 | 613.3 | 864.1 |
+| 64K tokens | `rtx-fast` | 269.9 | 839.4 | 1,112.2 |
+| | `rtx` | 237.0 | 726.1 | 990.6 |
+| | `gb300` | 208.5 | 560.7 | 761.0 |
+| 128K tokens | `rtx-fast` | 253.7 | 730.9 | 957.8 |
+| | `rtx` | 235.0 | 662.0 | (skipped, see below) |
+| | `gb300` | 214.5 | 506.8 | (skipped) |
 
 `gb300` drafts by default. With `SPEC=` it generates about 4% more at 8 and 16 requests (10-12% more on unrelated
 conversations) and about 23% less for one request. With `KV_HOST_GB=128 KV_LEND=1` (see
@@ -96,8 +96,8 @@ conversations) and about 23% less for one request. With `KV_HOST_GB=128 KV_LEND=
 generates 213.2 / 653.5 / 906.4 tokens per second at an empty context and 222.1 / 480.2 / 643.0 on unrelated
 conversations.
 
-Prompt reading, tokens per second for a 32K- and a 128K-token prompt (first token after): `rtx-fast` 31,287 (1.0 s)
-and 25,544 (5.0 s); `rtx` 28,297 (1.1 s) and 23,883 (5.4 s); `gb300` 27,695 (1.2 s) and 23,294 (5.5 s). 16 prompts
+Prompt reading, tokens per second for a 32K- and a 128K-token prompt (first token after): `rtx-fast` 31,602 (1.0 s)
+and 25,687 (5.0 s); `rtx` 28,095 (1.1 s) and 23,897 (5.4 s); `gb300` 28,169 (1.1 s) and 23,675 (5.4 s). 16 prompts
 of 30K tokens sent at once are all read after 15.1 s (`rtx-fast`) and 17.3 s (`gb300`).
 
 A conversation that comes back with one more message, its KV cache still in GPU memory, gets its first token after
@@ -113,21 +113,22 @@ code, 1,024 tokens each, temperature 1), generated tokens per second:
 
 | profile | 1 conversation | 8 conversations | 16 conversations |
 |---|---:|---:|---:|
-| `rtx-fast` | 304.8 | 868.1 | 1,209.8 |
-| `rtx` | 263.8 | 681.3 | 932.1 |
-| `gb300` | 203.4 | 413.2 | 531.5 |
+| `rtx-fast` | 319.2 | 884.8 | 1,218.1 |
+| `rtx` | 269.4 | 700.2 | 945.0 |
+| `gb300` | 207.7 | 416.0 | 533.3 |
 
 <details><summary>How it was measured</summary>
 
 lil-bench ran inside the server container with `python3 -m lil_bench --no-upload --no-p2pmark --url
-http://127.0.0.1:8111` (`bench/lil_full.sh`), all on 2026-12-04 with the default settings of this release (maximum
-context 1M, prompts in 16,384-token chunks, 8-bit KV cache, drafting on). The 16-request cell at 128K needs 2.13M
-tokens of KV cache: `rtx-fast` has 3,153,819 and runs it; `rtx` (1,099,312) and `gb300` (1,133,264) do not, and the
-benchmark skips it. The mixed numbers are from one boot per profile, 90 s per cell after 20 s of warm-up; `gb300`'s
-comparison without drafting is from lil-bench's quick cells (30 s per cell) on one boot each. Boots differ by 2-4%,
-and one request with drafting by up to 10%: with the same generation code, `rtx-fast` measured 266-280 tokens per
-second at one request and an empty context in the last four releases' checks, `gb300` 194-209, and `rtx` at 128K
-tokens 199-236 (198.9 in this release's checks, 220.9 / 235.5 / 225.6 in three runs on another boot).
+http://127.0.0.1:8111` (`bench/lil_full.sh`), all on 2026-12-05 with the default settings of this release (maximum
+context 1M, prompts in 16,384-token chunks, 8-bit KV cache, drafting on with 8-bit draft weights). The 16-request cell
+at 128K needs 2.13M tokens of KV cache: `rtx-fast` has 3,150,429 and runs it; `rtx` (1,098,492) and `gb300`
+(1,149,393) do not, and the benchmark skips it. The mixed numbers are from one boot per profile, 90 s per cell after
+20 s of warm-up; `gb300`'s comparison without drafting is from lil-bench's quick cells (30 s per cell) on one boot
+each. Boots differ by 2-4%, and one request with drafting by up to 10%: with the same generation code, `rtx-fast`
+measured 266-280 tokens per second at one request and an empty context in the four releases' checks before this one,
+`gb300` 194-209, and `rtx` at 128K tokens 199-236; this release's 8-bit draft weights add about 3-4% at one request
+(see [How it works](#how-it-works)).
 
 </details>
 
@@ -276,21 +277,22 @@ kernels' tests give the same bits wherever the bound between GPU and Grace memor
   looks at the token it is about, only at how sure the draft model was, so the text keeps the full model's own
   probabilities. It is a trade: ordinary conversations get about 4% faster, text the draft model finds hard gets
   1-4% slower (the benchmark's essay prompt), so it is off by default.
-- **The draft model reads 8-bit weights.** At every step that drafts, the draft model reads its weights from GPU
-  memory: its five layers (3.3 GB in 16 bits) and the full model's output projection, which gives its first guesses
-  (1.85 GB). Its largest weights are now kept as 8-bit numbers with one scale per row: the first projection of each
-  layer's feed-forward part (in `gb300` also the second), the projection of its sequential head (the part that adjusts
-  each guess to the one before it), and a copy of the output projection (the full model keeps its own 16-bit one). The
-  numbers it multiplies them with stay in 16 bits and the products are added in 32 bits, so the only change is that
-  each weight is rounded to one of 255 levels of its row. The output projection is also applied only to the positions
-  a step checks. A kernel of its own widens the 8-bit numbers to 16 bits as it reads them, one instruction for two.
-  The full model checks every token the draft model proposes and keeps its own probabilities, so what can change is
-  only how many proposals are accepted, and that stayed the same on code, chat, Chinese, math and prose (tokens per
-  step at one request: 2.55 before and 2.56 after in `rtx-fast`, 2.25 and 2.25 in `gb300`). Decode steps per
-  second at 1 / 4 / 8 / 16 requests: +3.7 / +3.4 / +0.7 / +0.6% in `rtx-fast`, +3.3 / +2.2% at 1 / 4 in `gb300`;
-  unrelated conversations +0.4 / +2.4 / +2.2 / +1.4% and +2.7 / +4.3%. `gb300`'s KV cache grows by 1.4% (16,000
-  tokens); in `rtx-fast` the 8-bit copy of the output projection takes the memory the layers free. The other weights
-  stay in 16 bits: with 8-16 requests the 8-bit kernel is slower than the 16-bit one for them (`INK2_DRAFT_W8`,
+- **The draft model reads 8-bit weights.** At every step that drafts, the draft model reads its weights from GPU memory:
+  its five layers (3.3 GB in 16 bits) and the full model's output projection, which gives its first guesses (1.85 GB).
+  Its largest weights are now kept as 8-bit numbers with one scale per row: the first projection of each layer's
+  feed-forward part (in `gb300` also the second), the projection of its sequential head (the part that adjusts each
+  guess to the one before it), and a copy of the output projection (the full model keeps its own 16-bit one). The
+  numbers it multiplies them with stay in 16 bits and the products are added in 32 bits, so the only change is that each
+  weight is rounded to one of 255 levels of its row. The output projection is also applied only to the positions a step
+  checks. A kernel of its own widens the 8-bit numbers to 16 bits as it reads them, one instruction for two. The full
+  model checks every token the draft model proposes and keeps its own probabilities, so what can change is only how many
+  proposals are accepted, and that stayed the same on code, chat, Chinese, math and prose (tokens per step at one
+  request: 2.55 before and 2.56 after in `rtx-fast`, 2.25 and 2.25 in `gb300`). Decode steps per second at 1 / 4 / 8 /
+  16 requests: +3.7 / +3.4 / +0.7 / +0.6% in `rtx-fast`, +3.3 / +2.2% at 1 / 4 in `gb300`; unrelated conversations +0.4
+  / +2.4 / +2.2 / +1.4% and +2.7 / +4.3%; in `rtx` (the release checks, in the same hour) steps per second +2.3 / +3.1%
+  at 1 / 8 requests and unrelated conversations +1.4 / +2.6 / +1.3% at 1 / 8 / 16. `gb300`'s KV cache grows by 1.4%
+  (16,000 tokens); in `rtx-fast` the 8-bit copy of the output projection takes the memory the layers free. The other
+  weights stay in 16 bits: with 8-16 requests the 8-bit kernel is slower than the 16-bit one for them (`INK2_DRAFT_W8`,
   `INK2_DRAFT_W8_ONLY`).
 - **The expert set follows the text.** While serving, routing counts are kept for every expert (at no extra cost).
   Every 8 steps an expert that the current text uses a lot can replace a little-used one in GPU memory (up to 16 per 8
