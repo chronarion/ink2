@@ -327,6 +327,8 @@ export INK2_FWD_DROP=${INK2_FWD_DROP:-1} INK2_DRAFT_GRAPHS=${INK2_DRAFT_GRAPHS:-
 # WS: the staging path's kept GEMM outputs and quantized rows (in FIXED), whose block the 8-bit KV cache's prompt
 # scratch shares (ink2/arena.py): with KV_BITS=8 FIXED grows by what the scratch takes beyond them, and by C8 (the
 # 8-bit cache's other buffers and graphs, measured per profile as the rest of the 8-bit launch's FIXED).
+# With drafting and INK2_DRAFT_W8=1 (the drafter's weights in int8, below) FIXED is 0.70 GiB smaller: its layers take
+# 1.54 GiB less, the int8 copy of the LM head for its base logits 0.86 GiB more, its fold 0.05 GiB less.
 # place_pick FIXED8 FIXED16 PEAK8 PEAK16 BLOCK_MiB DRAFT_BLOCKS WS8 WS16 C8 "GiB/GiB6:file ..." (largest first; the
 # last if none fits)
 place_pick() {
@@ -337,11 +339,13 @@ place_pick() {
       -v f8="$f8" -v f16="$f16" -v p8="$p8" -v p16="$p16" -v blk="$blk" -v db="$db" -v ks="${KV_STREAMS:-1.04}" \
       -v w8="$w8" -v w16="$w16" -v c8="$c8" -v arena="$INK2_ARENA" \
       -v sg="$INK2_STAGE_GB" -v sd="$STAGE_DEF" -v list="$list" -v emb="$INK2_EMBED_HOST" -v sf6="$INK2_SF6" \
+      -v dw8="$([ -n "${SPEC:-}" ] && [ "${INK2_DRAFT_W8:-0}" = 1 ] && echo 0.70 || echo 0)" \
       -v kvb="$KV_BITS" -v kvg="$([ "${INK2_KV8_SCHEME:-int8_32}" = int8_row ] && echo 1 || echo 4)" \
       -v pst="${INK2_KV8_PROMPT_TOKENS:-0}" 'BEGIN {
     x = (bt > 8192) ? (bt - 8192) / 8192 : 0                    # between the two chunk sizes
     fixed = f8 + (f16 - f8) * x + (sg - sd) * 0.9313; peak = p8 + (p16 - p8) * x; ws = w8 + (w16 - w8) * x
     if (emb == 1) fixed -= 1.725
+    fixed -= dw8
     if (sf6 == 1) fixed += 0.2
     # 8-bit KV: a page of 64 tokens (one layer) takes 131,072 code bytes plus the exponents (kvg per row), padded to
     # whole token rows of 2,048 bytes, instead of 262,144; the short-convolution state keeps blocks of 4 tokens (twice
@@ -398,6 +402,10 @@ if [ "$PROFILE_NAME" = gb300 ]; then export INK2_CONVMIX=${INK2_CONVMIX:-0}; els
 # the fast profile) at the same step rate, but slightly fewer drafts accepted (about -2% tokens per second at 1 and 8
 # requests, quick cells 11-28); speculative sampling keeps the model's own distribution. Off by default.
 export INK2_DRAFT_FP8=${INK2_DRAFT_FP8:-0}
+# INK2_DRAFT_W8=1 (experiment, off by default): the drafter reads its weights as int8 with one scale per row and bf16
+# activations (ink2/draftw8.py): its five layers, an int8 copy of the LM head for its base logits (the target keeps
+# its bf16 head) and its fold; 0.70 GiB more free GPU memory with drafting (the placement rule above counts it).
+export INK2_DRAFT_W8=${INK2_DRAFT_W8:-0}
 # INK2_BAND_PEER (default: as INK2_MEGA, which it needs; profiles with an RTX band: fast, BAND4=1): the RTX band as
 # one kernel per decode step that takes each layer's call by itself from a mailbox the routing kernel writes, instead
 # of five launches per layer behind an event of the serving GPU (ink2/peer.py, rtx/peer.cuh). The same bits (prompt

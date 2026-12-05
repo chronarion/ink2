@@ -1,0 +1,669 @@
+"""INK2_DRAFT_W8=1 (experiment, off by default): the DSpark drafter reads its weights as int8, weight-only.
+
+The drafter (vllm/models/inkling2/dspark.py) streams per drafting step its five layers' bf16 weights (qkv 8192 x
+4608, o 4608 x 6144, gate_up 36864 x 4608, down 4608 x 18432, the context projection 2048 x 4608: 3.3 GB), the
+shared bf16 LM head for the base logits (201024 x 4608, 1.85 GB) and the Markov head's folded projection (201024 x
+256, 103 MB) once per sampled position. Here each of them is read as int8 with one scale per output row:
+
+    y[m, n] = bf16( scale[n] * sum_k x[m, k] * q[n, k]  (+ bias[n]) ),   scale = amax(row) / 127, |q| <= 127
+
+The activations stay bf16 and the sums fp32 (the MMA multiplies x by the exact quantized weight: int8 -> bf16 is
+exact for every code); the only change against the bf16 drafter is the rounding of each weight to its row's grid
+(at most scale / 2). Speculative decoding keeps the target's distribution exact whatever the drafter computes, so
+this can change how many drafts are accepted, never what the model samples.
+
+- the layers: after the drafter's load_weights each of the five projections of every layer gets an int8 copy and its
+  bf16 storage is freed (1.54 GiB); dspark's `linear` is wrapped (as ink2/draft8.py does) so that a weight with an
+  int8 copy takes the kernel below and every other weight the image's path;
+- the base logits: attach_target builds an int8 copy of the LM head (+0.86 GiB; the target keeps its bf16 head and
+  its own logits do not change) and compute_base_logits uses it. With INK2_DRAFT_TRIM the head multiplies only the
+  rows of the positions a step samples (3 of 7 per request at 1 request, 1 of 7 at 2-16, see base_logits_used): the
+  image computed all 7 and read the first few;
+- the fold: the image folds the head into the Markov head's (vocab, 256) projection in fp64 from the bf16 head; that
+  result gets an int8 copy (its bf16 copy freed) and the step's addmm(fold_bias, latent, fold_weight.T) becomes the
+  kernel with the bias in its epilogue.
+INK2_DRAFT_W8_HEAD=0 / INK2_DRAFT_W8_FOLD=0 keep the head's / the fold's bf16 products.
+
+The kernel (_w8_kernel, Triton): one program per BN output rows, K share and BM rows (BM 8 to 128 by the call's
+rows; masked loads of the rows past the call read nothing); the int8 tile is widened to bf16 in registers (the packed
+fixed-point unpack `cvt.rn.scaled::n2::ue8m0.bf16x2.s2f6x2`, one instruction per two codes, where the assembler
+knows it; else 2^23 + 128 + code through byte permutes and one subtraction per code; under TRITON_INTERPRET a plain
+conversion) and multiplied by the activations' tile with tl.dot in fp32, as x W^T or (SWAP) as W x^T, the weight's
+rows as the MMA's rows. Narrow shapes split K over SPLIT programs: each writes its partial sums to a workspace, the
+last program of a tile to arrive (an acq_rel counter) adds the SPLIT partials in the order 0 .. SPLIT-1, applies the
+scale and puts the counter back to 0: the sums are the same whatever the order of arrival, one launch, no host sync;
+the workspace and the counters exist before any CUDA graph is captured. The kernel waits for its predecessor (PDL)
+only before it reads activations, and lets its successor launch after its main loop. Calls of more than
+INK2_DRAFT_W8_ROWS (256) rows (only the context projection of prompt chunks, outside the graphs) dequantize the weight
+into a bf16 temporary and take the image's linear; larger weights would be multiplied in 256-row pieces.
+
+Tile configurations per (N, K, row class) come from _CFG (filled from the GPU sweep, tools/bench_draftw8.py) or the
+heuristic _default_cfg; INK2_DRAFT_W8_CFG=<json> overrides them ({"N,K,BM": [BN, BK, SPLIT, warps, stages, SWAP]}).
+INK2_DRAFT_W8_CVT=auto | unpack | fp32 | plain picks the widening sequence (auto: the unpack where possible)."""
+import contextlib
+import functools
+import json
+import os
+import sys
+
+import torch
+import triton
+import triton.language as tl
+
+ENABLE = os.environ.get("INK2_DRAFT_W8", "0") == "1"
+HEAD = os.environ.get("INK2_DRAFT_W8_HEAD", "1") == "1"
+FOLD = os.environ.get("INK2_DRAFT_W8_FOLD", "1") == "1"
+MAX_ROWS = int(os.environ.get("INK2_DRAFT_W8_ROWS", "256"))
+CVT_MODE = os.environ.get("INK2_DRAFT_W8_CVT", "auto")         # auto | unpack | fp32 | plain
+CFG_FILE = os.environ.get("INK2_DRAFT_W8_CFG", "")
+PDL = os.environ.get("INK2_DRAFT_W8_PDL", "1") == "1"
+INTERPRET = os.environ.get("TRITON_INTERPRET", "0") == "1"
+_LOG = lambda m: sys.stderr.write(f"INK2_DRAFT_W8 {m}\n")
+_NAMES = ("qkv_proj", "kv_proj_ctx", "o_proj", "gate_up_proj", "down_proj")
+WS_ROWS = 128                   # the workspace's rows: split-K only for calls of up to this many rows
+
+# ---------------------------------------------------------------------------------------------------- quantization
+
+
+@torch.no_grad()
+def quantize_rows(w, rows_per_slice=2048):
+    """[N, K] weight -> (int8 [N, K], fp32 scale [N]): scale = amax of the row / 127, q = round-half-even(w / scale)
+    (a zero row: scale 0, codes 0). Converted in slices of rows: no fp32 copy of the whole matrix"""
+    N, K = w.shape
+    q = torch.empty((N, K), dtype=torch.int8, device=w.device)
+    s = torch.empty((N,), dtype=torch.float32, device=w.device)
+    for r0 in range(0, N, rows_per_slice):
+        blk = w[r0:r0 + rows_per_slice].float()
+        sc = blk.abs().amax(1) / 127.0
+        div = torch.where(sc > 0, sc, torch.ones_like(sc))
+        q[r0:r0 + rows_per_slice] = torch.round(blk / div[:, None]).clamp_(-127, 127).to(torch.int8)
+        s[r0:r0 + rows_per_slice] = sc
+    return q, s
+
+
+class W8:
+    """an int8 weight: q [N, K] (row-major), scale [N] fp32"""
+    __slots__ = ("q", "scale", "n", "k")
+
+    def __init__(self, q, scale):
+        self.q, self.scale = q, scale
+        self.n, self.k = q.shape
+
+    @staticmethod
+    def of(w):
+        return W8(*quantize_rows(w))
+
+    def dequant(self, dtype=torch.bfloat16):
+        """the weight the kernel multiplies by, rounded to dtype (fp32: exact)"""
+        return (self.q.float() * self.scale[:, None]).to(dtype)
+
+    def nbytes(self):
+        return self.q.numel() + 4 * self.scale.numel()
+
+
+# ------------------------------------------------------------------------------------------------------- the kernel
+
+# int8 -> bf16, 4 codes (one 32-bit register) per instance. _UNPACK_ASM: the packed fixed-point unpack (PTX ISA 9.1,
+# sm_100a and later `a` targets; SASS F2FP.BF16.S2_6.UNPACK_B): each 16-bit half's two codes as s2.6 fixed point
+# (code x 2^-6) times 2^(133 - 127) = code, exactly (ink2/kv8attn.py uses the same instruction with the page's
+# exponent). _FP32_ASM: the codes' bytes (offset by 128) under 2^23 give 2^23 + 128 + code as fp32 (byte permutes),
+# one subtraction gives the code, the pairs round to bf16 exactly (at most 8 significant bits).
+_UNPACK_ASM = tl.constexpr("""{
+.reg .b16 lo, hi, s;
+mov.b32 {lo, hi}, $2;
+mov.b16 s, 0x8585;
+cvt.rn.scaled::n2::ue8m0.bf16x2.s2f6x2 $0, lo, s;
+cvt.rn.scaled::n2::ue8m0.bf16x2.s2f6x2 $1, hi, s;
+}""")
+_FP32_ASM = tl.constexpr("""{
+.reg .b32 t, b0, b1, b2, b3;
+.reg .f32 f0, f1, f2, f3;
+xor.b32 t, $2, 0x80808080;
+prmt.b32 b0, t, 0x4B000000, 0x7650;
+prmt.b32 b1, t, 0x4B000000, 0x7651;
+prmt.b32 b2, t, 0x4B000000, 0x7652;
+prmt.b32 b3, t, 0x4B000000, 0x7653;
+mov.b32 f0, b0;
+mov.b32 f1, b1;
+mov.b32 f2, b2;
+mov.b32 f3, b3;
+sub.rn.f32 f0, f0, 0f4B000080;
+sub.rn.f32 f1, f1, 0f4B000080;
+sub.rn.f32 f2, f2, 0f4B000080;
+sub.rn.f32 f3, f3, 0f4B000080;
+cvt.rn.bf16x2.f32 $0, f1, f0;
+cvt.rn.bf16x2.f32 $1, f3, f2;
+}""")
+
+
+@triton.jit
+def _widen(w, CVT: tl.constexpr):
+    """int8 tile -> bf16 (every code exactly)"""
+    if CVT == 2:
+        return tl.inline_asm_elementwise(_UNPACK_ASM, "=r,=r,r", [w], dtype=tl.bfloat16, is_pure=True, pack=4)
+    elif CVT == 1:
+        return tl.inline_asm_elementwise(_FP32_ASM, "=r,=r,r", [w], dtype=tl.bfloat16, is_pure=True, pack=4)
+    else:
+        return w.to(tl.float32).to(tl.bfloat16)
+
+
+@triton.jit
+def _fence_gpu():
+    """this thread's earlier writes before its later ones, for every thread of the GPU (fence.acq_rel.gpu)"""
+    tl.inline_asm_elementwise("fence.acq_rel.gpu; mov.u32 $0, 0;", "=r", [], dtype=tl.int32, is_pure=False, pack=1)
+
+
+@triton.jit
+def _rn(y, IDOT: tl.constexpr):
+    """y (fp32) to the nearest bf16, ties to even: the GPU's conversion does it; Triton's interpreter truncates, so
+    there the bits are rounded first (exact afterwards)"""
+    if IDOT:
+        bits = y.to(tl.uint32, bitcast=True)
+        bits = (bits + 0x7FFF + ((bits >> 16) & 1)) & 0xFFFF0000
+        y = bits.to(tl.float32, bitcast=True)
+    return y.to(tl.bfloat16)
+
+
+@triton.jit
+def _epilogue(acc, S, B, Y, rows, cols, M, N: tl.constexpr, EVEN_N: tl.constexpr, HAS_BIAS: tl.constexpr,
+              IDOT: tl.constexpr):
+    """y = bf16(acc * scale (+ bias)) for the tile's rows < M"""
+    if EVEN_N:
+        sc = tl.load(S + cols)
+    else:
+        sc = tl.load(S + cols, mask=cols < N, other=0.0)
+    y = acc * sc[None, :]
+    if HAS_BIAS:
+        if EVEN_N:
+            y = y + tl.load(B + cols).to(tl.float32)[None, :]
+        else:
+            y = y + tl.load(B + cols, mask=cols < N, other=0.0).to(tl.float32)[None, :]
+    mask = rows[:, None] < M
+    if not EVEN_N:
+        mask = mask & (cols[None, :] < N)
+    tl.store(Y + rows.to(tl.int64)[:, None] * N + cols[None, :], _rn(y, IDOT), mask=mask)
+
+
+@triton.jit(do_not_specialize=["M", "RG", "WS"])
+def _w8_kernel(X, W, S, B, Y, P, C, M, RG, stride_xa, stride_xb, WS,
+               N: tl.constexpr, K: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+               SPLIT: tl.constexpr, EVEN_N: tl.constexpr, HAS_BIAS: tl.constexpr, CVT: tl.constexpr,
+               SWAP: tl.constexpr, USE_PDL: tl.constexpr, FENCE: tl.constexpr, IDOT: tl.constexpr,
+               ROT: tl.constexpr):
+    """Y[M, N] = bf16(X[M, K] @ (W[N, K] int8 x S[N])^T (+ B[N])). Row m of X is at X + (m // RG) * stride_xa +
+    (m % RG) * stride_xb (a 2D X: RG 1). Grid (N / BN, SPLIT, M / BM). SWAP: the product as W X^T (the weight's
+    rows are the MMA's rows, the activations' rows its columns), transposed once at the end. SPLIT > 1: P is the
+    fp32 workspace [SPLIT, WS, N] (M <= WS), C the tiles' arrival counters (0 between calls). ROT (tests only)
+    rotates the K shares over the programs, so that another share's program arrives last"""
+    KS: tl.constexpr = K // SPLIT
+    pid_n = tl.program_id(0)
+    pid_s = (tl.program_id(1) + ROT) % SPLIT
+    pid_m = tl.program_id(2)
+    rows = pid_m * BM + tl.arange(0, BM)
+    cols = pid_n * BN + tl.arange(0, BN)
+    rmask = rows < M
+    xrow = (rows // RG).to(tl.int64) * stride_xa + (rows % RG).to(tl.int64) * stride_xb
+    ks = pid_s * KS + tl.arange(0, BK)
+    w_ptrs = W + cols.to(tl.int64)[:, None] * K + ks[None, :]
+    x_ptrs = X + xrow[:, None] + ks[None, :]
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()            # the activations come from the previous kernel; the weights do not
+    if SWAP:
+        acc_t = tl.zeros((BN, BM), dtype=tl.float32)
+    else:
+        acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for k in range(0, KS, BK):
+        if EVEN_N:
+            w = tl.load(w_ptrs + k, eviction_policy="evict_first")
+        else:
+            w = tl.load(w_ptrs + k, mask=cols[:, None] < N, other=0, eviction_policy="evict_first")
+        x = tl.load(x_ptrs + k, mask=rmask[:, None], other=0.0)
+        if IDOT:        # TRITON_INTERPRET: its bf16 dot is wrong; these fp32 products are exact, the sums fp32
+            if SWAP:
+                acc_t = tl.dot(w.to(tl.float32), tl.trans(x.to(tl.float32)), acc_t, input_precision="ieee")
+            else:
+                acc = tl.dot(x.to(tl.float32), tl.trans(w.to(tl.float32)), acc, input_precision="ieee")
+        else:
+            if SWAP:
+                acc_t = tl.dot(_widen(w, CVT), tl.trans(x), acc_t)
+            else:
+                acc = tl.dot(x, tl.trans(_widen(w, CVT)), acc)
+    if SWAP:
+        acc = tl.trans(acc_t)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()   # (the next kernel still waits for this one's end to read its output)
+    if SPLIT == 1:
+        _epilogue(acc, S, B, Y, rows, cols, M, N, EVEN_N, HAS_BIAS, IDOT)
+    else:
+        pmask = rmask[:, None]
+        if not EVEN_N:
+            pmask = pmask & (cols[None, :] < N)
+        tl.store(P + (pid_s * WS + rows).to(tl.int64)[:, None] * N + cols[None, :], acc, mask=pmask)
+        if FENCE:
+            _fence_gpu()
+        tl.debug_barrier()
+        tile = pid_m * tl.num_programs(0) + pid_n
+        arrived = tl.atomic_add(C + tile, 1, sem="acq_rel", scope="gpu")
+        if arrived == SPLIT - 1:            # the last share of this tile: the sum in share order, then the counter
+            tot = tl.zeros((BM, BN), dtype=tl.float32)
+            for s in tl.static_range(SPLIT):
+                tot += tl.load(P + (s * WS + rows).to(tl.int64)[:, None] * N + cols[None, :], mask=pmask, other=0.0,
+                               cache_modifier=".cg")
+            _epilogue(tot, S, B, Y, rows, cols, M, N, EVEN_N, HAS_BIAS, IDOT)
+            tl.store(C + tile, 0)
+
+
+@triton.jit
+def _dequant_kernel(W, S, Y, N: tl.constexpr, K: tl.constexpr, BK: tl.constexpr, IDOT: tl.constexpr):
+    """Y[n, :] = bf16(W[n, :] x S[n]) (one program per row and BK columns)"""
+    n = tl.program_id(0).to(tl.int64)
+    ks = tl.program_id(1) * BK + tl.arange(0, BK)
+    m = ks < K
+    w = tl.load(W + n * K + ks, mask=m, other=0).to(tl.float32)
+    tl.store(Y + n * K + ks, _rn(w * tl.load(S + n), IDOT), mask=m)
+
+
+# --------------------------------------------------------------------------------------------------- configurations
+
+# (N, K, BM) -> (BN, BK, SPLIT, num_warps, num_stages, SWAP); from tools/bench_draftw8.py (cold L2, CUDA graphs)
+_CFG = {}
+_CFG_OVERRIDE = {}
+
+
+def _load_cfg_file():
+    if not CFG_FILE:
+        return
+    with open(CFG_FILE) as f:
+        for key, val in json.load(f).items():
+            n, k, bm = (int(v) for v in key.split(","))
+            _CFG_OVERRIDE[(n, k, bm)] = _cfg6(val)
+
+
+def _cfg6(c):
+    c = tuple(int(v) for v in c)
+    return c if len(c) == 6 else c + (0,)
+
+
+def row_class(m):
+    """the rows of a call's tile: 8, 16, 32, 64 or 128 (more rows: tiles of 128)"""
+    return 8 if m <= 8 else 16 if m <= 16 else 32 if m <= 32 else 64 if m <= 64 else 128
+
+
+@functools.cache
+def _sms():
+    if INTERPRET or not torch.cuda.is_available():
+        return 160
+    return torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+
+
+def _splits(k, bk):
+    """the K shares possible with tiles of bk: K / SPLIT a multiple of bk"""
+    return [s for s in range(1, k // bk + 1) if k % (s * bk) == 0]
+
+
+def _default_cfg(n, k, bm):
+    """a starting point until the sweep's table: rows of weights per program 64 (128 with 64+ MMA rows when N
+    allows it), K tiles of 256 (128 from 64 rows), then the fewest K shares that give two programs per SM"""
+    bn = 128 if bm >= 64 and n % 128 == 0 else 64 if n % 64 == 0 else 32 if n % 32 == 0 else 16
+    bk = 256 if bm <= 32 else 128
+    while k % bk:
+        bk //= 2
+    tiles = -(-n // bn)
+    split = 1
+    if bm <= WS_ROWS:
+        for s in _splits(k, bk):
+            split = s
+            if tiles * s >= 2 * _sms():
+                break
+        split = min(split, 16)
+        while k % (split * bk):
+            split -= 1
+    warps = 4 if bm <= 32 else 8
+    stages = 4 if bm <= 32 else 3
+    return bn, bk, split, warps, stages, 0
+
+
+def config(n, k, m):
+    """(BM, BN, BK, SPLIT, num_warps, num_stages, SWAP) of a call of m rows"""
+    bm = row_class(m)
+    cfg = _CFG_OVERRIDE.get((n, k, bm)) or _CFG.get((n, k, bm)) or _default_cfg(n, k, bm)
+    bn, bk, split, warps, stages, swap = _cfg6(cfg)
+    if m > WS_ROWS:
+        split = 1
+    assert k % (split * bk) == 0, (n, k, m, cfg)
+    return bm, bn, bk, split, warps, stages, swap
+
+
+# ------------------------------------------------------------------------------------------------- the assembler
+
+
+_UNPACK_PTXAS = (13, 1)        # the first ptxas release with PTX ISA 9.1
+
+
+@contextlib.contextmanager
+def _ptxas(path):
+    """inside, Triton assembles Blackwell kernels with `path` (None: no change); as ink2/kv8attn.py does"""
+    if path is None:
+        yield
+        return
+    d = triton.knobs.nvidia.__dict__
+    old = d.get("ptxas_blackwell", d)
+    d["ptxas_blackwell"] = path
+    try:
+        yield
+    finally:
+        if old is d:
+            del d["ptxas_blackwell"]
+        else:
+            d["ptxas_blackwell"] = old
+
+
+@functools.cache
+def _assembler(arch):
+    """-> (CVT, ptxas path or None): 2 (the unpack) with the process's ptxas or Triton's own if one of them knows the
+    instruction, else 1 (the fp32 sequence); 0 under the interpreter or with INK2_DRAFT_W8_CVT=plain"""
+    if INTERPRET or CVT_MODE == "plain":
+        return 0, None
+    if CVT_MODE == "fp32":
+        return 1, None
+    from triton.backends.nvidia.compiler import get_ptxas, get_ptxas_version
+    get_ptxas_version(arch)
+    cur = get_ptxas(arch)
+    own = os.path.join(os.path.dirname(triton.__file__), "backends", "nvidia", "bin", "ptxas-blackwell")
+    for tool in (cur, triton.knobs.NvidiaTool.from_path(own) if os.path.exists(own) else None):
+        if tool is not None and tuple(int(x) for x in tool.version.split(".")[:2]) >= _UNPACK_PTXAS:
+            with _ptxas(tool.path):
+                scoped = get_ptxas(arch).path == tool.path
+            if scoped:
+                return 2, (tool.path if tool.path != cur.path else None)
+    if CVT_MODE == "unpack":
+        raise RuntimeError("INK2_DRAFT_W8_CVT=unpack: no ptxas 13.1 or later")
+    return 1, None
+
+
+_CVT_FORCE = []         # (tools/bench_draftw8.py) [mode]: every call widens with that sequence
+
+
+def _cvt(device):
+    if _CVT_FORCE and not INTERPRET:
+        mode = _CVT_FORCE[0]
+        major, minor = torch.cuda.get_device_capability(device)
+        best, path = _assembler(10 * major + minor)
+        assert mode <= best, f"this assembler cannot do widening sequence {mode}"
+        return mode, path if mode == 2 else None
+    if INTERPRET or device.type != "cuda":
+        return _assembler(0)
+    major, minor = torch.cuda.get_device_capability(device)
+    return _assembler(10 * major + minor)
+
+
+# ------------------------------------------------------------------------------------------------- the workspace
+
+_WS = {}            # device -> (partials fp32 [SPLIT_max * WS_ROWS * N_max], counters int32)
+
+
+def reserve(device, shapes):
+    """the split-K workspace and counters for these (N, K) shapes on `device`: call before any CUDA graph capture"""
+    need_p, need_c = 0, 0
+    for n, k in shapes:
+        for bm in (8, 16, 32, 64, 128):
+            _, bn, _, split, _, _, _ = config(n, k, bm)
+            if split > 1:
+                need_p = max(need_p, split * WS_ROWS * n)
+            need_c = max(need_c, -(-n // bn) * -(-max(MAX_ROWS, bm) // bm))
+    have = _WS.get(device)
+    if have is not None and have[0].numel() >= need_p and have[1].numel() >= need_c:
+        return
+    assert not (device.type == "cuda" and torch.cuda.is_current_stream_capturing()), \
+        "INK2_DRAFT_W8: workspace first reserved inside a CUDA graph capture"
+    p = torch.empty(max(need_p, 1), dtype=torch.float32, device=device)
+    c = torch.zeros(max(need_c, 1), dtype=torch.int32, device=device)
+    _WS[device] = (p, c)
+
+
+# --------------------------------------------------------------------------------------------------------- calls
+
+
+def w8_linear(x, w8, bias=None, rows_per_group=0, out=None, _rot=0, _orig_linear=None):
+    """bf16 x @ (w8 dequantized)^T (+ bias) -> bf16 [M, N]. x: [M, K] with unit inner stride, or [R, P, K] (any
+    strides of the first two dims) for M = R x P rows; rows_per_group (P) is then taken from x"""
+    if x.dim() == 3:
+        r, p, k = x.shape
+        m, rg, sa, sb = r * p, p, x.stride(0), x.stride(1)
+    else:
+        m, k = x.shape
+        rg, sa, sb = 1, x.stride(0), 0
+    assert k == w8.k and x.stride(-1) == 1 and x.dtype == torch.bfloat16, (tuple(x.shape), w8.k, x.dtype)
+    n = w8.n
+    if out is None:
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=x.device)
+    if m == 0:
+        return out
+    if m > MAX_ROWS:
+        return _big(x, w8, bias, out, _orig_linear)
+    bm, bn, bk, split, warps, stages, swap = config(n, k, m)
+    cvt, ptxas = _cvt(x.device)
+    if split > 1:
+        ws = _WS.get(x.device)
+        if ws is None or ws[0].numel() < split * WS_ROWS * n:
+            reserve(x.device, [(n, k)])
+            ws = _WS[x.device]
+        p, c = ws
+        assert c.numel() >= -(-n // bn) * -(-m // bm)
+    else:
+        p = c = out                     # (unused)
+    grid = (triton.cdiv(n, bn), split, triton.cdiv(m, bm))
+    pdl = PDL and not INTERPRET
+    with _ptxas(ptxas):
+        _w8_kernel[grid](x, w8.q, w8.scale, bias if bias is not None else w8.scale, out, p, c, m, rg, sa, sb,
+                         WS_ROWS, N=n, K=k, BM=bm, BN=bn, BK=bk, SPLIT=split, EVEN_N=n % bn == 0,
+                         HAS_BIAS=bias is not None, CVT=cvt, SWAP=bool(swap), USE_PDL=pdl, FENCE=not INTERPRET,
+                         IDOT=INTERPRET,
+                         ROT=_rot,
+                         num_warps=warps, num_stages=stages, launch_pdl=pdl)
+    return out
+
+
+def _big(x, w8, bias, out, orig_linear):
+    """calls of more than MAX_ROWS rows (outside the CUDA graphs: the context projection of prompt chunks)"""
+    x2 = x.reshape(-1, w8.k) if x.dim() == 3 else x
+    if orig_linear is not None and w8.n * w8.k <= (32 << 20):
+        wb = dequant_bf16(w8)
+        y = orig_linear(x2, wb)
+        if bias is not None:
+            y = y + bias
+        return out.copy_(y)
+    for r0 in range(0, x2.shape[0], MAX_ROWS):
+        w8_linear(x2[r0:r0 + MAX_ROWS], w8, bias, out=out[r0:r0 + MAX_ROWS])
+    return out
+
+
+def dequant_bf16(w8):
+    y = torch.empty((w8.n, w8.k), dtype=torch.bfloat16, device=w8.q.device)
+    _dequant_kernel[(w8.n, triton.cdiv(w8.k, 1024))](w8.q, w8.scale, y, N=w8.n, K=w8.k, BK=1024, IDOT=INTERPRET,
+                                                      num_warps=4)
+    return y
+
+
+# ----------------------------------------------------------------------------------------------- the drafter's use
+
+_STATE = {"linear": None, "base_logits": None, "step": None, "gate": None, "shapes": {}, "freed": 0, "added": 0}
+
+
+def _attach(param, w8):
+    object.__setattr__(param, "_ink2_w8", w8)
+    param.data = torch.empty(0, dtype=param.dtype, device=param.device)
+
+
+def _register(w8, bias=None):
+    """one weight of each shape (and its bias, if its calls pass one) for warm()"""
+    _STATE["shapes"].setdefault((w8.n, w8.k), (w8, bias))
+
+
+def convert_layers(model):
+    """int8 copies of the five projections of every drafter layer (their bf16 storage freed)"""
+    n, freed, added = 0, 0, 0
+    for _, mod in model.named_modules():
+        for attr in _NAMES:
+            lin = getattr(mod, attr, None)
+            p = getattr(lin, "weight", None) if lin is not None else None
+            if not isinstance(p, torch.nn.Parameter) or hasattr(p, "_ink2_w8"):
+                continue
+            w = p.data
+            if w.dtype != torch.bfloat16 or w.dim() != 2 or w.numel() == 0:
+                continue
+            w8 = W8.of(w)
+            freed += w.numel() * w.element_size()
+            added += w8.nbytes()
+            _attach(p, w8)
+            _register(w8)
+            n += 1
+    _STATE["freed"] += freed
+    _STATE["added"] += added
+    return n, freed, added
+
+
+def convert_head(model):
+    """the int8 LM head copy (for the base logits) and the int8 fold (the Markov head's projection)"""
+    added, freed = 0, 0
+    if HEAD and getattr(model, "lm_head", None) is not None and getattr(model, "_ink2_w8_head", None) is None:
+        w = model.lm_head.weight
+        if w.dtype == torch.bfloat16 and w.dim() == 2:
+            h8 = W8.of(w.data)
+            object.__setattr__(model, "_ink2_w8_head", h8)
+            _register(h8)
+            added += h8.nbytes()
+    head = model.model.markov_head
+    if FOLD and getattr(head, "_ink2_w8_fold", None) is None and head.fold_weight is not None \
+            and head.fold_weight.numel():
+        fw = head.fold_weight
+        f8 = W8.of(fw)
+        object.__setattr__(head, "_ink2_w8_fold", f8)
+        _register(f8, head.fold_bias)
+        freed += fw.numel() * fw.element_size()
+        added += f8.nbytes()
+        head.fold_weight = fw.new_empty((0, fw.shape[1]))
+    _STATE["freed"] += freed
+    _STATE["added"] += added
+    return added, freed
+
+
+def base_logits_used(model, hidden, num_reqs, n_spec, n_use):
+    """[num_reqs, n_use, vocab] base logits of the first n_use of each request's n_spec sample rows (INK2_DRAFT_TRIM:
+    the others are never read): the int8 head on a strided view of `hidden`, no copy; None without the int8 head"""
+    h8 = getattr(model, "_ink2_w8_head", None)
+    if h8 is None or n_use >= n_spec:
+        return None
+    x = hidden.view(num_reqs, n_spec, -1)[:, :n_use]
+    return w8_linear(x, h8).view(num_reqs, n_use, -1)
+
+
+def _make_linear(orig):
+    def linear(x, weight, out=None):
+        w8 = getattr(weight, "_ink2_w8", None)
+        if w8 is None:
+            return orig(x, weight, out=out) if out is not None else orig(x, weight)
+        y = w8_linear(x if x.stride(-1) == 1 else x.contiguous(), w8, _orig_linear=orig)
+        return out.copy_(y) if out is not None else y
+    linear._ink2_w8_orig = orig
+    return linear
+
+
+def _compute_base_logits(self, hidden_states):
+    h8 = getattr(self, "_ink2_w8_head", None)
+    if h8 is None:
+        return _STATE["base_logits"](self, hidden_states)
+    return w8_linear(hidden_states, h8)
+
+
+def _markov_step(self, state, prev_tokens, context):
+    """the image's Inkling2MarkovHead.step with the fold's product in int8 (bias in the kernel's epilogue)"""
+    f8 = getattr(self, "_ink2_w8_fold", None)
+    if f8 is None:
+        return _STATE["step"](self, state, prev_tokens, context)
+    inputs = torch.cat([state, self.markov_w1(prev_tokens)], dim=-1)
+    weight = self.rnn_proj.weight[:, : 2 * self.markov_rank]
+    raw = torch.addmm(context, inputs, weight.T, out_dtype=torch.float32)
+    state, latent = _STATE["gate"](raw, state)
+    return state, w8_linear(latent, f8, bias=self.fold_bias)
+
+
+def warm(device):
+    """compile (and run once, on zero activations, outputs dropped) every kernel variant the drafter's calls can
+    pick, so that none compiles in the middle of a request: each shape at each row class, and the dequantization of
+    weights small enough for it (prompt chunks of the context projection)"""
+    import time
+    t0 = time.perf_counter()
+    shapes = sorted(_STATE["shapes"])
+    reserve(device, shapes)
+    n = 0
+    for nk in shapes:
+        w8, bias = _STATE["shapes"][nk]
+        for m in (8, 16, 32, 64, 128):
+            w8_linear(torch.zeros((m, w8.k), dtype=torch.bfloat16, device=device), w8, bias)
+            n += 1
+        if w8.n * w8.k <= (32 << 20):
+            dequant_bf16(w8)
+            n += 1
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    return n, time.perf_counter() - t0
+
+
+def install(D=None):
+    """INK2_DRAFT_W8=1: wrap dspark's linear, convert the drafter after its load and the heads after attach_target.
+    D: the dspark module (tests pass a stand-in)"""
+    if not ENABLE:
+        return
+    if os.environ.get("INK2_DRAFT_FP8", "0") == "1":
+        _LOG("INK2_DRAFT_FP8=1 is on: the int8 drafter stays off")
+        return
+    _load_cfg_file()
+    if D is None:
+        from vllm.models.inkling2 import dspark as D
+    if _STATE["linear"] is not None:
+        return
+    _STATE["linear"] = D.linear
+    D.linear = _make_linear(D.linear)
+    _STATE["base_logits"] = D.Inkling2DSparkModel.compute_base_logits
+    _STATE["step"] = D.Inkling2MarkovHead.step
+    _STATE["gate"] = D.markov_gate
+    D.Inkling2DSparkModel.compute_base_logits = _compute_base_logits
+    D.Inkling2MarkovHead.step = _markov_step
+    orig_load = D.Inkling2DSparkModel.load_weights
+    orig_attach = D.Inkling2DSparkModel.attach_target
+
+    def load_weights(self, weights, *a, **kw):
+        out = orig_load(self, weights, *a, **kw)
+        n, freed, added = convert_layers(self)
+        if n:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            _LOG(f"{n} drafter weights in int8 (one scale per row): {freed / 2**30:.2f} GiB of bf16 freed, "
+                 f"{added / 2**30:.2f} GiB of int8")
+        return out
+
+    def attach_target(self, target_model, *a, **kw):
+        out = orig_attach(self, target_model, *a, **kw)
+        added, freed = convert_head(self)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        dev = next(iter(_devices(self)), None)
+        cvt = _cvt(dev)[0] if dev is not None else 0
+        _LOG(f"base logits from an int8 copy of the LM head: {'on' if HEAD else 'off'}, the fold in int8: "
+             f"{'on' if FOLD else 'off'} (+{added / 2**30:.2f} GiB, -{freed / 2**30:.2f} GiB); drafter in all "
+             f"{(_STATE['freed'] - _STATE['added']) / 2**30:+.2f} GiB free; int8 -> bf16 by "
+             f"{['a plain conversion', 'the fp32 sequence', 'the packed unpack'][cvt]}")
+        if dev is not None:
+            n, dt = warm(dev)
+            _LOG(f"{n} kernel variants compiled and run once in {dt:.1f} s")
+        return out
+    D.Inkling2DSparkModel.load_weights = load_weights
+    D.Inkling2DSparkModel.attach_target = attach_target
+    _LOG("the drafter's projections, base logits and fold read int8 weights")
+
+
+def _devices(model):
+    for p in model.parameters():
+        if p.device.type == "cuda" or INTERPRET:
+            yield p.device

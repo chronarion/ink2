@@ -11,7 +11,8 @@ greedy texts, fixed-seed sampled texts and prompt logprobs identical).
 
 Nothing a step uses changes. The five layers, the base logits of the whole block (one product with the LM head, read
 once whatever the number of rows) and the positions that are sampled run exactly as before, on the same inputs and
-seeds, so the drafts, their cached logits and with them every output are the same bit for bit.
+seeds, so the drafts, their cached logits and with them every output are the same bit for bit. (With INK2_DRAFT_W8=1,
+ink2/draftw8.py, the base logits come from an int8 copy of the head, for the sampled positions' rows only.)
 
 The draft step is one CUDA graph per captured request count R, which serves the batch sizes (R', R] above the next
 smaller captured count R'. The graph of R samples max(width(b) for b in (R', R]) positions; steps outside a graph
@@ -29,6 +30,7 @@ import sys
 import torch
 
 from ink2 import dcut as _dcut
+from ink2 import draftw8 as _w8
 
 ENABLE = os.environ.get("INK2_DRAFT_TRIM", "1") == "1"
 _LOG = lambda m: sys.stderr.write(f"INK2_DRAFT_TRIM {m}\n")
@@ -99,7 +101,10 @@ def install():
         # the image's _sample_sequential (models/inkling2/speculator.py), its loop cut at n_use
         num_sample = num_reqs * n_spec
         hidden = head_hidden[self.sample_indices[:num_sample]]
-        base_logits = self.model.compute_base_logits(hidden).view(num_reqs, n_spec, -1)
+        # INK2_DRAFT_W8 (ink2/draftw8.py): the int8 head multiplies only the rows of the n_use sampled positions
+        base_logits = _w8.base_logits_used(self.model, hidden, num_reqs, n_spec, n_use) if _w8.ENABLE else None
+        if base_logits is None:
+            base_logits = self.model.compute_base_logits(hidden).view(num_reqs, n_spec, -1)
         context = self.model.model.markov_head.context(hidden, self.f_rnn[:num_reqs])
         idx_map = self.sample_idx_mapping[:num_sample].view(num_reqs, n_spec)
         sample_pos = self.sample_pos[:num_sample].view(num_reqs, n_spec)

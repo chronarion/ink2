@@ -951,6 +951,7 @@ def install():
             return out
         _model.Inkling2Model.forward = forward_peer
     from ink2 import attn, convmix, convstate, debug, draft8, draftw, embed, follow, graceband, kv8, pdl, pump, qkvr8, tie
+    from ink2 import draftw8
     tie.install()                        # before any routing kernel is compiled
     from ink2 import attnsub
     attnsub.install()                    # before stage.install() (it wraps the attention step it finds)
@@ -960,6 +961,7 @@ def install():
     embed.install()
     convmix.install()
     draft8.install()
+    draftw8.install()                    # INK2_DRAFT_W8=1: the drafter's weights in int8 (off by default)
     draftw.install()
     draftw.install_graphs()
     convstate.install()                  # before pdl.install() (ink2/convstate.py)
