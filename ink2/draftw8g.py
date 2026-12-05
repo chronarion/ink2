@@ -18,11 +18,10 @@ memory before the MMA. Here the product is W x^T on tcgen05:
     stages through mbarriers;
   - the default partition waits for the last MMA, lets the next kernel launch (PDL) and writes the result: y[m, n]
     for the call's rows (each thread a weight row: a warp writes 32 consecutive outputs of a row), or with SPLIT > 1
-    its K share's fp32 partial sums; the call's rows are cut into SPLIT slices with an acq_rel counter each, and the
-    share that arrives last on a slice adds that slice's SPLIT partials in the fixed order 0 .. SPLIT-1
-    (deterministic whatever the order of arrival), applies the scale and puts the counter back to 0. The shares
-    count their arrivals starting at different slices, so the sums spread over the shares that end last, and no CTA
-    ever waits for another (one launch, no host sync; workspace and counters exist before any graph capture).
+    its K share's fp32 partial sums; the last share of a tile to arrive (an acq_rel counter on a cache line of its
+    own) adds the SPLIT partials in the fixed order 0 .. SPLIT-1 (deterministic whatever the order of arrival),
+    applies the scale and puts the counter back to 0. No CTA waits for another (one launch, no host sync; workspace
+    and counters exist before any graph capture).
 
 Shared memory per CTA: WST x MT x 128 x BK int8 + XST x NP x BK bf16; tensor memory MT x NP + AST x MT x BK / 2
 columns. The unpack needs PTX ISA 9.1 (ptxas 13.1; draftw8._assembler picks the assembler); without it the fp32
@@ -67,6 +66,7 @@ TM = 128                    # weight rows per MMA tile (tcgen05's M, the tensor 
 AST = 2                     # tensor memory buffers of widened weights per weight tile
 CONV_REGS = 128             # registers per thread of the converter partitions
 SMEM_MAX = 220 * 1024       # shared memory of a CTA (227 KB on sm_100 / sm_103, less the barriers and Triton's own)
+CPAD = 32                   # the split counters' stride (int32): one 128-byte line per tile
 
 
 @gluon.jit
@@ -158,7 +158,7 @@ def _g8_fence_gpu():
 @gluon.jit
 def _g8_epilogue(acc_tmem, acc_ready, S, B, Y, P, C, M, pid_n, pid_s, n0, N: gl.constexpr, NP: gl.constexpr,
                  MT: gl.constexpr, SPLIT: gl.constexpr, WS: gl.constexpr, HAS_BIAS: gl.constexpr,
-                 USE_PDL: gl.constexpr):
+                 USE_PDL: gl.constexpr, CPAD: gl.constexpr):
     """the default partition (4 warps): after the last MMA, y = bf16(acc x scale (+ bias)) for the call's rows, or
     (SPLIT > 1) the K share's partial sums, and the last share of the tile adds them in share order"""
     EPN: gl.constexpr = 32 if NP > 32 else NP           # accumulator columns read at a time (registers)
@@ -189,41 +189,36 @@ def _g8_epilogue(acc_tmem, acc_ready, S, B, Y, P, C, M, pid_n, pid_s, n0, N: gl.
             else:
                 gl.store(P + pid_s * (WS * N) + offs, acc, mask=mask)
     if SPLIT > 1:
-        # The partial sums are in the workspace. The call's rows are cut into SPLIT slices; each share counts its
-        # arrival on every slice (one counter per slice, starting with slice pid_s), and the share that arrives last
-        # on a slice adds that slice's SPLIT partials in share order 0 .. SPLIT-1 (the same bits whichever share it
-        # is), writes it and puts the counter back to 0. When the shares end together, the slices' sums spread over
-        # them; no CTA waits for another.
+        # The partial sums are in the workspace; one acq_rel arrival per share on the tile's counter (each counter on
+        # a cache line of its own: CPAD), and the share that arrives last adds the SPLIT partials in share order
+        # 0 .. SPLIT-1 (the same bits whichever share it is), writes the tile and puts the counter back to 0. (A
+        # counter per slice of the rows, every share counting on each of them, cost SPLIT serialized atomics per CTA
+        # on shared lines: 12.5 us instead of ~5 for kv_proj_ctx at 6 shares, GB300 12-05.)
         _g8_fence_gpu()
         gl.barrier()
-        MS = gl.cdiv(M, SPLIT)
-        for j in range(SPLIT):
-            jj = (pid_s + j) % SPLIT
-            arrived = gl.atomic_add(C + pid_n * SPLIT + jj, 1, sem="acq_rel", scope="gpu")
-            if arrived == SPLIT - 1:
-                m_lo = jj * MS
-                m_hi = gl.minimum(m_lo + MS, M)
-                for t in gl.static_range(MT):
-                    n = n0 + t * 128 + rows
-                    nmask = n < N
-                    sc = gl.load(S + n, mask=nmask, other=0.0)
-                    if HAS_BIAS:
-                        bias = gl.load(B + n, mask=nmask, other=0.0).to(gl.float32)
-                    for c in gl.static_range(NP // EPN):
-                        if (c * EPN < m_hi) & (c * EPN + EPN > m_lo):
-                            m = c * EPN + cols
-                            mask = nmask[:, None] & ((m >= m_lo) & (m < m_hi))[None, :]
-                            offs = m.to(gl.int64)[None, :] * N + n[:, None]
-                            # share 0, then 1 .. SPLIT-1 in order (a loop: the shares' addresses differ by a
-                            # constant, the offsets stay in registers)
-                            tot = gl.load(P + offs, mask=mask, other=0.0, cache_modifier=".cg")
-                            for s in range(1, SPLIT):
-                                tot += gl.load(P + s * (WS * N) + offs, mask=mask, other=0.0, cache_modifier=".cg")
-                            y = tot * sc[:, None]
-                            if HAS_BIAS:
-                                y = y + bias[:, None]
-                            gl.store(Y + offs, y.to(gl.bfloat16), mask=mask)
-                gl.store(C + pid_n * SPLIT + jj, 0)
+        arrived = gl.atomic_add(C + pid_n * CPAD, 1, sem="acq_rel", scope="gpu")
+        if arrived == SPLIT - 1:
+            for t in gl.static_range(MT):
+                n = n0 + t * 128 + rows
+                nmask = n < N
+                sc = gl.load(S + n, mask=nmask, other=0.0)
+                if HAS_BIAS:
+                    bias = gl.load(B + n, mask=nmask, other=0.0).to(gl.float32)
+                for c in gl.static_range(NP // EPN):
+                    if c * EPN < M:
+                        m = c * EPN + cols
+                        mask = nmask[:, None] & (m < M)[None, :]
+                        offs = m.to(gl.int64)[None, :] * N + n[:, None]
+                        # share 0, then 1 .. SPLIT-1 in order (a loop: the shares' addresses differ by a constant,
+                        # the offsets stay in registers)
+                        tot = gl.load(P + offs, mask=mask, other=0.0, cache_modifier=".cg")
+                        for s in range(1, SPLIT):
+                            tot += gl.load(P + s * (WS * N) + offs, mask=mask, other=0.0, cache_modifier=".cg")
+                        y = tot * sc[:, None]
+                        if HAS_BIAS:
+                            y = y + bias[:, None]
+                        gl.store(Y + offs, y.to(gl.bfloat16), mask=mask)
+            gl.store(C + pid_n * CPAD, 0)
 
 
 @gluon.jit(do_not_specialize=["M"])
@@ -231,11 +226,11 @@ def _g8_kernel(x_desc, w_desc, S, B, Y, P, C, M,
                N: gl.constexpr, K: gl.constexpr, NP: gl.constexpr, BK: gl.constexpr, MT: gl.constexpr,
                SPLIT: gl.constexpr, WST: gl.constexpr, XST: gl.constexpr, AST: gl.constexpr, WS: gl.constexpr,
                CVT: gl.constexpr, HAS_BIAS: gl.constexpr, USE_PDL: gl.constexpr, CONV_REGS: gl.constexpr,
-               ROT: gl.constexpr):
+               ROT: gl.constexpr, CPAD: gl.constexpr):
     """Y[M, N] = bf16(X[M, K] @ (W[N, K] int8 x S[N])^T (+ B[N])), M <= NP <= 128. Grid (cdiv(N, 128 MT), SPLIT): a
     CTA computes weight rows n0 .. n0 + 128 MT - 1 over K share pid_s. SPLIT > 1: P the fp32 workspace [SPLIT, WS, N],
-    C the arrival counters, SPLIT per tile (0 between calls). ROT (tests only) rotates the K shares over the CTAs,
-    so that other shares arrive last"""
+    C the tiles' arrival counters, CPAD apart (0 between calls). ROT (tests only) rotates the K shares over the
+    CTAs, so that another share arrives last"""
     KS: gl.constexpr = K // SPLIT
     NUM_K: gl.constexpr = KS // BK
     gl.static_assert(KS * SPLIT == K)
@@ -273,7 +268,7 @@ def _g8_kernel(x_desc, w_desc, S, B, Y, P, C, M,
         gl.warp_specialize(
             [
                 (_g8_epilogue, (acc_tmem, acc_ready, S, B, Y, P, C, M, pid_n, pid_s, n0, N, NP, MT, SPLIT, WS,
-                                HAS_BIAS, USE_PDL)),
+                                HAS_BIAS, USE_PDL, CPAD)),
                 (_g8_convert, (w_smem, a_tmem, w_ready, w_empty, a_ready, a_empty, 0, NUM_K, MT, WST, AST, CVT)),
                 (_g8_wload, (w_desc, w_smem, w_ready, w_empty, n0, k0, NUM_K, BK, MT, WST)),
                 (_g8_xload, (x_desc, x_smem, x_ready, x_empty, k0, NUM_K, BK, NP, XST, USE_PDL)),
@@ -287,7 +282,7 @@ def _g8_kernel(x_desc, w_desc, S, B, Y, P, C, M,
         gl.warp_specialize(
             [
                 (_g8_epilogue, (acc_tmem, acc_ready, S, B, Y, P, C, M, pid_n, pid_s, n0, N, NP, MT, SPLIT, WS,
-                                HAS_BIAS, USE_PDL)),
+                                HAS_BIAS, USE_PDL, CPAD)),
                 (_g8_convert, (w_smem, a_tmem, w_ready, w_empty, a_ready, a_empty, 0, NUM_K, MT, WST, AST, CVT)),
                 (_g8_convert, (w_smem, a_tmem, w_ready, w_empty, a_ready, a_empty, 1, NUM_K, MT, WST, AST, CVT)),
                 (_g8_wload, (w_desc, w_smem, w_ready, w_empty, n0, k0, NUM_K, BK, MT, WST)),
@@ -357,7 +352,8 @@ def launch(x, w8, bias, out, cfg, p, c, cvt, pdl, ws_rows, rot=0, warmup=False):
     grid = (triton.cdiv(w8.n, bn), split)
     args = (x_desc, _wdesc(w8, bk), w8.scale, bias if bias is not None else w8.scale, out, p, c, m)
     const = dict(N=w8.n, K=k, NP=np_, BK=bk, MT=mt, SPLIT=split, WST=wst, XST=xst, AST=AST, WS=ws_rows, CVT=cvt,
-                 HAS_BIAS=bias is not None, USE_PDL=pdl, CONV_REGS=CONV_REGS, ROT=rot, num_warps=4, launch_pdl=pdl)
+                 HAS_BIAS=bias is not None, USE_PDL=pdl, CONV_REGS=CONV_REGS, ROT=rot, CPAD=CPAD, num_warps=4,
+                 launch_pdl=pdl)
     if warmup:
         _g8_kernel.warmup(*args, grid=grid, **const)
     else:

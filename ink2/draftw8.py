@@ -492,7 +492,7 @@ def reserve(device, shapes):
             if g is not None:
                 if g[2] > 1:
                     need_p = max(need_p, g[2] * WS_ROWS * n)
-                need_c = max(need_c, -(-n // g[0]) * g[2])          # (a counter per tile and slice)
+                need_c = max(need_c, -(-n // g[0]) * _G.CPAD)       # (a counter per tile, a line each)
     have = _WS.get(device)
     if have is not None and have[0].numel() >= need_p and have[1].numel() >= need_c:
         return
@@ -547,8 +547,8 @@ def w8_linear(x, w8, bias=None, rows_per_group=0, out=None, _rot=0, _orig_linear
     if g is not None and _gluon_arch(x.device) and _G.usable(x):
         split = g[2]
         if split > 1:
-            p, c = _ws(x.device, n, k, split, -(-n // g[0]) * split)
-            assert p.numel() >= split * WS_ROWS * n and c.numel() >= -(-n // g[0]) * split
+            p, c = _ws(x.device, n, k, split, -(-n // g[0]) * _G.CPAD)
+            assert p.numel() >= split * WS_ROWS * n and c.numel() >= -(-n // g[0]) * _G.CPAD
         else:
             p = c = out                 # (unused)
         with _ptxas(ptxas):

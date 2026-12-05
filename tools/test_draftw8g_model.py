@@ -92,12 +92,8 @@ def coverage(n, k, m, cfg, ws=128):
                     out_hit[:, rr] += 1
                 else:
                     ws_hit[pid_s, :m, rr[0]:rr[-1] + 1] += 1
-                    if pid_s == 0:              # each slice of the call's rows, once (by its last arriver)
-                        ms = -(-m // split)
-                        for jj in range(split):
-                            m_lo, m_hi = jj * ms, min(jj * ms + ms, m)
-                            if m_hi > m_lo:
-                                out_hit[m_lo:m_hi, rr] += 1
+                    if pid_s == split - 1:      # the tile's last share to arrive (whichever it is) stores the sum
+                        out_hit[:, rr] += 1
     if (rows_hit[:n] != 1).any():
         probs.append(f"weight rows loaded {sorted(set(rows_hit[:n].tolist()))} times")
     if (kcols != 1).any():
@@ -370,31 +366,29 @@ if "pipeline" in SECTIONS:
 # ------------------------------------------------------------------------------------------ 2b. the K-split sums
 
 
-def reduction(split, m, rot, rng):
-    """one tile's SPLIT shares in random interleavings, as _g8_epilogue: write the partial (all rows), fence, then per
-    slice jj = (pid_s + j) % SPLIT an acq_rel increment of the slice's counter; the share that gets SPLIT - 1 adds the
-    slice's partials in share order and puts the counter back. -> problems"""
-    counters = [0] * split
-    written = [False] * split
-    reduced = [0] * split
+def reduction(split, rot, rng, tiles=3):
+    """the K shares of a few tiles in random interleavings, as _g8_epilogue: write the partial, fence, one acq_rel
+    increment of the tile's counter (counters CPAD apart); the share that gets SPLIT - 1 adds the tile's partials in
+    share order and puts the counter back. -> problems"""
+    counters = [0] * (tiles * G.CPAD)
+    written = [[False] * split for _ in range(tiles)]
+    reduced = [0] * tiles
     probs = []
 
-    def share(pid):
+    def share(tile, pid):
         pid_s = (pid + rot) % split
         yield
-        written[pid_s] = True                          # (the partial, then the fence)
-        for j in range(split):
-            jj = (pid_s + j) % split
+        written[tile][pid_s] = True                     # (the partial, then the fence)
+        yield
+        arrived = counters[tile * G.CPAD]
+        counters[tile * G.CPAD] += 1
+        if arrived == split - 1:
+            if not all(written[tile]):
+                probs.append(f"tile {tile} summed before every partial was written")
+            reduced[tile] += 1
             yield
-            arrived = counters[jj]
-            counters[jj] += 1
-            if arrived == split - 1:
-                if not all(written):
-                    probs.append(f"slice {jj} summed before every partial was written")
-                reduced[jj] += 1                           # (an empty slice too: masked loads and stores)
-                yield
-                counters[jj] = 0
-    live = [share(p) for p in range(split)]
+            counters[tile * G.CPAD] = 0
+    live = [share(t, p) for t in range(tiles) for p in range(split)]
     while live:
         g = rng.choice(live)
         try:
@@ -402,9 +396,9 @@ def reduction(split, m, rot, rng):
         except StopIteration:
             live.remove(g)
     if any(c != 0 for c in counters):
-        probs.append(f"counters {counters} after the call")
+        probs.append(f"counters {[c for c in counters if c]} after the call")
     if any(r != 1 for r in reduced):
-        probs.append(f"slices summed {reduced} times")
+        probs.append(f"tiles summed {reduced} times")
     return probs
 
 
@@ -412,16 +406,15 @@ if "pipeline" in SECTIONS:
     rng = random.Random(99)
     bad, n_cases = [], 0
     for split in sorted({c[2] for _, _, _, _, c in all_configs()} | {2, 3, 5, 9, 16, 36}):
-        for m in (1, 3, 8, 16, 33, 64, 128):
-            for rot in (0, 1, split - 1):
-                for seed in range(SEEDS):
-                    n_cases += 1
-                    p = reduction(split, m, rot, random.Random(rng.random()))
-                    if p:
-                        bad.append((split, m, rot, p[:2]))
-                        break
-    check(f"pipeline: K-split sums, {n_cases} interleavings: every slice summed once after all partials, counters 0",
-          not bad, str(bad[:2]))
+        for rot in (0, 1, split - 1):
+            for seed in range(SEEDS * 4):
+                n_cases += 1
+                p = reduction(split, rot, random.Random(rng.random()))
+                if p:
+                    bad.append((split, rot, p[:2]))
+                    break
+    check(f"pipeline: K-split sums, {n_cases} interleavings of 3 tiles: every tile summed once after all partials, "
+          f"counters 0", not bad, str(bad[:2]))
 
 
 # ------------------------------------------------------------------------------------------------ 3. arithmetic
