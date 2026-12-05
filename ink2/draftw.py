@@ -111,7 +111,7 @@ def install():
         if _fuse.ENABLE and _fuse.sample_ok(self, num_reqs, n_use):
             # INK2_DRAFT_FUSE (ink2/draftfuse.py): the same loop, the recurrent head's context for the n_use positions
             # in one kernel and its step in one kernel per position
-            _fuse.sample_loop(self, num_reqs, n_spec, n_use, base_logits, hidden)
+            _fuse.sample_loop(self, num_reqs, n_spec, n_use, base_logits, hidden, idx_map, sample_pos)
         else:
             context = self.model.model.markov_head.context(hidden, self.f_rnn[:num_reqs])
             state = hidden.new_zeros(num_reqs, self.model.config.markov_rank)

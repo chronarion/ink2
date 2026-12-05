@@ -322,14 +322,26 @@ if "markov" in SECTIONS:
         ref_state = torch.zeros(R, RANK, dtype=torch.bfloat16, device=DEV)
         prev_ref = ids[anchor[:R]].long()
         prev = ids
-        worst, ndiff, ok_pos, ok_dt = 0, 0, True, True
+        worst, ndiff, ok_pos, ok_dt, big, err, where, again = 0, 0, True, True, 0, 0.0, [], True
         for i in range(NUSE):
-            F.markov_step(st[(i + 1) % 2], st[i % 2], lat, prev, ids, anchor, w1, wr, ctx[i].contiguous(), R, dt,
-                          pos_in, idx_in, pos_t, idx_t, NSPEC, i, NUSE, RANK)
+            args = (st[(i + 1) % 2], st[i % 2], lat, prev, ids, anchor, w1, wr, ctx[i].contiguous(), R, dt, pos_in,
+                    idx_in, pos_t, idx_t, NSPEC, i, NUSE, RANK)
+            F.markov_step(*args)
             ref_state, ref_lat = markov_ref(ref_state, prev_ref, w1, wr, ctx[i], RANK)
-            for a, b in ((st[i % 2], ref_state), (lat, ref_lat)):
+            for tag, a, b in (("state", st[i % 2], ref_state), ("latent", lat, ref_lat)):
                 n, m = ulps(a, b)
                 ndiff, worst = ndiff + n, max(worst, m)
+                dif = (a.float() - b.float()).abs()          # (values in [-1, 1]: absolute error; ulps explode near 0)
+                err = max(err, float(dif.max()))
+                bad = dif > 2.0 ** -6
+                big += int(bad.sum())
+                if bool(bad.any()):
+                    blocks = (bad.nonzero()[:, 1] // 16).unique().tolist()
+                    where.append(f"step {i} {tag}: {int(bad.sum())} bad in column blocks {blocks[:8]}")
+            if GPU:                                          # the same call again: the same bits
+                keep = (st[i % 2].clone(), lat.clone())
+                F.markov_step(*args)
+                again &= torch.equal(keep[0], st[i % 2]) and torch.equal(keep[1], lat)
             ref_state = st[i % 2].clone()                   # (each step from the kernel's own state)
             nxt = torch.randint(0, V, (R,), device=DEV)
             if i:
@@ -339,8 +351,11 @@ if "markov" in SECTIONS:
                 src = torch.arange(R, device=DEV)[None, :] * NSPEC + torch.arange(NUSE, device=DEV)[:, None]
                 ok_pos = torch.equal(pos_t, pos_in[src] - 1) and torch.equal(idx_t, idx_in[src])
         ok_dt &= bool((dt[R:] == -5).all()) and (NUSE == 1 or bool((dt[:R, NUSE - 1:] == -5).all()))
-        check(f"markov rank {RANK} R={R} n_use={NUSE}: state / latent == the image's step ({ndiff} of {2 * NUSE * R * RANK} "
-              f"differ, largest {worst} steps)", worst <= 1 and ndiff <= max(2, NUSE * R * RANK // 200))
+        tot = 2 * NUSE * R * RANK
+        ok = (ndiff == 0) if not GPU else (err <= 2.0 ** -5 and big <= max(2, tot // 200) and again)
+        check(f"markov rank {RANK} R={R} n_use={NUSE}: state / latent == the image's step ({ndiff} of {tot} differ, "
+              f"largest {worst} bf16 steps, largest absolute error {err:.2e}, {big} above 2^-6; repeat identical "
+              f"{again})" + (f" [{'; '.join(where)[:400]}]" if where else ""), ok)
         check(f"markov R={R}: positions - 1 / request slots position-major; previous drafts into draft_tokens",
               ok_pos and ok_dt)
 

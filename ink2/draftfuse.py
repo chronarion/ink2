@@ -47,6 +47,9 @@ from ink2.draftw8 import _rn
 
 ENABLE = os.environ.get("INK2_DRAFT_FUSE", "0") == "1"
 PDL = os.environ.get("INK2_DRAFT_FUSE_PDL", "1") == "1"
+# INK2_DRAFT_FUSE_MARKOV=0: the sampling loop keeps the image's Markov step (concatenation, product, gate kernel);
+# the context kernel and the fold's soft-cap epilogue stay
+MARKOV = os.environ.get("INK2_DRAFT_FUSE_MARKOV", "1") == "1"
 INTERPRET = os.environ.get("TRITON_INTERPRET", "0") == "1"
 _LOG = lambda m: sys.stderr.write(f"INK2_DRAFT_FUSE {m}\n")
 _SEEN = set()
@@ -316,22 +319,13 @@ def _embed_kernel(IDS, TABLE, EW, MASK, W0, RES, XN, eps_e, eps0, BLOCKQ: tl.con
 
 
 @triton.jit
-def _dot3(x, Wr, stride_wr, cols, kk, RANK: tl.constexpr, a, b, c, IDOT: tl.constexpr):
-    """a, b, c += x [RP, BK] @ (rows cols, RANK + cols, 2 RANK + cols of Wr, columns kk)^T"""
-    wrow = Wr + cols.to(tl.int64)[:, None] * stride_wr + kk[None, :]
-    wg = tl.load(wrow)
-    wc = tl.load(wrow + RANK * stride_wr)
-    wo = tl.load(wrow + 2 * RANK * stride_wr)
+def _dot1(x, w, acc, IDOT: tl.constexpr):
+    """acc += x @ w^T"""
     if IDOT:            # (the interpreter's bf16 dot is wrong; these fp32 products are exact)
-        xf = x.to(tl.float32)
-        a = tl.dot(xf, tl.trans(wg.to(tl.float32)), a, input_precision="ieee")
-        b = tl.dot(xf, tl.trans(wc.to(tl.float32)), b, input_precision="ieee")
-        c = tl.dot(xf, tl.trans(wo.to(tl.float32)), c, input_precision="ieee")
+        acc = tl.dot(x.to(tl.float32), tl.trans(w.to(tl.float32)), acc, input_precision="ieee")
     else:
-        a = tl.dot(x, tl.trans(wg), a)
-        b = tl.dot(x, tl.trans(wc), b)
-        c = tl.dot(x, tl.trans(wo), c)
-    return a, b, c
+        acc = tl.dot(x, tl.trans(w), acc)
+    return acc
 
 
 @triton.jit(do_not_specialize=["R"])
@@ -344,7 +338,8 @@ def _markov_kernel(State, StateOut, Lat, Prev, Ids, Anchor, W1, Wr, stride_wr, C
     rounded to bf16) -> StateOut, Lat = tanh(out). FIRST: the state is zero and prev the anchor tokens
     Ids[Anchor[r]]; program 0 also writes the step's sampling positions minus one and request slots, position-major
     (PosOut / IdxOut [NUSE, R]). Later steps: prev = Prev (the previous step's draft), which program 0 writes into
-    draft_tokens[:, STEP - 1]"""
+    draft_tokens[:, STEP - 1]. One product per K step: the program's gate, candidate and output rows of Wr (and BC
+    unused rows) as one 4 BC-row tile, the three column blocks of the result taken apart afterwards"""
     pid = tl.program_id(0)
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
@@ -357,18 +352,25 @@ def _markov_kernel(State, StateOut, Lat, Prev, Ids, Anchor, W1, Wr, stride_wr, C
         tok = tl.load(Ids + a, mask=rmask, other=0).to(tl.int64)
     else:
         tok = tl.load(Prev + rows, mask=rmask, other=0).to(tl.int64)
-    acc_g = tl.zeros((RP, BC), tl.float32)
-    acc_c = tl.zeros((RP, BC), tl.float32)
-    acc_o = tl.zeros((RP, BC), tl.float32)
+    j = tl.arange(0, 4 * BC)
+    part = j // BC                                      # 0 gate, 1 candidate, 2 output, 3 unused
+    wvalid = (part < 3)[:, None]
+    wrow = Wr + tl.where(part < 3, part * RANK + pid * BC + j % BC, 0).to(tl.int64)[:, None] * stride_wr
+    acc = tl.zeros((RP, 4 * BC), tl.float32)
     for k0 in tl.static_range(0, 2 * RANK, BK):
         kk = k0 + tl.arange(0, BK)
         if k0 < RANK:
             if not FIRST:
                 x = tl.load(State + rows[:, None] * RANK + kk[None, :], mask=rmask[:, None], other=0.0)
-                acc_g, acc_c, acc_o = _dot3(x, Wr, stride_wr, cols, kk, RANK, acc_g, acc_c, acc_o, IDOT)
+                acc = _dot1(x, tl.load(wrow + kk[None, :], mask=wvalid, other=0.0), acc, IDOT)
         else:
             x = tl.load(W1 + tok[:, None] * RANK + (kk - RANK)[None, :], mask=rmask[:, None], other=0.0)
-            acc_g, acc_c, acc_o = _dot3(x, Wr, stride_wr, cols, kk, RANK, acc_g, acc_c, acc_o, IDOT)
+            acc = _dot1(x, tl.load(wrow + kk[None, :], mask=wvalid, other=0.0), acc, IDOT)
+    acc3 = tl.reshape(acc, (RP, 4, BC))
+    sel = tl.arange(0, 4)[None, :, None]
+    acc_g = tl.sum(tl.where(sel == 0, acc3, 0.0), 1)
+    acc_c = tl.sum(tl.where(sel == 1, acc3, 0.0), 1)
+    acc_o = tl.sum(tl.where(sel == 2, acc3, 0.0), 1)
     cm = rmask[:, None]
     ctx = Ctx + rows[:, None] * (3 * RANK) + cols[None, :]
     gate = _rbf(tl.load(ctx, mask=cm, other=0.0) + acc_g, IDOT)
@@ -393,16 +395,6 @@ def _markov_kernel(State, StateOut, Lat, Prev, Ids, Anchor, W1, Wr, stride_wr, C
                 tl.store(IdxOut + i * R + rows, tl.load(IdxIn + src, mask=rmask, other=-1), mask=rmask)
         else:
             tl.store(Dt + rows.to(tl.int64) * stride_dt + (STEP - 1), tok, mask=rmask)
-
-
-@triton.jit
-def _dot1(x, w, acc, IDOT: tl.constexpr):
-    """acc += x @ w^T"""
-    if IDOT:
-        acc = tl.dot(x.to(tl.float32), tl.trans(w.to(tl.float32)), acc, input_precision="ieee")
-    else:
-        acc = tl.dot(x, tl.trans(w), acc)
-    return acc
 
 
 @triton.jit(do_not_specialize=["R", "M"])
@@ -626,11 +618,12 @@ def sample_ok(spec, num_reqs, n_use):
             and mh.markov_rank & (mh.markov_rank - 1) == 0)
 
 
-def sample_loop(spec, num_reqs, n_spec, n_use, base_logits, hidden):
+def sample_loop(spec, num_reqs, n_spec, n_use, base_logits, hidden, idx_map, sample_pos):
     """the trimmed sampling loop of ink2/draftw.py (n_use of n_spec positions; drafts sampled from cached logits, the
     server's mode) with the recurrent head's context of the n_use positions in one kernel, its step in one kernel per
     position and, with the int8 fold, the fold + soft-cap epilogue: the same drafts into spec.draft_tokens[:, :n_use]
-    and their logits into the draft logits cache. hidden: the gathered sample rows [num_reqs x n_spec, hidden]"""
+    and their logits into the draft logits cache. hidden: the gathered sample rows [num_reqs x n_spec, hidden];
+    idx_map / sample_pos: the image's [num_reqs, n_spec] views (used with INK2_DRAFT_FUSE_MARKOV=0)"""
     from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
     model = spec.model
     mh = model.model.markov_head
@@ -645,23 +638,38 @@ def sample_loop(spec, num_reqs, n_spec, n_use, base_logits, hidden):
     vocab = model.config.vocab_size
     ids = spec.input_buffers.input_ids
     prev = ids                                         # (unused at step 0)
+    if not MARKOV:
+        from vllm.models.inkling2 import dspark as D
+        state = hidden.new_zeros(R, rank)
+        prev = ids[spec._anchor_idx[:R]]
     for i in range(n_use):
-        s_in, s_out = states[(i + 1) % 2], states[i % 2]
-        markov_step(s_in, s_out, lat, prev, ids, spec._anchor_idx, mh.markov_w1.weight, mh.rnn_proj.weight,
-                    context[i], R, spec.draft_tokens, spec.sample_pos, spec.sample_idx_mapping, pos_t, idx_t, n_spec,
-                    i, n_use, rank)
+        if MARKOV:
+            s_in, s_out = states[(i + 1) % 2], states[i % 2]
+            markov_step(s_in, s_out, lat, prev, ids, spec._anchor_idx, mh.markov_w1.weight, mh.rnn_proj.weight,
+                        context[i], R, spec.draft_tokens, spec.sample_pos, spec.sample_idx_mapping, pos_t, idx_t,
+                        n_spec, i, n_use, rank)
+        else:                                          # the image's Inkling2MarkovHead.step without its fold
+            inputs = torch.cat([state, mh.markov_w1(prev)], dim=-1)
+            raw = torch.addmm(context[i], inputs, mh.rnn_proj.weight[:, :2 * rank].T, out_dtype=torch.float32)
+            state, lat = D.markov_gate(raw, state)
         if f8 is not None and sc:
             logits = _w8.w8_linear(lat, f8, bias=mh.fold_bias, softcap=sc, base=base_logits[:, i])[:, :vocab]
         else:
             bias = (_w8.w8_linear(lat, f8, bias=mh.fold_bias) if f8 is not None
                     else torch.addmm(mh.fold_bias, lat, mh.fold_weight.T))
             logits = model.markov_logits(base_logits[:, i], bias)
-        prev = gumbel_sample(logits, idx_t[i], spec.temperature, spec.seeds, pos_t[i], apply_temperature=True,
-                             is_drafting=True, logits_cache=spec.draft_logits.values,
-                             logits_cache_col=spec._step_cols[i], use_fp64=spec.use_fp64_gumbel,
-                             logits_cache_row_mapping=spec.draft_logits.row_mapping)
+        if MARKOV:
+            prev = gumbel_sample(logits, idx_t[i], spec.temperature, spec.seeds, pos_t[i], apply_temperature=True,
+                                 is_drafting=True, logits_cache=spec.draft_logits.values,
+                                 logits_cache_col=spec._step_cols[i], use_fp64=spec.use_fp64_gumbel,
+                                 logits_cache_row_mapping=spec.draft_logits.row_mapping)
+        else:
+            prev = spec._sample_logits(logits, idx_map[:, i], sample_pos[:, i], i)
+            if i < n_use - 1:
+                spec.draft_tokens[:num_reqs, i] = prev
     spec.draft_tokens[:num_reqs, n_use - 1] = prev
-    _note(f"sample{n_use}", f"a draft step samples {n_use} position(s) with the fused Markov step"
+    _note(f"sample{n_use}", f"a draft step samples {n_use} position(s) with the fused context"
+          + (", the fused Markov step" if MARKOV else " (the image's Markov step)")
           + (" and the fold's soft-cap epilogue" if f8 is not None and sc else ""))
 
 

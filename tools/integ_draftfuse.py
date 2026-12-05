@@ -356,7 +356,8 @@ def run(dev, gpu):
         draftw._STEP["w"] = width
         state0 = [r_.clone() for r_ in raws]
         out = {}
-        for name, which in (("image", orig), ("fused", fused)):
+        for name, which, markov in (("image", orig, True), ("fused", fused, True), ("fused-m0", fused, False)):
+            F.MARKOV = markov
             for r_, s0 in zip(raws, state0):
                 r_.copy_(s0)
             spec.f_rnn.zero_()
@@ -375,7 +376,8 @@ def run(dev, gpu):
                              hidden=hidden.clone(), logits=spec.draft_logits.values.clone(),
                              drafts=spec.draft_tokens[:R, :width].clone())
         use(fused)
-        a, b = out["image"], out["fused"]
+        F.MARKOV = True
+        a, b, b0 = out["image"], out["fused"], out["fused-m0"]
         # on the CPU the image's arithmetic is reproduced exactly; on the GPU the fused kernels sum in other orders and
         # norm with one formula where the image calls flashinfer: compare within a small relative error there
         rel = lambda x, y: float((x.float() - y.float()).norm() / y.float().norm().clamp_min(1e-30))  # noqa: E731
@@ -405,6 +407,11 @@ def run(dev, gpu):
         res.append((f"integ R={R}: draft logits cache ({width} position(s)) and drafts == the image's", ok,
                     f"({nl} logits differ, rel. error {el:.1e}; drafts {a['drafts'].tolist()} / "
                     f"{b['drafts'].tolist()})"))
+        nl0 = int((a["logits"] != b0["logits"]).sum())
+        el0 = rel(b0["logits"], a["logits"])
+        ok = (nl0 == 0 and torch.equal(a["drafts"], b0["drafts"])) if not gpu else el0 < 2e-2
+        res.append((f"integ R={R}: with INK2_DRAFT_FUSE_MARKOV=0 (the image's Markov step) the same", ok,
+                    f"({nl0} logits differ, rel. error {el0:.1e}; drafts {b0['drafts'].tolist()})"))
         res.append((f"integ R={R}: the drafts were written ({width} of {NSPEC} positions)",
                     bool((b["drafts"] >= 0).all()) and bool((b["logits"][1:R + 1, :width] != 0).any(-1).all()), ""))
         if gpu:
