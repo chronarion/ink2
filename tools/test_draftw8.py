@@ -430,6 +430,33 @@ if "integ" in SECTIONS:
           f"{5 * (lay_n + 4 * lay_rows) / 2**30:.3f} GiB; head copy {(201024 * 4608 + 4 * 201024) / 2**30:.3f} GiB; "
           f"fold {201024 * 256 * 2 / 2**30:.3f} -> {(201024 * 256 + 4 * 201024) / 2**30:.3f} GiB")
 
+if "integ" in SECTIONS:                     # INK2_DRAFT_W8_ONLY: only the listed weights are converted
+    W.ONLY[:] = ["gate_up_proj", "head", "fold"]
+    try:
+        m2 = Model()
+        m2.load_weights([])
+        lay2 = m2.model.layers[0]
+        conv = {nm: hasattr(getattr(lay2.self_attn if hasattr(lay2.self_attn, nm) else lay2.mlp, nm).weight, "_ink2_w8")
+                for nm in W._NAMES}
+        target2 = torch.nn.Module()
+        target2.lm_head = Lin(V, H)
+        m2.attach_target(target2)
+        check("integ: INK2_DRAFT_W8_ONLY=gate_up_proj,head,fold converts those and nothing else",
+              conv == {"qkv_proj": False, "kv_proj_ctx": False, "o_proj": False, "gate_up_proj": True,
+                       "down_proj": False}
+              and getattr(m2, "_ink2_w8_head", None) is not None
+              and getattr(m2.model.markov_head, "_ink2_w8_fold", None) is not None
+              and lay2.self_attn.qkv_proj.weight.numel() == 512 * H)
+        W.ONLY[:] = ["down_proj"]
+        m3 = Model()
+        m3.load_weights([])
+        m3.attach_target(target2)
+        check("integ: INK2_DRAFT_W8_ONLY=down_proj: no head copy, no int8 fold, base logits the image's",
+              getattr(m3, "_ink2_w8_head", None) is None and m3.model.markov_head.fold_weight.numel() > 0
+              and W.base_logits_used(m3, acts(14, H), 2, 7, 3) is None)
+    finally:
+        W.ONLY[:] = []
+
 if "cvt" in SECTIONS:                       # GPU: every code through every widening sequence this GPU has
     import triton
     import triton.language as tl

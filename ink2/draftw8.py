@@ -22,7 +22,8 @@ this can change how many drafts are accepted, never what the model samples.
 - the fold: the image folds the head into the Markov head's (vocab, 256) projection in fp64 from the bf16 head; that
   result gets an int8 copy (its bf16 copy freed) and the step's addmm(fold_bias, latent, fold_weight.T) becomes the
   kernel with the bias in its epilogue.
-INK2_DRAFT_W8_HEAD=0 / INK2_DRAFT_W8_FOLD=0 keep the head's / the fold's bf16 products.
+INK2_DRAFT_W8_HEAD=0 / INK2_DRAFT_W8_FOLD=0 keep the head's / the fold's bf16 products; INK2_DRAFT_W8_ONLY=<list>
+converts only the listed weights (below).
 
 The kernel (_w8_kernel, Triton): one program per BN output rows, K share and BM rows (BM 8 to 128 by the call's
 rows; masked loads of the rows past the call read nothing); the int8 tile is widened to bf16 in registers (the packed
@@ -58,6 +59,10 @@ MAX_ROWS = int(os.environ.get("INK2_DRAFT_W8_ROWS", "256"))
 CVT_MODE = os.environ.get("INK2_DRAFT_W8_CVT", "auto")         # auto | unpack | fp32 | plain
 CFG_FILE = os.environ.get("INK2_DRAFT_W8_CFG", "")
 PDL = os.environ.get("INK2_DRAFT_W8_PDL", "1") == "1"
+# INK2_DRAFT_W8_ONLY: the weights converted, a comma list of qkv_proj, kv_proj_ctx, o_proj, gate_up_proj, down_proj,
+# head, fold (empty: all). The GPU sweep (12-05) has int8 ahead of bf16 for the head (2-28 rows), the fold and gate_up
+# at every row class, down up to 32 rows, qkv up to 16, o at 8, kv_proj_ctx at none: the others keep the image's path.
+ONLY = [w for w in os.environ.get("INK2_DRAFT_W8_ONLY", "").replace(" ", "").split(",") if w]
 INTERPRET = os.environ.get("TRITON_INTERPRET", "0") == "1"
 _LOG = lambda m: sys.stderr.write(f"INK2_DRAFT_W8 {m}\n")
 _NAMES = ("qkv_proj", "kv_proj_ctx", "o_proj", "gate_up_proj", "down_proj")
@@ -267,8 +272,42 @@ def _dequant_kernel(W, S, Y, N: tl.constexpr, K: tl.constexpr, BK: tl.constexpr,
 
 # --------------------------------------------------------------------------------------------------- configurations
 
-# (N, K, BM) -> (BN, BK, SPLIT, num_warps, num_stages, SWAP); from tools/bench_draftw8.py (cold L2, CUDA graphs)
-_CFG = {}
+# (N, K, BM) -> (BN, BK, SPLIT, num_warps, num_stages, SWAP, WSPEC): the fastest of tools/bench_draftw8.py's sweep on
+# a GB300 (12-05: 152 SMs, cold L2, in CUDA graphs, widening by the unpack)
+_CFG = {
+    (2048, 4608, 8): (64, 128, 6, 4, 4, 0, 0),
+    (2048, 4608, 16): (64, 128, 6, 4, 4, 0, 0),
+    (2048, 4608, 32): (64, 256, 9, 4, 4, 0, 0),
+    (2048, 4608, 64): (32, 128, 3, 4, 4, 0, 0),
+    (2048, 4608, 128): (64, 64, 6, 8, 3, 1, 0),
+    (4608, 6144, 8): (64, 256, 6, 4, 4, 0, 0),
+    (4608, 6144, 16): (64, 256, 6, 4, 4, 0, 0),
+    (4608, 6144, 32): (64, 128, 6, 4, 4, 0, 0),
+    (4608, 6144, 64): (64, 128, 3, 4, 4, 0, 0),
+    (4608, 6144, 128): (64, 64, 3, 8, 3, 1, 0),
+    (4608, 18432, 8): (64, 256, 6, 4, 4, 0, 0),
+    (4608, 18432, 16): (64, 256, 6, 4, 4, 0, 0),
+    (4608, 18432, 32): (64, 128, 6, 4, 4, 0, 0),
+    (4608, 18432, 64): (64, 128, 6, 8, 3, 1, 0),
+    (4608, 18432, 128): (64, 128, 6, 8, 3, 1, 0),
+    (8192, 4608, 8): (32, 256, 1, 4, 4, 0, 0),
+    (8192, 4608, 16): (32, 256, 1, 4, 4, 1, 0),
+    (8192, 4608, 32): (32, 256, 1, 4, 4, 0, 0),
+    (8192, 4608, 64): (64, 64, 2, 8, 3, 1, 0),
+    (8192, 4608, 128): (64, 128, 2, 8, 3, 1, 0),
+    (36864, 4608, 8): (64, 128, 1, 4, 4, 0, 0),
+    (36864, 4608, 16): (128, 128, 1, 4, 4, 0, 0),
+    (36864, 4608, 32): (128, 128, 1, 4, 4, 0, 0),
+    (36864, 4608, 64): (128, 64, 1, 8, 3, 1, 0),
+    (36864, 4608, 128): (128, 64, 1, 8, 3, 1, 0),
+    (201024, 256, 8): (64, 128, 1, 4, 4, 0, 0),
+    (201024, 256, 16): (64, 128, 1, 4, 4, 0, 0),
+    (201024, 4608, 8): (32, 256, 1, 4, 4, 0, 0),
+    (201024, 4608, 16): (64, 256, 1, 4, 4, 0, 0),
+    (201024, 4608, 32): (64, 128, 1, 4, 4, 0, 0),
+    (201024, 4608, 64): (64, 64, 1, 8, 3, 1, 0),
+    (201024, 4608, 128): (64, 64, 1, 8, 3, 0, 0)
+}
 _CFG_OVERRIDE = {}
 
 
@@ -493,6 +532,10 @@ def dequant_bf16(w8):
 _STATE = {"linear": None, "base_logits": None, "step": None, "gate": None, "shapes": {}, "freed": 0, "added": 0}
 
 
+def _wanted(name):
+    return not ONLY or name in ONLY
+
+
 def _attach(param, w8):
     object.__setattr__(param, "_ink2_w8", w8)
     param.data = torch.empty(0, dtype=param.dtype, device=param.device)
@@ -508,6 +551,8 @@ def convert_layers(model):
     n, freed, added = 0, 0, 0
     for _, mod in model.named_modules():
         for attr in _NAMES:
+            if not _wanted(attr):
+                continue
             lin = getattr(mod, attr, None)
             p = getattr(lin, "weight", None) if lin is not None else None
             if not isinstance(p, torch.nn.Parameter) or hasattr(p, "_ink2_w8"):
@@ -529,7 +574,8 @@ def convert_layers(model):
 def convert_head(model):
     """the int8 LM head copy (for the base logits) and the int8 fold (the Markov head's projection)"""
     added, freed = 0, 0
-    if HEAD and getattr(model, "lm_head", None) is not None and getattr(model, "_ink2_w8_head", None) is None:
+    if HEAD and _wanted("head") and getattr(model, "lm_head", None) is not None \
+            and getattr(model, "_ink2_w8_head", None) is None:
         w = model.lm_head.weight
         if w.dtype == torch.bfloat16 and w.dim() == 2:
             h8 = W8.of(w.data)
@@ -537,7 +583,7 @@ def convert_head(model):
             _register(h8)
             added += h8.nbytes()
     head = model.model.markov_head
-    if FOLD and getattr(head, "_ink2_w8_fold", None) is None and head.fold_weight is not None \
+    if FOLD and _wanted("fold") and getattr(head, "_ink2_w8_fold", None) is None and head.fold_weight is not None \
             and head.fold_weight.numel():
         fw = head.fold_weight
         f8 = W8.of(fw)
