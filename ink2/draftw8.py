@@ -56,6 +56,11 @@ import torch
 import triton
 import triton.language as tl
 
+try:
+    from ink2 import draftw8g as _G
+except ImportError:             # (a Triton without Gluon's Blackwell API: the Triton kernel only)
+    _G = None
+
 ENABLE = os.environ.get("INK2_DRAFT_W8", "0") == "1"
 HEAD = os.environ.get("INK2_DRAFT_W8_HEAD", "1") == "1"
 FOLD = os.environ.get("INK2_DRAFT_W8_FOLD", "1") == "1"
@@ -68,9 +73,12 @@ PDL = os.environ.get("INK2_DRAFT_W8_PDL", "1") == "1"
 # at every row class, down up to 32 rows, qkv up to 16, o at 8, kv_proj_ctx at none: the others keep the image's path.
 ONLY = [w for w in os.environ.get("INK2_DRAFT_W8_ONLY", "").replace(" ", "").split(",") if w]
 INTERPRET = os.environ.get("TRITON_INTERPRET", "0") == "1"
+# INK2_DRAFT_W8_GLUON=0: never the Gluon kernel (ink2/draftw8g.py), whatever the tables say
+GLUON = os.environ.get("INK2_DRAFT_W8_GLUON", "1") == "1"
 _LOG = lambda m: sys.stderr.write(f"INK2_DRAFT_W8 {m}\n")
 _NAMES = ("qkv_proj", "kv_proj_ctx", "o_proj", "gate_up_proj", "down_proj")
 WS_ROWS = 128                   # the workspace's rows: split-K only for calls of up to this many rows
+G_ROWS = 128                    # the Gluon kernel's rows at most (one MMA of N <= 128 per weight tile)
 
 # ---------------------------------------------------------------------------------------------------- quantization
 
@@ -313,15 +321,25 @@ _CFG = {
     (201024, 4608, 128): (64, 64, 1, 8, 3, 0, 0)
 }
 _CFG_OVERRIDE = {}
+# (N, K, BM) -> (BN, BK, SPLIT, WST, XST): the Gluon kernel (ink2/draftw8g.py: tcgen05 with the widened weight in
+# tensor memory) where it beats the Triton kernel above; calls it cannot take (more than 128 rows, activations that are
+# not one TMA tensor, GPUs before sm_100) keep the Triton entry. Empty until measured on the GPU.
+_GCFG = {}
+_GCFG_OVERRIDE = {}
 
 
 def _load_cfg_file():
+    """INK2_DRAFT_W8_CFG: {"N,K,BM": [Triton configuration], "g:N,K,BM": [Gluon configuration]}"""
     if not CFG_FILE:
         return
     with open(CFG_FILE) as f:
         for key, val in json.load(f).items():
-            n, k, bm = (int(v) for v in key.split(","))
-            _CFG_OVERRIDE[(n, k, bm)] = _cfg7(val)
+            gluon = key.startswith("g:")
+            n, k, bm = (int(v) for v in key[2 if gluon else 0:].split(","))
+            if gluon:
+                _GCFG_OVERRIDE[(n, k, bm)] = tuple(int(v) for v in val)
+            else:
+                _CFG_OVERRIDE[(n, k, bm)] = _cfg7(val)
 
 
 def _cfg7(c):
@@ -370,7 +388,7 @@ def _default_cfg(n, k, bm):
 
 
 def config(n, k, m):
-    """(BM, BN, BK, SPLIT, num_warps, num_stages, SWAP, WSPEC) of a call of m rows"""
+    """(BM, BN, BK, SPLIT, num_warps, num_stages, SWAP, WSPEC) of a call of m rows (the Triton kernel)"""
     bm = row_class(m)
     cfg = _CFG_OVERRIDE.get((n, k, bm)) or _CFG.get((n, k, bm)) or _default_cfg(n, k, bm)
     bn, bk, split, warps, stages, swap, wspec = _cfg7(cfg)
@@ -378,6 +396,14 @@ def config(n, k, m):
         split = 1
     assert k % (split * bk) == 0, (n, k, m, cfg)
     return bm, bn, bk, split, warps, stages, swap, wspec
+
+
+def gconfig(n, k, m):
+    """the Gluon kernel's (BN, BK, SPLIT, WST, XST) for a call of m rows, or None (the Triton kernel)"""
+    if not GLUON or INTERPRET or _G is None or m > G_ROWS:
+        return None
+    bm = row_class(m)
+    return _GCFG_OVERRIDE.get((n, k, bm)) or _GCFG.get((n, k, bm))
 
 
 # ------------------------------------------------------------------------------------------------- the assembler
@@ -457,6 +483,11 @@ def reserve(device, shapes):
             if split > 1:
                 need_p = max(need_p, split * WS_ROWS * n)
             need_c = max(need_c, -(-n // bn) * -(-max(MAX_ROWS, bm) // bm))
+            g = gconfig(n, k, bm)
+            if g is not None:
+                if g[2] > 1:
+                    need_p = max(need_p, g[2] * WS_ROWS * n)
+                need_c = max(need_c, -(-n // g[0]) * g[2])          # (a counter per tile and slice)
     have = _WS.get(device)
     if have is not None and have[0].numel() >= need_p and have[1].numel() >= need_c:
         return
@@ -470,9 +501,26 @@ def reserve(device, shapes):
 # --------------------------------------------------------------------------------------------------------- calls
 
 
-def w8_linear(x, w8, bias=None, rows_per_group=0, out=None, _rot=0, _orig_linear=None):
+@functools.cache
+def _gluon_arch(device):
+    """the Gluon kernel runs on this GPU (tcgen05: sm_100 / sm_103)"""
+    return torch.cuda.get_device_capability(device)[0] == 10
+
+
+def _ws(device, n, k, split, tiles):
+    """the workspace and counters for a split call of `tiles` counters (reserved before any graph capture; here
+    only outside one)"""
+    ws = _WS.get(device)
+    if ws is None or ws[0].numel() < split * WS_ROWS * n or ws[1].numel() < tiles:
+        reserve(device, [(n, k)])
+        ws = _WS[device]
+    return ws
+
+
+def w8_linear(x, w8, bias=None, rows_per_group=0, out=None, _rot=0, _orig_linear=None, _kind=None):
     """bf16 x @ (w8 dequantized)^T (+ bias) -> bf16 [M, N]. x: [M, K] with unit inner stride, or [R, P, K] (any
-    strides of the first two dims) for M = R x P rows; rows_per_group (P) is then taken from x"""
+    strides of the first two dims) for M = R x P rows; rows_per_group (P) is then taken from x. _kind (tests, warm-up):
+    "triton" / "gluon" forces that kernel (gluon: with the table's or the override's configuration)"""
     if x.dim() == 3:
         r, p, k = x.shape
         m, rg, sa, sb = r * p, p, x.stride(0), x.stride(1)
@@ -487,14 +535,21 @@ def w8_linear(x, w8, bias=None, rows_per_group=0, out=None, _rot=0, _orig_linear
         return out
     if m > MAX_ROWS:
         return _big(x, w8, bias, out, _orig_linear)
-    bm, bn, bk, split, warps, stages, swap, wspec = config(n, k, m)
     cvt, ptxas = _cvt(x.device)
+    g = gconfig(n, k, m) if _kind != "triton" and x.is_cuda else None
+    if g is not None and _gluon_arch(x.device) and _G.usable(x):
+        split = g[2]
+        if split > 1:
+            p, c = _ws(x.device, n, k, split, -(-n // g[0]) * split)
+            assert p.numel() >= split * WS_ROWS * n and c.numel() >= -(-n // g[0]) * split
+        else:
+            p = c = out                 # (unused)
+        with _ptxas(ptxas):
+            return _G.launch(x, w8, bias, out, g, p, c, cvt, PDL, WS_ROWS, rot=_rot)
+    assert _kind != "gluon", "INK2_DRAFT_W8: this call cannot take the Gluon kernel"
+    bm, bn, bk, split, warps, stages, swap, wspec = config(n, k, m)
     if split > 1:
-        ws = _WS.get(x.device)
-        if ws is None or ws[0].numel() < split * WS_ROWS * n:
-            reserve(x.device, [(n, k)])
-            ws = _WS[x.device]
-        p, c = ws
+        p, c = _ws(x.device, n, k, split, -(-n // bn) * -(-m // bm))
         assert c.numel() >= -(-n // bn) * -(-m // bm)
     else:
         p = c = out                     # (unused)
@@ -653,8 +708,12 @@ def warm(device):
     for nk in shapes:
         w8, bias = _STATE["shapes"][nk]
         for m in (8, 16, 32, 64, 128) + ((MAX_ROWS,) if MAX_ROWS > WS_ROWS else ()):   # (the last: no split)
-            w8_linear(torch.zeros((m, w8.k), dtype=torch.bfloat16, device=device), w8, bias)
+            x0 = torch.zeros((m, w8.k), dtype=torch.bfloat16, device=device)
+            w8_linear(x0, w8, bias)
             n += 1
+            if gconfig(w8.n, w8.k, m) is not None:      # (and the Triton kernel for the calls Gluon cannot take)
+                w8_linear(x0, w8, bias, _kind="triton")
+                n += 1
         if w8.n * w8.k <= (32 << 20):
             dequant_bf16(w8)
             n += 1

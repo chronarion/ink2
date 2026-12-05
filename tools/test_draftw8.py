@@ -16,10 +16,20 @@
     compute_base_logits and the Markov step use them, other weights keep the image's path.
 GPU only (--gpu): every int8 code through each widening sequence the GPU has (unpack, fp32, plain) == the code; the
 kernel in a CUDA graph (captured, replayed 3 times) == eager, bit for bit; full-size calls at every row class.
+The Gluon kernel (ink2/draftw8g.py, Blackwell GPUs only; its CPU model is tools/test_draftw8g_model.py), with --gpu:
+  - gshapes / gfull: every drafter shape at every row count with the configuration draftw8g.default_cfg gives its row
+    class and one with the other weight-tile count or K tile (first 4 tiles of the wide shapes; gfull: whole
+    weights), against the reference as above; the fp32 widening sequence once;
+  - gsplit: every K share arriving last gives the same bits, repeats identical, counters 0;
+  - gview: the head's strided rows (1 of 7 per request, 3 of 7 at one request) == the gathered rows bit for bit;
+    rows the kernel cannot take as one TMA tensor (2 of 7 at 2+ requests) go to the Triton kernel;
+  - gsync / ggraph: no host synchronisation, no new workspace; CUDA graph replays == eager;
+  - godd: N not a multiple of the tile, a single row, K of 256 with a bias, a K share of one tile.
    CPU (Triton's interpreter), in the serving image, with this repository mounted, one core:
      TRITON_INTERPRET=1 python3 -I tools/test_draftw8.py [sections]
    GPU: python3 -I tools/test_draftw8.py --gpu [sections]
-   sections: quant shapes full split view odd big sync integ cvt graph (default: all that apply)"""
+   sections: quant shapes full split view odd big sync integ cvt graph gshapes gfull gsplit gview gsync ggraph godd
+   (default: all that apply)"""
 import os
 import sys
 import time
@@ -34,7 +44,8 @@ import torch  # noqa: E402
 from ink2 import draftw8 as W  # noqa: E402
 
 ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
-ALL = ["quant", "shapes", "full", "split", "view", "odd", "big", "sync", "integ"] + (["cvt", "graph"] if GPU else [])
+ALL = ["quant", "shapes", "full", "split", "view", "odd", "big", "sync", "integ"] + (
+    ["cvt", "graph", "gshapes", "gfull", "gsplit", "gview", "gsync", "ggraph", "godd"] if GPU else [])
 SECTIONS = ARGS or ALL
 DEV = torch.device("cuda" if GPU else "cpu")
 if not GPU:
@@ -499,6 +510,190 @@ if "graph" in SECTIONS:                     # GPU: captured and replayed == eage
                 same &= torch.equal(out, eager)
             check(f"graph {name} M={m}: 3 replays == eager", same and int(W._WS[DEV][1].abs().sum()) == 0)
             del w8, g
+
+# ------------------------------------------------------------------------------------- the Gluon kernel (GPU)
+
+if GPU and any(sec.startswith("g") for sec in SECTIONS):
+    from ink2 import draftw8g as G
+    SMS = torch.cuda.get_device_properties(DEV).multi_processor_count
+    GOK = W._G is not None and W._gluon_arch(DEV)
+    check("gluon: this GPU runs the Gluon kernel (sm_100 / sm_103)", GOK)
+else:
+    GOK = False
+
+
+def gcfgs(n, k, m):
+    """the row class's default configuration and one with the other weight-tile count or K tile"""
+    bm = W.row_class(m)
+    cands = G.candidates(n, k, bm, SMS)
+    other = next((c for c in cands[1:] if (c[0], c[1]) != (cands[0][0], cands[0][1])), None)
+    return [cands[0]] + ([other] if other else [])
+
+
+def run_gluon(tag, n, k, m, cfg, bias=False, truncate=True, rot=0, x=None, w8=None, b=None):
+    """the Gluon kernel at (N, K, m rows) with configuration cfg; truncate: the first 4 tiles of the weight (a CTA's
+    work does not depend on N)"""
+    bm = W.row_class(m)
+    n2 = min(n, 4 * cfg[0]) if truncate else n
+    W._GCFG_OVERRIDE[(n2, k, bm)] = tuple(cfg)
+    try:
+        if w8 is None:
+            w8 = W.W8.of(weight(n2, k))
+            b = (torch.randn(n2, device=DEV) * 3).to(torch.bfloat16) if bias else None
+        if x is None:
+            x = acts(m, k)
+        W.reserve(DEV, [(n2, k)])
+        y = W.w8_linear(x, w8, b, _rot=rot, _kind="gluon")
+        worst, share = compare(y, x, w8, b)
+        cnt = int(W._WS[DEV][1].abs().sum())
+        check(f"{tag} N={n2}{'' if n2 == n else f'(of {n})'} K={k} M={m} cfg {tuple(cfg)}",
+              worst <= 1.0 and share <= 0.02 and cnt == 0,
+              f"worst {worst:.3f} of the tolerance, not correctly rounded {100 * share:.3f}%, counters {cnt}")
+    finally:
+        W._GCFG_OVERRIDE.pop((n2, k, bm), None)
+    return y, x, w8, b
+
+
+GROWS = {nm: [m for m in ROWS[nm] if m <= W.G_ROWS] for nm in ROWS}
+
+if GOK and "gshapes" in SECTIONS:
+    for name, n, k, b in SHAPES:
+        for m in GROWS[name]:
+            for cfg in gcfgs(n, k, m):
+                run_gluon(f"gshapes {name}", n, k, m, cfg, bias=b)
+    W._CVT_FORCE[:] = [1]                      # the fp32 widening sequence (assemblers without the unpack)
+    try:
+        for name, n, k, b in SHAPES[:1] + SHAPES[-1:]:
+            run_gluon(f"gshapes {name} fp32 widening", n, k, 8, gcfgs(n, k, 8)[0], bias=b)
+    finally:
+        W._CVT_FORCE[:] = []
+
+if GOK and "gfull" in SECTIONS:
+    for name, n, k, b in SHAPES:
+        for m in sorted({GROWS[name][0], GROWS[name][-1]}):
+            for cfg in gcfgs(n, k, m):
+                run_gluon(f"gfull {name}", n, k, m, cfg, bias=b, truncate=False)
+
+if GOK and "gsplit" in SECTIONS:
+    for name, n, k, b in SHAPES:
+        for m in (8, 128):
+            for cfg in gcfgs(n, k, m):
+                if cfg[2] == 1:
+                    continue
+                y0, x0, w80, b0 = run_gluon(f"gsplit {name}", n, k, m, cfg, bias=b)
+                bm = W.row_class(m)
+                W._GCFG_OVERRIDE[(w80.n, k, bm)] = tuple(cfg)
+                try:
+                    again = [W.w8_linear(x0, w80, b0, _rot=r, _kind="gluon") for r in range(cfg[2])]
+                    check(f"gsplit {name} M={m} cfg {cfg}: every share arriving last gives the same bits",
+                          all(torch.equal(y0, a) for a in again))
+                    check(f"gsplit {name} M={m} cfg {cfg}: repeated call identical, counters 0",
+                          torch.equal(W.w8_linear(x0, w80, b0, _kind="gluon"), y0)
+                          and int(W._WS[DEV][1].abs().sum()) == 0)
+                finally:
+                    W._GCFG_OVERRIDE.pop((w80.n, k, bm), None)
+
+if GOK and "gview" in SECTIONS:
+    n, k = 4 * 128, 4608
+    h8 = W.W8.of(weight(n, k))
+    for rq, n_use, usable in ((1, 3, True), (4, 1, True), (16, 1, True), (2, 2, False), (4, 2, False)):
+        hidden = acts(rq * 7, k)
+        xv = hidden.view(rq, 7, k)[:, :n_use]
+        check(f"gview: {rq} requests, {n_use} of 7 rows {'are' if usable else 'are not'} one TMA tensor",
+              G.usable(xv) == usable)
+        bm = W.row_class(rq * n_use)
+        W._GCFG_OVERRIDE[(n, k, bm)] = G.default_cfg(201024, k, bm, SMS)        # (the head's own configuration)
+        try:
+            y3 = W.w8_linear(xv, h8)
+            # the same rows gathered, through the kernel the strided rows took (the Triton one when not usable)
+            y2 = W.w8_linear(xv.reshape(-1, k).contiguous(), h8, _kind="gluon" if usable else "triton")
+            model = type("M", (), {})()
+            model._ink2_w8_head = h8
+            yb = W.base_logits_used(model, hidden, rq, 7, n_use)
+            worst, share = compare(y3, xv.reshape(-1, k), h8)
+            check(f"gview: {rq} requests, {n_use} of 7 rows: strided == gathered rows, bit for bit, within the "
+                  f"tolerance", torch.equal(y3, y2) and torch.equal(yb.reshape(-1, n), y2) and worst <= 1.0,
+                  f"worst {worst:.3f}")
+        finally:
+            W._GCFG_OVERRIDE.pop((n, k, bm), None)
+
+if GOK and "godd" in SECTIONS:
+    for n, k, m, cfg, b in ((200, 512, 5, (128, 128, 2, 2, 2), False), (72, 256, 1, (128, 64, 1, 2, 2), True),
+                            (640, 1024, 33, (256, 64, 4, 4, 2), False), (130, 768, 128, (256, 128, 3, 2, 3), True),
+                            (384, 2048, 64, (128, 128, 16, 2, 2), False), (201024, 256, 16, (256, 128, 1, 2, 2), True),
+                            (201024, 256, 1, (128, 128, 1, 2, 2), True)):
+        run_gluon("godd", n, k, m, cfg, bias=b, truncate=False)
+
+if GOK and "gsync" in SECTIONS:
+    names = ("item", "tolist", "__bool__", "__int__", "__float__", "cpu", "numpy")
+    saved = {nm: getattr(torch.Tensor, nm) for nm in names}
+    saved_sync = torch.cuda.synchronize
+    cases = []
+    for name, n, k, b in SHAPES:
+        for m in (8, 128):
+            for cfg in gcfgs(n, k, m):
+                n2 = min(n, 4 * cfg[0])
+                cases.append((W.W8.of(weight(n2, k)), acts(m, k), (torch.randn(n2, device=DEV).to(torch.bfloat16)
+                                                                   if b else None), cfg))
+    W.reserve(DEV, sorted({(c[0].n, c[0].k) for c in cases}))
+    for w8, x, b, cfg in cases:                  # (compiled before the check: compiling may copy to the host)
+        W._GCFG_OVERRIDE[(w8.n, w8.k, W.row_class(x.shape[0]))] = tuple(cfg)
+        W.w8_linear(x, w8, b, _kind="gluon")
+        W._GCFG_OVERRIDE.pop((w8.n, w8.k, W.row_class(x.shape[0])))
+    torch.cuda.synchronize()
+    ws = tuple(id(t) for t in W._WS[DEV])
+
+    def boom(*a, **kw):
+        raise RuntimeError("host synchronisation in the graph path")
+    err = None
+    try:
+        for nm in names:
+            setattr(torch.Tensor, nm, boom)
+        torch.cuda.synchronize = boom
+        for w8, x, b, cfg in cases:
+            W._GCFG_OVERRIDE[(w8.n, w8.k, W.row_class(x.shape[0]))] = tuple(cfg)
+            W.w8_linear(x, w8, b, _kind="gluon")
+            W._GCFG_OVERRIDE.pop((w8.n, w8.k, W.row_class(x.shape[0])))
+    except Exception as e:  # noqa: BLE001
+        err = e
+    finally:
+        for nm, f in saved.items():
+            setattr(torch.Tensor, nm, f)
+        torch.cuda.synchronize = saved_sync
+    check("gsync: the Gluon path (every shape, 8 and 128 rows) does no host synchronisation", err is None,
+          repr(err or ""))
+    check("gsync: no new workspace in those calls", ws == tuple(id(t) for t in W._WS[DEV]))
+
+if GOK and "ggraph" in SECTIONS:
+    for name, n, k, b in SHAPES:
+        for m in GROWS[name]:
+            cfg = gcfgs(n, k, m)[0]
+            w8 = W.W8.of(weight(n, k, outliers=False))
+            bias = torch.randn(n, device=DEV).to(torch.bfloat16) if b else None
+            x = acts(m, k)
+            bm = W.row_class(m)
+            W._GCFG_OVERRIDE[(n, k, bm)] = tuple(cfg)
+            try:
+                W.reserve(DEV, [(n, k)])
+                eager = W.w8_linear(x, w8, bias, _kind="gluon")
+                s = torch.cuda.Stream()
+                s.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(s):
+                    W.w8_linear(x, w8, bias, _kind="gluon")
+                torch.cuda.current_stream().wait_stream(s)
+                g = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(g):
+                    out = W.w8_linear(x, w8, bias, _kind="gluon")
+                same = True
+                for _ in range(3):
+                    out.zero_()
+                    g.replay()
+                    torch.cuda.synchronize()
+                    same &= torch.equal(out, eager)
+                check(f"ggraph {name} M={m} cfg {cfg}: 3 replays == eager", same and int(W._WS[DEV][1].abs().sum()) == 0)
+            finally:
+                W._GCFG_OVERRIDE.pop((n, k, bm), None)
+            del w8
 
 print(f"{'ALL PASS' if not FAIL else f'{len(FAIL)} FAILED: ' + ', '.join(FAIL)} ({time.time() - T0:.0f} s)")
 sys.exit(1 if FAIL else 0)

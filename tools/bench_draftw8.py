@@ -6,10 +6,13 @@ up to 32 rows, cuBLAS above; the fold: torch.addmm with its bias) and the int8 k
 configuration. Timing: a CUDA graph of G calls that rotate over enough copies of the weight to exceed three times the
 L2 cache (every call reads its weight from HBM, as in a decode step), replayed 3 times to warm, then 7 timed replays;
 the median per call. Every candidate's output is checked against a float64 reference before it can win.
+On Blackwell GPUs also the Gluon kernel (ink2/draftw8g.py) with draftw8g.candidates' configurations per row class (up
+to 128 rows); the JSON's "gbest" holds its best configuration per (N, K, row class) next to the Triton kernel's "best".
    In the serving image, with this repository mounted, on the GB300 alone:
-     python3 -I tools/bench_draftw8.py [--quick] [--wide] [--out results.json] [shape ...]
-   --quick: the configuration the kernel would pick today only; --wide: more stage counts for the 8-row calls.
-   Prints a table and the best configuration of every (N, K, row class) as a _CFG literal."""
+     python3 -I tools/bench_draftw8.py [--quick] [--wide] [--no-gluon] [--gluon-only] [--out results.json] [shape ...]
+   --quick: the configuration the kernel would pick today only; --wide: more stage counts for the 8-row calls;
+   --gluon-only: the bf16 path and the Gluon kernel (the Triton kernel's sweep from an earlier JSON, --triton FILE).
+   Prints a table and the best configuration of every (N, K, row class) as a _CFG literal (and _GCFG)."""
 import json
 import math
 import os
@@ -24,8 +27,12 @@ from ink2 import draftw8 as W  # noqa: E402
 
 QUICK = "--quick" in sys.argv
 WIDE = "--wide" in sys.argv
+NO_GLUON = "--no-gluon" in sys.argv
+GLUON_ONLY = "--gluon-only" in sys.argv
 OUT = next((sys.argv[i + 1] for i, a in enumerate(sys.argv) if a == "--out"), None)
-ARGS = [a for i, a in enumerate(sys.argv[1:], 1) if not a.startswith("--") and sys.argv[i - 1] != "--out"]
+TRITON_JSON = next((sys.argv[i + 1] for i, a in enumerate(sys.argv) if a == "--triton"), None)
+ARGS = [a for i, a in enumerate(sys.argv[1:], 1)
+        if not a.startswith("--") and sys.argv[i - 1] not in ("--out", "--triton")]
 DEV = torch.device("cuda")
 SHAPES = [("qkv", 8192, 4608, False), ("o", 4608, 6144, False), ("gate_up", 36864, 4608, False),
           ("down", 4608, 18432, False), ("kv_ctx", 2048, 4608, False), ("head", 201024, 4608, False),
@@ -160,11 +167,77 @@ def check(y, x, w8, bias):
     return worst
 
 
+def gluon_ok():
+    return not NO_GLUON and W._G is not None and W._gluon_arch(DEV)
+
+
+def gprecompile(cfgs, n, k, x, w8, bias):
+    """compile the Gluon candidates on a few threads before anything is timed (no launches)"""
+    import concurrent.futures as cf
+    cvt, ptxas = W._cvt(DEV)
+    ws_p, ws_c = W._WS[DEV]
+    out = torch.empty((x.shape[0], n), dtype=torch.bfloat16, device=DEV)
+
+    def one(cfg):
+        W._G.launch(x, w8, bias, out, cfg, ws_p, ws_c, cvt, W.PDL, W.WS_ROWS, warmup=True)
+    with W._ptxas(ptxas), cf.ThreadPoolExecutor(4) as ex:
+        list(ex.map(one, cfgs))
+
+
+def gsweep(name, n, k, m, x, w8, w8s, c8, g, bias, gswept, row):
+    """the Gluon kernel at this row count: every candidate of a row class not swept yet, else the class's best and
+    the default; each checked against the reference before it is timed"""
+    bm = W.row_class(m)
+    if bm in gswept:
+        cands = [gswept[bm]] + [c for c in W._G.candidates(n, k, bm, SMS)[:1] if c != gswept[bm]]
+    else:
+        cands = W._G.candidates(n, k, bm, SMS)
+        if QUICK:
+            cands = cands[:1]
+        for cfg in cands:               # (the workspace and counters of every candidate, before any timing)
+            W._GCFG_OVERRIDE[(n, k, bm)] = cfg
+            W.reserve(DEV, [(n, k)])
+            W._GCFG_OVERRIDE.pop((n, k, bm), None)
+        try:
+            gprecompile(cands, n, k, x, w8, bias)
+        except Exception as e:  # noqa: BLE001
+            print(f"  gluon precompile: {e!r}"[:300], flush=True)
+    res = []
+    for cfg in cands:
+        W._GCFG_OVERRIDE[(n, k, bm)] = cfg
+        try:
+            W.reserve(DEV, [(n, k)])
+            y = W.w8_linear(x, w8, bias, _kind="gluon")
+            torch.cuda.synchronize()
+            err = check(y, x, w8, bias)
+            cnt = int(W._WS[DEV][1].abs().sum())
+            t8 = timed([lambda i=i: W.w8_linear(x, w8s[i % c8], bias, _kind="gluon") for i in range(g)])
+        except Exception as e:  # noqa: BLE001
+            print(f"  {name} M={m} gluon cfg {cfg}: FAILED {e!r}"[:300], flush=True)
+            continue
+        finally:
+            W._GCFG_OVERRIDE.pop((n, k, bm), None)
+        ok = err <= 1.0 and cnt == 0
+        res.append({"cfg": list(cfg), "us": t8, "TBs": w8.nbytes() / t8 / 1e6, "err": err, "ok": ok})
+        if not ok:
+            print(f"  {name} M={m} gluon cfg {cfg}: WRONG (err {err:.3f} of the tolerance, counters {cnt})", flush=True)
+    row["gluon"] = res
+    good = [r for r in res if r["ok"]]
+    if good:
+        b = min(good, key=lambda r: r["us"])
+        row["gbest"] = b
+        if bm not in gswept:
+            gswept[bm] = tuple(b["cfg"])
+    return good
+
+
 def main():
     from vllm.models.inkling2.ops.linear import linear as img_linear
-    results, best = {}, {}
+    results, best, gbest = {}, {}, {}
+    prior = json.load(open(TRITON_JSON)) if TRITON_JSON else None
     print(f"GPU {torch.cuda.get_device_name(DEV)}: {SMS} SMs, L2 {L2 / 2**20:.0f} MiB; int8 -> bf16 by "
-          f"{['plain', 'fp32 sequence', 'packed unpack'][W._cvt(DEV)[0]]}", flush=True)
+          f"{['plain', 'fp32 sequence', 'packed unpack'][W._cvt(DEV)[0]]}; Gluon kernel "
+          f"{'on' if gluon_ok() else 'off'}", flush=True)
     for name, n, k, has_bias in SHAPES:
         if ARGS and name not in ARGS:
             continue
@@ -176,7 +249,7 @@ def main():
         w8s = [w8] + [W.W8(w8.q.clone(), w8.scale.clone()) for _ in range(c8 - 1)]
         W.reserve(DEV, [(n, k)])
         results[name] = {}
-        swept, ranked = {}, []
+        swept, ranked, gswept = {}, [], {}
         order = sorted(ROWS[name], key=lambda m: (W.row_class(m) not in (8, 128), -m))
         for m in order:
             x = (torch.randn(m, k, device=DEV)).to(torch.bfloat16)
@@ -187,7 +260,12 @@ def main():
                 t16 = timed([lambda i=i: img_linear(x, wbs[i % cb]) for i in range(g)])
             row = {"bf16_us": t16, "bf16_TBs": n * k * 2 / t16 / 1e6, "int8": []}
             bm = W.row_class(m)
-            if bm in swept:             # another row count of a class already swept: its best and the default
+            if GLUON_ONLY:              # the Triton kernel's numbers from the earlier sweep
+                old = (prior or {}).get("results", {}).get(name, {}).get(str(m), {})
+                if "best" in old:
+                    row["int8"] = [old["best"]]
+                cands = []
+            elif bm in swept:           # another row count of a class already swept: its best and the default
                 cands = [swept[bm]] + [c for c in candidates(n, k, bm, [])[:1] if c != swept[bm]]
             else:
                 cands = candidates(n, k, bm, ranked)
@@ -232,20 +310,32 @@ def main():
                         finally:
                             W._CFG_OVERRIDE.pop((n, k, bm), None)
                     W._CVT_FORCE[:] = []
-            good = [r for r in row["int8"] if r["ok"]]
+            good = [r for r in row["int8"] if r.get("ok", True)]
             if good and bm not in swept:    # the class's configuration: the winner at its swept row count
                 swept[bm] = tuple(min(good, key=lambda r: r["us"])["cfg"])
                 best[(n, k, bm)] = (swept[bm], min(r["us"] for r in good))
                 for r in sorted(good, key=lambda r: r["us"])[:3]:
                     if tuple(r["cfg"]) not in ranked:
                         ranked.append(tuple(r["cfg"]))
+            ggood = []
+            if gluon_ok() and m <= W.G_ROWS:
+                fresh = bm not in gswept
+                ggood = gsweep(name, n, k, m, x, w8, w8s, c8, g, bias, gswept, row)
+                if ggood and fresh:
+                    gb = min(ggood, key=lambda r: r["us"])
+                    gbest[(n, k, bm)] = (tuple(gb["cfg"]), gb["us"])
             if good:
                 b = min(good, key=lambda r: r["us"])
                 row["best"] = b
                 d = row["int8"][0]
+                gtxt = ""
+                if ggood:
+                    gb = row["gbest"]
+                    gtxt = (f" | gluon {gb['us']:7.1f} us ({gb['TBs']:.2f} TB/s) cfg {tuple(gb['cfg'])} | "
+                            f"{t16 / gb['us']:.2f}x")
                 print(f"{name:8s} N={n:6d} K={k:5d} M={m:3d}: bf16 {t16:7.1f} us ({row['bf16_TBs']:.2f} TB/s) | "
                       f"int8 default {d['us']:7.1f} us ({d['TBs']:.2f} TB/s) | best {b['us']:7.1f} us "
-                      f"({b['TBs']:.2f} TB/s) cfg {tuple(b['cfg'])} | {t16 / b['us']:.2f}x", flush=True)
+                      f"({b['TBs']:.2f} TB/s) cfg {tuple(b['cfg'])} | {t16 / b['us']:.2f}x{gtxt}", flush=True)
             else:
                 print(f"{name:8s} N={n:6d} K={k:5d} M={m:3d}: bf16 {t16:7.1f} us; no int8 configuration passed",
                       flush=True)
@@ -253,12 +343,16 @@ def main():
         del wbs, w8s, wb, w8
         torch.cuda.empty_cache()
     print("_CFG = {" + ", ".join(f"({n}, {k}, {bm}): {cfg}" for (n, k, bm), (cfg, _) in sorted(best.items())) + "}")
+    print("_GCFG = {" + ", ".join(f"({n}, {k}, {bm}): {cfg}" for (n, k, bm), (cfg, _) in sorted(gbest.items())) + "}")
     step_estimate(results)
     if OUT:
         with open(OUT, "w") as f:
             json.dump({"gpu": torch.cuda.get_device_name(DEV), "sms": SMS, "l2": L2, "cvt": W._cvt(DEV)[0],
                        "results": results,
-                       "best": {f"{n},{k},{bm}": list(cfg) for (n, k, bm), (cfg, _) in best.items()}}, f, indent=1)
+                       "best": {f"{n},{k},{bm}": list(cfg) for (n, k, bm), (cfg, _) in best.items()},
+                       "best_us": {f"{n},{k},{bm}": us for (n, k, bm), (_, us) in best.items()},
+                       "gbest": {f"{n},{k},{bm}": list(cfg) for (n, k, bm), (cfg, _) in gbest.items()},
+                       "gbest_us": {f"{n},{k},{bm}": us for (n, k, bm), (_, us) in gbest.items()}}, f, indent=1)
 
 
 def step_estimate(results):
@@ -268,7 +362,10 @@ def step_estimate(results):
         row = results.get(name, {}).get(m)
         if row is None:
             return None
-        return row["bf16_us"] if kind == "bf16" else row.get("best", {}).get("us")
+        if kind == "bf16":
+            return row["bf16_us"]
+        us = [r["us"] for r in (row.get("best"), row.get("gbest")) if r]    # (the faster int8 kernel)
+        return min(us) if us else None
     for prof, uses in (("rtx-fast", {1: 3, 2: 1, 4: 1, 8: 1, 16: 1}), ("gb300", {1: 2, 2: 2, 4: 2})):
         for r, n_use in uses.items():
             tot = {}
