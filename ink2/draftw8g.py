@@ -173,20 +173,22 @@ def _g8_epilogue(acc_tmem, acc_ready, S, B, Y, P, C, M, pid_n, pid_s, n0, N: gl.
     for t in gl.static_range(MT):
         n = n0 + t * 128 + rows
         nmask = n < N
-        sc = gl.load(S + n, mask=nmask, other=0.0)
-        if HAS_BIAS:
-            bias = gl.load(B + n, mask=nmask, other=0.0).to(gl.float32)
+        if SPLIT == 1:
+            sc = gl.load(S + n, mask=nmask, other=0.0)
+            if HAS_BIAS:
+                bias = gl.load(B + n, mask=nmask, other=0.0).to(gl.float32)
         for c in gl.static_range(NP // EPN):
             acc = acc_tmem.index(t).slice(c * EPN, EPN).load(reg)
             m = c * EPN + cols
             mask = nmask[:, None] & (m < M)[None, :]
+            offs = m.to(gl.int64)[None, :] * N + n[:, None]
             if SPLIT == 1:
                 y = acc * sc[:, None]
                 if HAS_BIAS:
                     y = y + bias[:, None]
-                gl.store(Y + m.to(gl.int64)[None, :] * N + n[:, None], y.to(gl.bfloat16), mask=mask)
+                gl.store(Y + offs, y.to(gl.bfloat16), mask=mask)
             else:
-                gl.store(P + (pid_s * WS + m).to(gl.int64)[None, :] * N + n[:, None], acc, mask=mask)
+                gl.store(P + pid_s * (WS * N) + offs, acc, mask=mask)
     if SPLIT > 1:
         # The partial sums are in the workspace. The call's rows are cut into SPLIT slices; each share counts its
         # arrival on every slice (one counter per slice, starting with slice pid_s), and the share that arrives last
@@ -212,14 +214,16 @@ def _g8_epilogue(acc_tmem, acc_ready, S, B, Y, P, C, M, pid_n, pid_s, n0, N: gl.
                         if (c * EPN < m_hi) & (c * EPN + EPN > m_lo):
                             m = c * EPN + cols
                             mask = nmask[:, None] & ((m >= m_lo) & (m < m_hi))[None, :]
-                            tot = gl.zeros([128, EPN], gl.float32, reg)
-                            for s in gl.static_range(SPLIT):
-                                tot += gl.load(P + (s * WS + m).to(gl.int64)[None, :] * N + n[:, None], mask=mask,
-                                               other=0.0, cache_modifier=".cg")
+                            offs = m.to(gl.int64)[None, :] * N + n[:, None]
+                            # share 0, then 1 .. SPLIT-1 in order (a loop: the shares' addresses differ by a
+                            # constant, the offsets stay in registers)
+                            tot = gl.load(P + offs, mask=mask, other=0.0, cache_modifier=".cg")
+                            for s in range(1, SPLIT):
+                                tot += gl.load(P + s * (WS * N) + offs, mask=mask, other=0.0, cache_modifier=".cg")
                             y = tot * sc[:, None]
                             if HAS_BIAS:
                                 y = y + bias[:, None]
-                            gl.store(Y + m.to(gl.int64)[None, :] * N + n[:, None], y.to(gl.bfloat16), mask=mask)
+                            gl.store(Y + offs, y.to(gl.bfloat16), mask=mask)
                 gl.store(C + pid_n * SPLIT + jj, 0)
 
 
@@ -401,12 +405,13 @@ def _stages(n, k, bn, bk, split, np_, xst, depth=112 * 1024):
     return wst
 
 
-def _split_for(n, k, bn, bk, sms):
-    """the K shares that fill the GPU in one wave: the largest SPLIT with tiles x SPLIT <= SMs (1 for wide shapes)"""
+def _split_for(n, k, bn, bk, sms, per_sm=1):
+    """the K shares that fill the GPU in one wave: the largest SPLIT with tiles x SPLIT <= SMs x per_sm (1 for wide
+    shapes)"""
     tiles = -(-n // bn)
     best = 1
     for s in range(1, k // bk + 1):
-        if k % (s * bk) == 0 and tiles * s <= sms:
+        if k % (s * bk) == 0 and tiles * s <= sms * per_sm:
             best = s
     return best
 
@@ -440,5 +445,14 @@ def candidates(n, k, bm, sms):
         for split in [s1] + lower[-1:]:
             cfg = (bn, bk, split, _stages(n, k, bn, bk, split, np_, xst), xst)
             if _fits(n, k, cfg, np_) and cfg not in out:
+                out.append(cfg)
+        # narrow shapes: twice the CTAs, small enough for two per SM (shared memory <= 110 KB, tensor memory <= 256
+        # columns): every SM streams where one CTA per SM leaves some idle (qkv: 64 tiles x 2 shares on 152 SMs)
+        s2 = _split_for(n, k, bn, bk, sms, 2)
+        if mt == 1 and s2 > s1 and np_ + AST * bk // 2 <= 256:
+            xst2 = 2
+            wst2 = _stages(n, k, bn, bk, s2, np_, xst2, depth=110 * 1024 - xst2 * np_ * bk * 2)
+            cfg = (bn, bk, s2, wst2, xst2)
+            if wst2 * bn * bk + xst2 * np_ * bk * 2 <= 110 * 1024 and _fits(n, k, cfg, np_) and cfg not in out:
                 out.append(cfg)
     return out

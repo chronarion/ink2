@@ -458,8 +458,8 @@ def model_product(x, q, scale, bias, cfg, last_order):
         else:
             last = last_order[pid_n]                    # (which share arrives last does not enter the sum)
             assert 0 <= last < split
-            tot = np.zeros_like(parts[0])
-            for s in range(split):
+            tot = parts[0].copy()                       # share 0's partial, then 1 .. SPLIT-1 added in order
+            for s in range(1, split):
                 tot = (tot + parts[s]).astype(np.float32)
         yy = (tot * scale[None, r0:r1]).astype(np.float32)
         if bias is not None:

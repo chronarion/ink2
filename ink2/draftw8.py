@@ -45,6 +45,11 @@ into a bf16 temporary and take the image's linear; larger weights would be multi
 Tile configurations per (N, K, row class) come from _CFG (filled from the GPU sweep, tools/bench_draftw8.py) or the
 heuristic _default_cfg; INK2_DRAFT_W8_CFG=<json> overrides them ({"N,K,BM": [BN, BK, SPLIT, warps, stages, SWAP,
 WSPEC]}).
+
+On Blackwell GPUs (sm_100 / sm_103) a second kernel can take a (N, K, row class): ink2/draftw8g.py (Gluon; the
+weight's rows as tcgen05's M, the widened weight in tensor memory, see its docstring), where _GCFG or the file's
+{"g:N,K,BM": [BN, BK, SPLIT, weight stages, activation stages]} has an entry; calls it cannot take (more than 128
+rows, activations that are not one TMA tensor) keep the Triton kernel. INK2_DRAFT_W8_GLUON=0 never uses it.
 INK2_DRAFT_W8_CVT=auto | unpack | fp32 | plain picks the widening sequence (auto: the unpack where possible)."""
 import contextlib
 import functools
@@ -493,6 +498,8 @@ def reserve(device, shapes):
         return
     assert not (device.type == "cuda" and torch.cuda.is_current_stream_capturing()), \
         "INK2_DRAFT_W8: workspace first reserved inside a CUDA graph capture"
+    if have is not None:                # (never smaller than before: other shapes' calls use it too)
+        need_p, need_c = max(need_p, have[0].numel()), max(need_c, have[1].numel())
     p = torch.empty(max(need_p, 1), dtype=torch.float32, device=device)
     c = torch.zeros(max(need_c, 1), dtype=torch.int32, device=device)
     _WS[device] = (p, c)
