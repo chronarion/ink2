@@ -5,7 +5,9 @@ the image's methods and with INK2_DRAFT_FUSE's, from the same state:
   - the drafter's forward (embedding, 5 layers, final norm): every attention call's inputs (q, the layer's cache),
     the output rows;
   - the trimmed sampling loop (ink2/draftw.py, with INK2_DRAFT_W8's int8 head and fold): the cached draft logits and
-    the drafts, at 1 request (3 positions) and 3 requests (1 position).
+    the drafts, at 1 request (3 positions) and 3 requests (1 position);
+  - the same step with the drafter's cache not the 8-bit kind (KV_BITS=16 in the server): the context step and the
+    attention take the image's code and stores, the embedding and the sampling stay fused: the image's results.
 The attention is replaced in both runs (it records its inputs and returns q), and so are the products and
 flashinfer's norms (torch code); without a GPU also the image's kernels that need libdevice (its 8-bit store, gate,
 soft-cap, SiLU), and the fused kernels run in Triton's interpreter. With a GPU (--gpu) the image's Triton kernels are
@@ -199,7 +201,10 @@ def run(dev, gpu):
             m.weight.data = w[None].clone()
             return m
 
+    writes = []                                     # the image's K / V stores (context step and layers)
+
     def _write_kv(self, k, v, slot_mapping):
+        writes.append(1)
         kv8.store_rows(k, v, self.attn.kv_cache, slot_mapping)
     DS.Inkling2DraftSelfAttention._write_kv = _write_kv
 
@@ -356,25 +361,34 @@ def run(dev, gpu):
         draftw._STEP["w"] = width
         state0 = [r_.clone() for r_ in raws]
         out = {}
-        for name, which, markov in (("image", orig, True), ("fused", fused, True), ("fused-m0", fused, False)):
+        draft8 = kv8.DRAFT
+        # fused-kv16: the drafter's cache not the 8-bit kind (KV_BITS=16 in the server): the context step and the
+        # layers' attention take the image's code (its K / V stores), the embedding and the sampling stay fused. The
+        # cache here keeps the 8-bit layout and the image's stores write it, so the result must be the image's; no
+        # synchronisation check in that run (the CPU stand-in of the image's store reads a flag on the host)
+        for name, which, markov, kv16 in (("image", orig, True, False), ("fused", fused, True, False),
+                                          ("fused-m0", fused, False, False), ("fused-kv16", fused, True, True)):
             F.MARKOV = markov
+            kv8.DRAFT = draft8 and not kv16
             for r_, s0 in zip(raws, state0):
                 r_.copy_(s0)
             spec.f_rnn.zero_()
             spec.draft_logits.values.zero_()
             spec.draft_tokens.fill_(-7)
             calls.clear()
+            writes.clear()
             use(which)
-            with nosync(which is fused):
+            with nosync(which is fused and not kv16):
                 S.Inkling2DSparkSpeculator._prepare_graph_forward(spec, R, None)
             ctx_caches = [r_.clone() for r_ in raws]
             f_rnn = spec.f_rnn[:R].clone()
-            with nosync(which is fused):
+            with nosync(which is fused and not kv16):
                 hidden = model(spec.input_buffers.input_ids[:T], spec.input_buffers.positions[:T])
                 spec._sample_sequential(R, hidden)
             out[name] = dict(ctx=ctx_caches, f_rnn=f_rnn, calls=list(calls), caches=[r_.clone() for r_ in raws],
                              hidden=hidden.clone(), logits=spec.draft_logits.values.clone(),
-                             drafts=spec.draft_tokens[:R, :width].clone())
+                             drafts=spec.draft_tokens[:R, :width].clone(), writes=len(writes))
+        kv8.DRAFT = draft8
         use(fused)
         F.MARKOV = True
         a, b, b0 = out["image"], out["fused"], out["fused-m0"]
@@ -414,6 +428,26 @@ def run(dev, gpu):
                     f"({nl0} logits differ, rel. error {el0:.1e}; drafts {b0['drafts'].tolist()})"))
         res.append((f"integ R={R}: the drafts were written ({width} of {NSPEC} positions)",
                     bool((b["drafts"] >= 0).all()) and bool((b["logits"][1:R + 1, :width] != 0).any(-1).all()), ""))
+        k16 = out["fused-kv16"]
+        n16 = sum(int((x != y).sum()) for x, y in zip(a["caches"], k16["caches"]))
+        q16 = max((rel(y[0], x[0]) for x, y in zip(a["calls"], k16["calls"])), default=1.0)
+        same16 = len(k16["calls"]) == NL and all(torch.equal(x[2], y[2]) and torch.equal(x[3], y[3]) and x[4:] == y[4:]
+                                                 for x, y in zip(a["calls"], k16["calls"]))
+        e16 = (rel(k16["hidden"], a["hidden"]), rel(k16["logits"], a["logits"]))
+        # the context step is the image's in both runs (the same bits on either device); the stores: the image's in
+        # this run as many as in the image's run, none in the fused run
+        ok = (same16 and a["writes"] == k16["writes"] > 0 and b["writes"] == 0 and torch.equal(a["f_rnn"], k16["f_rnn"])
+              and all(torch.equal(x, y) for x, y in zip(a["ctx"], k16["ctx"])))
+        if not gpu:
+            ok &= (n16 == 0 and q16 == 0 and torch.equal(a["hidden"], k16["hidden"])
+                   and torch.equal(a["logits"], k16["logits"]) and torch.equal(a["drafts"], k16["drafts"]))
+        else:
+            ok &= n16 <= c_all // 50 and q16 < 2e-2 and e16[0] < 2e-2 and e16[1] < 2e-2
+        res.append((f"integ R={R}: with the drafter's cache not 8-bit (KV_BITS=16) the context step and attention take "
+                    f"the image's code, the embedding and the sampling stay fused: the same as the image's", ok,
+                    f"(K / V stores image {a['writes']}, fused {b['writes']}, this run {k16['writes']}; cache bytes "
+                    f"differing {n16}, q rel. error {q16:.1e}, output / logits rel. error {e16[0]:.1e} / {e16[1]:.1e}; "
+                    f"drafts {k16['drafts'].tolist()})"))
         if gpu:
             res.extend(graph_check(spec, model, raws, R, T, draftw, S))
     return res

@@ -9,15 +9,18 @@ even here, as the GPU does) or torch references of the same arithmetic:
   - ctxkv: the context keys / values of 5 layers (their own caches and slot rows) == RMSNorm + the image's RoPE +
     the encoding;
   - embed: residual and layer 0's normed input == the torch reference (embedding row, its RMSNorm, mask rows);
-  - markov: the Markov step (zero state + anchors at step 0, ping-pong states after) == the torch reference of the
-    image's step (cat, fp32 product + context, the gate's bf16 roundings); the sampling positions / slots written
-    position-major; the previous draft written into draft_tokens;
+  - markov: the Markov step (zero state + anchors at step 0, ping-pong states after; 1-5 sampled positions) against
+    the torch reference of the image's step (cat, product + context, the gate's bf16 roundings): on the CPU at most a
+    few values one bf16 step apart (the product's sums in another order), on the GPU within a small absolute error;
+    the sampling positions / slots written position-major; the previous draft written into draft_tokens;
   - mctx: the recurrent head's context of the sampled positions (one kernel) == the image's
     Inkling2MarkovHead.context (fp32 sums in another order);
   - fold: the int8 fold with the soft-cap epilogue == the int8 fold, then the image's add_softcap arithmetic;
   - integ: one draft step of a small drafter built from the image's own classes (dspark.py, speculator.py, draftw's
     sampling loop): the image's methods against the fused ones on the same inputs: f_rnn, every layer's 8-bit cache
-    (context and block rows), the attention's inputs, the drafter's output, the draft logits cache and the drafts.
+    (context and block rows), the attention's inputs, the drafter's output, the draft logits cache and the drafts;
+    also with the drafter's cache not 8-bit (KV_BITS=16: the context step and the attention fall back to the image's
+    code, the embedding and the sampling stay fused).
    CPU (Triton's interpreter), in the serving image, this repository mounted, one core:
      CUDA_VISIBLE_DEVICES= TRITON_INTERPRET=1 python3 -I tools/test_draftfuse.py [sections]
    GPU: python3 -I tools/test_draftfuse.py --gpu [sections]"""
@@ -308,7 +311,8 @@ if "markov" in SECTIONS:
   for RANK in (256, 64):
     w1 = bf(V, RANK, scale=0.5)
     wr = bf(3 * RANK, 2 * RANK + 2 * HID, scale=0.05)
-    for R, NUSE in (((1, 3), (4, 1), (16, 1), (16, 2)) if RANK == 256 else ((3, 2),)):
+    # (1, 5): INK2_DRAFT_CUT=1's widest step (up to 5 drafts at one request)
+    for R, NUSE in (((1, 3), (1, 5), (4, 1), (16, 1), (16, 2)) if RANK == 256 else ((3, 2),)):
         ids = torch.randint(0, V, (8 * 64,), dtype=torch.int32, device=DEV)
         anchor = torch.arange(64, device=DEV) * 8
         ctx = torch.randn(NSPEC, R, 3 * RANK, device=DEV)
@@ -352,8 +356,11 @@ if "markov" in SECTIONS:
                 ok_pos = torch.equal(pos_t, pos_in[src] - 1) and torch.equal(idx_t, idx_in[src])
         ok_dt &= bool((dt[R:] == -5).all()) and (NUSE == 1 or bool((dt[:R, NUSE - 1:] == -5).all()))
         tot = 2 * NUSE * R * RANK
-        ok = (ndiff == 0) if not GPU else (err <= 2.0 ** -5 and big <= max(2, tot // 200) and again)
-        check(f"markov rank {RANK} R={R} n_use={NUSE}: state / latent == the image's step ({ndiff} of {tot} differ, "
+        # the kernel sums the product in fp32 in its own order, the reference in float64: a value at a bf16 rounding
+        # boundary can round one step apart (rare: 0 or 1 in these cases, depending on the random inputs)
+        ok = (ndiff <= max(2, tot // 2000) and worst <= 1) if not GPU else (
+            err <= 2.0 ** -5 and big <= max(2, tot // 200) and again)
+        check(f"markov rank {RANK} R={R} n_use={NUSE}: state / latent as the image's step ({ndiff} of {tot} differ, "
               f"largest {worst} bf16 steps, largest absolute error {err:.2e}, {big} above 2^-6; repeat identical "
               f"{again})" + (f" [{'; '.join(where)[:400]}]" if where else ""), ok)
         check(f"markov R={R}: positions - 1 / request slots position-major; previous drafts into draft_tokens",
