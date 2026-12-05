@@ -276,6 +276,22 @@ kernels' tests give the same bits wherever the bound between GPU and Grace memor
   looks at the token it is about, only at how sure the draft model was, so the text keeps the full model's own
   probabilities. It is a trade: ordinary conversations get about 4% faster, text the draft model finds hard gets
   1-4% slower (the benchmark's essay prompt), so it is off by default.
+- **The draft model reads 8-bit weights.** At every step that drafts, the draft model reads its weights from GPU
+  memory: its five layers (3.3 GB in 16 bits) and the full model's output projection, which gives its first guesses
+  (1.85 GB). Its largest weights are now kept as 8-bit numbers with one scale per row: the first projection of each
+  layer's feed-forward part (in `gb300` also the second), the projection of its sequential head (the part that adjusts
+  each guess to the one before it), and a copy of the output projection (the full model keeps its own 16-bit one). The
+  numbers it multiplies them with stay in 16 bits and the products are added in 32 bits, so the only change is that
+  each weight is rounded to one of 255 levels of its row. The output projection is also applied only to the positions
+  a step checks. A kernel of its own widens the 8-bit numbers to 16 bits as it reads them, one instruction for two.
+  The full model checks every token the draft model proposes and keeps its own probabilities, so what can change is
+  only how many proposals are accepted, and that stayed the same on code, chat, Chinese, math and prose (tokens per
+  step at one request: 2.55 before and 2.56 after in `rtx-fast`, 2.25 and 2.25 in `gb300`). Decode steps per
+  second at 1 / 4 / 8 / 16 requests: +3.7 / +3.4 / +0.7 / +0.6% in `rtx-fast`, +3.3 / +2.2% at 1 / 4 in `gb300`;
+  unrelated conversations +0.4 / +2.4 / +2.2 / +1.4% and +2.7 / +4.3%. `gb300`'s KV cache grows by 1.4% (16,000
+  tokens); in `rtx-fast` the 8-bit copy of the output projection takes the memory the layers free. The other weights
+  stay in 16 bits: with 8-16 requests the 8-bit kernel is slower than the 16-bit one for them (`INK2_DRAFT_W8`,
+  `INK2_DRAFT_W8_ONLY`).
 - **The expert set follows the text.** While serving, routing counts are kept for every expert (at no extra cost).
   Every 8 steps an expert that the current text uses a lot can replace a little-used one in GPU memory (up to 16 per 8
   steps in `gb300`, 4 in the other profiles), but only if it is likely to pay back the copy, judged with error margins
@@ -658,6 +674,8 @@ same mean log-likelihood.
   the top probability of each draft's distribution and cuts the rows of a step that is already drafted.
 - **8-bit attention projection**: the E4M3 format of Micikevicius et al., [FP8 Formats for Deep
   Learning](https://arxiv.org/abs/2209.05433), computed with cuBLAS through FlashInfer.
+- **The draft model's 8-bit weights**: one absolute-maximum scale per row as in LLM.int8() (Dettmers, Lewis, Belkada &
+  Zettlemoyer, [arXiv:2208.07339](https://arxiv.org/abs/2208.07339)), here on the weights only.
 - **8-bit keys and values**: the shared power-of-two scale per block of 32 numbers is the microscaling (MX) format of
   Rouhani et al., [Microscaling Data Formats for Deep Learning](https://arxiv.org/abs/2310.10537).
 - **The custom DeepGEMM megakernel**: DeepGEMM (DeepSeek,
@@ -768,6 +786,8 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `INK2_DRAFT_FP8` | 0 | 1: the drafter's dense layers in 8 bits (1.5 GB more KV cache, slightly fewer drafts accepted) |
 | `INK2_DRAFT_CUT` | 0 | 1 (`rtx-fast`): at one request the server drafts up to `INK2_DRAFT_CUT_DRAFTS` (5) tokens and a step checks only the drafts whose rows are likely to yield a token (`INK2_DRAFT_CUT_TAU`, 0.16: the smallest chance worth a row). Ordinary conversations about +4%, the benchmark's essay prompt -1 to -4%; with 4 drafts about even on both |
 | `INK2_DRAFT_TRIM` | 1 | the draft model samples only the positions a step can check (0: all 7; the outputs are the same either way) |
+| `INK2_DRAFT_W8` | 1 with drafting | the draft model's largest weights in 8 bits with one scale per row, the numbers it multiplies them with in 16 bits (`ink2/draftw8.py`): the text is the full model's either way, only how many drafts are accepted can change; 0: its 16-bit weights. Off without drafting (`SPEC=`) and with `INK2_DRAFT_FP8=1` |
+| `INK2_DRAFT_W8_ONLY` | `rtx-fast`, `long-rtx-fast`, `rtx`: `gate_up_proj,head,fold`; `gb300`: `gate_up_proj,down_proj,head,fold` | which weights `INK2_DRAFT_W8` converts, from `qkv_proj`, `kv_proj_ctx`, `o_proj`, `gate_up_proj`, `down_proj`, `head` (an 8-bit copy of the output projection for the draft model's first guesses) and `fold` (its sequential head's projection); empty: all of them. The defaults are those whose 8-bit product is faster at every number of requests the profile drafts for; what they free goes to the KV cache |
 | `INK2_ATTN_PAR` | `rtx-fast`: 1, others: 0 | 1: in the 8 full-attention layers the key and value projections run beside the query projection in steps of up to 8 rows (0: one after the other; the outputs are the same either way) |
 | `INK2_L2PUMP` | 0 | 1 (experiment): prefetch the next layer's 8-bit attention projection behind the megakernel (about +1.5% at one request; off because kernels of this kind have stalled a server, see `ink2/pump.py`) |
 | `INK2_BAND_EARLY` | 0 | 1 (`rtx-fast`): the RTX stages and rotates a step's rows while the routing kernel runs (about +1-2% at one request) |
@@ -816,6 +836,8 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `ink2/warmup.py` | `INK2_WARMUP`: the split-merge's and the route kernel's variants compiled at start-up |
 | `ink2/fa4warm.py` | `INK2_FA4_SPLITS`: the prompt attention's split-merge for the split counts a launch reaches, compiled at start-up |
 | `ink2/kvsched.py` | `INK2_KV_SCHED`: the second home's bookkeeping without walking null blocks |
+| `ink2/draftw8.py`, `tools/test_draftw8.py` | `INK2_DRAFT_W8`: the draft model's 8-bit weights and their kernel; its test, without a GPU through Triton's interpreter and with `--gpu` on the GPU (every weight's shape at every number of rows against a reference, every 8-bit number's widening, CUDA graphs) |
+| `tools/bench_draftw8.py` | the 8-bit kernel against the 16-bit one for every weight and number of rows, and the search for its tile sizes |
 | `bench/resume_ttft.py` | time to the first token of long new prompts, of long conversations that come back and of a growing agent conversation, with the outputs saved for comparing two servers |
 | `tools/test_attn_sub.py` | the prompt attention in pieces against the image's attention step: output, KV cache and convolution state bit for bit |
 | `tools/test_attn_pro.py` | those kernels, and the attention step with them, against the image's: KV cache, convolution state, clipped queries, relative-position logits and outputs bit for bit |
@@ -837,6 +859,7 @@ counts; `bench/` holds the checks and benchmarks. `rtx-fast`'s weights and place
 | `bench/qa.py`, `api_check.py`, `tools_check.py`, `order_check.py`, `burst_check.py`, `short_mixed_check.py`, `gsm8k_acc.py`, `needle.py`, `longcheck.py`, `logprob_check.py` | correctness checks |
 | `bench/mixed_bench.py`, `quick.sh`, `lil_full.sh`, `route_corpus.py` | benchmarks and the routing-count corpus driver |
 | `bench/greedy_compare.py` | greedy decode of fixed prompts with logprobs, to compare two builds token for token |
+| `bench/accept_kinds.py` | how many drafts are accepted on code, chat, Chinese, math and prose (prompts `mixed_bench.py` does not use), from the server's speculative-decoding counters |
 | `tools/trace_summary.py` | kernel time per device and stream from a vLLM torch-profiler trace |
 
 `bench/*` scripts that read text take a corpus JSON (`INK2_CORPUS`: `{"wikitext_test": [...], "no_robots_test":

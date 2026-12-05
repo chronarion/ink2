@@ -1,4 +1,4 @@
-"""INK2_DRAFT_W8=1 (experiment, off by default): the DSpark drafter reads its weights as int8, weight-only.
+"""INK2_DRAFT_W8=1 (ink2.sh's default whenever the profile drafts): the DSpark drafter reads int8 weights.
 
 The drafter (vllm/models/inkling2/dspark.py) streams per drafting step its five layers' bf16 weights (qkv 8192 x
 4608, o 4608 x 6144, gate_up 36864 x 4608, down 4608 x 18432, the context projection 2048 x 4608: 3.3 GB), the
@@ -23,7 +23,11 @@ this can change how many drafts are accepted, never what the model samples.
   result gets an int8 copy (its bf16 copy freed) and the step's addmm(fold_bias, latent, fold_weight.T) becomes the
   kernel with the bias in its epilogue.
 INK2_DRAFT_W8_HEAD=0 / INK2_DRAFT_W8_FOLD=0 keep the head's / the fold's bf16 products; INK2_DRAFT_W8_ONLY=<list>
-converts only the listed weights (below).
+converts only the listed weights (below). ink2.sh's defaults are the weights whose int8 product beats the bf16 one at
+every row count the profile drafts at (GB300 sweep 12-05): gate_up, the head copy and the fold for the profiles that
+draft at 1-16 requests (8-128 rows), and down too for gb300 (1-4 requests, 8-32 rows). Measured 12-05 against
+INK2_DRAFT_W8=0 on v1.13: rtx-fast decode steps +3.7 / +3.4 / +0.7 / +0.6% per second at 1 / 4 / 8 / 16 requests,
+gb300 +3.3 / +2.2% at 1 / 4; drafts accepted per step by kind of text within noise.
 
 The kernel (_w8_kernel, Triton): one program per BN output rows, K share and BM rows (BM 8 to 128 by the call's
 rows; masked loads of the rows past the call read nothing); the int8 tile is widened to bf16 in registers (the packed
