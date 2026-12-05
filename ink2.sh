@@ -328,7 +328,8 @@ export INK2_FWD_DROP=${INK2_FWD_DROP:-1} INK2_DRAFT_GRAPHS=${INK2_DRAFT_GRAPHS:-
 # scratch shares (ink2/arena.py): with KV_BITS=8 FIXED grows by what the scratch takes beyond them, and by C8 (the
 # 8-bit cache's other buffers and graphs, measured per profile as the rest of the 8-bit launch's FIXED).
 # INK2_DRAFT_W8 (the draft model's weights in int8, below) is not counted here: what it frees goes to the KV cache
-# (gb300's default subset 0.37 GiB; the KV cache is not traded for experts without the agent-traffic benchmark).
+# (the default subsets: gb300 0.68 GiB, the other profiles 0.55 GiB; the KV cache is not traded for experts without
+# the agent-traffic benchmark).
 # place_pick FIXED8 FIXED16 PEAK8 PEAK16 BLOCK_MiB DRAFT_BLOCKS WS8 WS16 C8 "GiB/GiB6:file ..." (largest first; the
 # last if none fits)
 place_pick() {
@@ -368,27 +369,38 @@ place_pick() {
   }'
 }
 # INK2_DRAFT_W8 (default 1 whenever the profile drafts; 0 turns it off; SPEC= leaves it off): the draft model reads
-# its largest weights as int8 with one scale per row, activations in bf16 (ink2/draftw8.py): only the weights whose
-# int8 product beats the bf16 one at every row count the profile drafts at (GB300 sweep 12-05; at 64-128 rows the int8
-# kernel is slower for qkv, o, down and kv_proj_ctx): rtx-fast, long-rtx-fast and rtx (1-16 requests) gate_up, an int8
-# copy of the LM head for the base logits (the target keeps its bf16 head) and the fold; gb300 (1-4 requests) those and
-# down. INK2_DRAFT_W8_ONLY=<list> picks others from qkv_proj, kv_proj_ctx, o_proj, gate_up_proj, down_proj, head, fold
-# (empty: all). Memory each converted weight frees: qkv 0.176, kv_proj_ctx 0.044, o 0.132, gate_up 0.791, down 0.396,
-# the fold 0.048 GiB; the head copy takes 0.863 GiB. Measured 12-05 against INK2_DRAFT_W8=0 (v1.13, adjacent boots):
-# rtx-fast decode steps/s +3.7 / +3.4 / +0.7 / +0.6% at 1 / 4 / 8 / 16 requests, unrelated conversations +0.4 / +2.4 /
-# +2.2 / +1.4%; gb300 +3.3 / +2.2% steps/s at 1 / 4, conversations +2.7 / +4.3%, KV cache +1.4%; drafts accepted per
-# step by kind of text (code, chat, Chinese, math, prose) within noise.
+# its largest weights as int8 with one scale per row, activations in bf16 (ink2/draftw8.py, and on the GB300 a Gluon
+# kernel, ink2/draftw8g.py, for the row counts where the sweep found it faster than the Triton one): only the weights
+# whose int8 product beats the bf16 one at every row count the profile drafts at (GB300 sweep 12-05, second window;
+# kv_proj_ctx loses at every row count, o_proj at 128 rows): rtx-fast, long-rtx-fast and rtx (1-16 requests) qkv,
+# gate_up, down, an int8 copy of the LM head for the base logits (the target keeps its bf16 head) and the fold; gb300
+# (1-4 requests) those and o. INK2_DRAFT_W8_ONLY=<list> picks others from qkv_proj, kv_proj_ctx, o_proj,
+# gate_up_proj, down_proj, head, fold (empty: all); INK2_DRAFT_W8_GLUON=0 keeps the Triton kernel for every call.
+# Memory each converted weight frees: qkv 0.176, kv_proj_ctx 0.044, o 0.132, gate_up 0.791, down 0.396, the fold
+# 0.048 GiB; the head copy takes 0.863 GiB. Measured 12-05 against INK2_DRAFT_W8=0 (v1.13, adjacent boots; 1.14's
+# set: gate_up, head, fold, gb300 also down, the Triton kernel): rtx-fast decode steps/s +3.7 / +3.4 / +0.7 / +0.6% at
+# 1 / 4 / 8 / 16 requests, unrelated conversations +0.4 / +2.4 / +2.2 / +1.4%; gb300 +3.3 / +2.2% steps/s at 1 / 4,
+# conversations +2.7 / +4.3%, KV cache +1.4%. 1.15's rtx-fast set against 1.14's (adjacent boots, the Gluon kernel
+# before its split-K fix): KV cache 3,150,429 -> 3,180,117 tokens, decode steps/s +1.0 / +0.4 / +0.7 / +0.6%; with
+# the fix the sweep puts the draft step's products 73 / 73 / 112 / 152 / 155 us below 1.14's at 1 / 2 / 4 / 8 / 16
+# requests. Drafts accepted per step by kind of text (code, chat, Chinese, math, prose) within noise.
 if [ -n "${SPEC:-}" ]; then INK2_DRAFT_W8=${INK2_DRAFT_W8:-1}; else INK2_DRAFT_W8=0; fi
 if [ "$INK2_DRAFT_W8" = 1 ] && [ -z "${INK2_DRAFT_W8_ONLY+set}" ]; then
-  if [ "$PROFILE_NAME" = gb300 ]; then INK2_DRAFT_W8_ONLY=gate_up_proj,down_proj,head,fold
-  else INK2_DRAFT_W8_ONLY=gate_up_proj,head,fold; fi
+  if [ "$PROFILE_NAME" = gb300 ]; then INK2_DRAFT_W8_ONLY=qkv_proj,o_proj,gate_up_proj,down_proj,head,fold
+  else INK2_DRAFT_W8_ONLY=qkv_proj,gate_up_proj,down_proj,head,fold; fi
 fi
 export INK2_DRAFT_W8 ${INK2_DRAFT_W8_ONLY+INK2_DRAFT_W8_ONLY}
-# INK2_DRAFT_FUSE=1 (off by default until measured): the draft step's small kernels fused (ink2/draftfuse.py): its
-# context step in 3 kernels and its products instead of 37 kernels, the block's embedding and layer 0's norm in one,
-# each layer's q / k norm, RoPE and K / V store in one, the recurrent head's context in one and its step in one per
-# sampled position, the fold's soft-cap in its epilogue; about 110 small kernels of a step at one request become 43.
-export INK2_DRAFT_FUSE=${INK2_DRAFT_FUSE:-0}
+# INK2_DRAFT_FUSE (default 1 whenever the profile drafts; 0 turns it off; SPEC= leaves it off): the draft step's small
+# kernels fused (ink2/draftfuse.py): its context step in 2 kernels besides its 5 products (37 kernels with them
+# before), the block's embedding and layer 0's norm in one, each layer's q / k norm, RoPE, K / V store and output zero
+# fill in one, the recurrent head's context in one and its step in one per sampled position (INK2_DRAFT_FUSE_MARKOV=0
+# keeps the image's step), the fold's soft-cap in its epilogue. The context step and the per-layer kernel need the
+# 8-bit KV cache (with KV_BITS=16 they keep the image's kernels). Measured 12-05 (rtx-fast with 1.15's int8 set,
+# adjacent boots): the draft step's graph 866 -> 739 / 895 -> 775 / 974 -> 848 / 1,066 -> 915 us per step at 1 / 4 /
+# 8 / 16 requests (144 -> 74 kernels at 1), unrelated conversations steps/s +3.0 / +1.1 / +1.5 / -0.6%; drafts
+# accepted per step by kind within noise.
+if [ -n "${SPEC:-}" ]; then INK2_DRAFT_FUSE=${INK2_DRAFT_FUSE:-1}; else INK2_DRAFT_FUSE=0; fi
+export INK2_DRAFT_FUSE
 PL=/ink2engine/placement
 if [ -z "${INK2_PLACEMENT:-}" ]; then
   if [ "$PROFILE" = fast ]; then

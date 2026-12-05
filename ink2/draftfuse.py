@@ -1,4 +1,4 @@
-"""INK2_DRAFT_FUSE=1 (off by default): the DSpark draft step in fewer kernels.
+"""INK2_DRAFT_FUSE=1 (ink2.sh's default whenever the profile drafts): the DSpark draft step in fewer kernels.
 
 A draft step (one CUDA graph per captured request count) runs about 110 small kernels at one request besides its
 products: per layer the image launches a norm, the q / k norm and rotation, a zero fill, the 8-bit K / V store, the
@@ -30,9 +30,14 @@ accepted, never what the model outputs: speculative sampling verifies every draf
 and the distribution a draft was sampled from is the one cached for its verification (the same tensor).
 
 Taken only where it applies: one GPU (no tensor parallelism), the drafter's 8-bit KV cache (INK2_KV_BITS=8 with the
-int8_32 scheme), the draft step's CUDA graphs (the context step) and the trimmed sampling loop (INK2_DRAFT_TRIM) with
-drafts sampled from cached logits (the server's mode); the fold epilogue with INK2_DRAFT_W8's int8 fold. Every other
-case runs the image's code."""
+int8_32 scheme; the context step and the per-layer kernel), the draft step's CUDA graphs (the context step) and the
+trimmed sampling loop (INK2_DRAFT_TRIM) with drafts sampled from cached logits (the server's mode); the fold epilogue
+with INK2_DRAFT_W8's int8 fold. Every other case runs the image's code.
+
+Measured 12-05 on rtx-fast (INK2_DRAFT_W8 with 1.15's set, adjacent boots, against INK2_DRAFT_FUSE=0): the draft
+step's CUDA graph 866 -> 739 / 895 -> 775 / 974 -> 848 / 1,066 -> 915 us per step at 1 / 4 / 8 / 16 requests (144 ->
+74 kernels at one request), unrelated conversations +3.0 / +1.1 / +1.5 / -0.6% decode steps per second, drafts
+accepted per step by kind of text (code, chat, Chinese, math, prose) within noise."""
 import os
 import sys
 
