@@ -327,17 +327,10 @@ export INK2_FWD_DROP=${INK2_FWD_DROP:-1} INK2_DRAFT_GRAPHS=${INK2_DRAFT_GRAPHS:-
 # WS: the staging path's kept GEMM outputs and quantized rows (in FIXED), whose block the 8-bit KV cache's prompt
 # scratch shares (ink2/arena.py): with KV_BITS=8 FIXED grows by what the scratch takes beyond them, and by C8 (the
 # 8-bit cache's other buffers and graphs, measured per profile as the rest of the 8-bit launch's FIXED).
-# With drafting and INK2_DRAFT_W8=1 (the drafter's weights in int8, below) FIXED is smaller by what the converted
-# weights free (all of them: 0.72 GiB): qkv 0.176, kv_proj_ctx 0.044, o 0.132, gate_up 0.791, down 0.396 GiB less, the
-# int8 copy of the LM head for the base logits 0.863 GiB more, the fold 0.048 GiB less (INK2_DRAFT_W8_ONLY: a subset).
+# INK2_DRAFT_W8=1 (the drafter's weights in int8, below) is not counted here: what it frees goes to the KV cache
+# (gb300's default subset 0.37 GiB; the KV cache is not traded for experts without the agent-traffic benchmark).
 # place_pick FIXED8 FIXED16 PEAK8 PEAK16 BLOCK_MiB DRAFT_BLOCKS WS8 WS16 C8 "GiB/GiB6:file ..." (largest first; the
 # last if none fits)
-dw8_gib() {     # GiB the converted drafter weights free (INK2_DRAFT_W8_ONLY: the listed ones; empty: all)
-  awk -v only=",${INK2_DRAFT_W8_ONLY:-qkv_proj,kv_proj_ctx,o_proj,gate_up_proj,down_proj,head,fold}," 'BEGIN {
-    n = split("qkv_proj 0.176 kv_proj_ctx 0.044 o_proj 0.132 gate_up_proj 0.791 down_proj 0.396 head -0.863 fold 0.048", a, " ")
-    for (i = 1; i < n; i += 2) if (index(only, "," a[i] ",")) s += a[i + 1]
-    printf "%.3f", s }'
-}
 place_pick() {
   local f8=$1 f16=$2 p8=$3 p16=$4 blk=$5 db=$6 w8=$7 w16=$8 c8=$9 list=${10} mem
   mem=$(nvidia-smi --query-gpu=memory.free,memory.total --format=csv,noheader,nounits -i "$GB" 2>/dev/null | head -1 | tr -d ' ' || true)
@@ -346,13 +339,11 @@ place_pick() {
       -v f8="$f8" -v f16="$f16" -v p8="$p8" -v p16="$p16" -v blk="$blk" -v db="$db" -v ks="${KV_STREAMS:-1.04}" \
       -v w8="$w8" -v w16="$w16" -v c8="$c8" -v arena="$INK2_ARENA" \
       -v sg="$INK2_STAGE_GB" -v sd="$STAGE_DEF" -v list="$list" -v emb="$INK2_EMBED_HOST" -v sf6="$INK2_SF6" \
-      -v dw8="$([ -n "${SPEC:-}" ] && [ "${INK2_DRAFT_W8:-0}" = 1 ] && dw8_gib || echo 0)" \
       -v kvb="$KV_BITS" -v kvg="$([ "${INK2_KV8_SCHEME:-int8_32}" = int8_row ] && echo 1 || echo 4)" \
       -v pst="${INK2_KV8_PROMPT_TOKENS:-0}" 'BEGIN {
     x = (bt > 8192) ? (bt - 8192) / 8192 : 0                    # between the two chunk sizes
     fixed = f8 + (f16 - f8) * x + (sg - sd) * 0.9313; peak = p8 + (p16 - p8) * x; ws = w8 + (w16 - w8) * x
     if (emb == 1) fixed -= 1.725
-    fixed -= dw8
     if (sf6 == 1) fixed += 0.2
     # 8-bit KV: a page of 64 tokens (one layer) takes 131,072 code bytes plus the exponents (kvg per row), padded to
     # whole token rows of 2,048 bytes, instead of 262,144; the short-convolution state keeps blocks of 4 tokens (twice
@@ -376,6 +367,14 @@ place_pick() {
     }
   }'
 }
+# INK2_DRAFT_W8=1 converts by default only the weights whose int8 product beats the bf16 one at every row count the
+# profile drafts at (GB300 sweep 12-05; at 64-128 rows the int8 kernel is slower for qkv, o, down and kv_proj_ctx):
+# gb300 (1-4 requests) gate_up, down, the LM head copy and the fold; the profiles that draft at 1-16 requests gate_up,
+# the head copy and the fold. INK2_DRAFT_W8_ONLY= (empty) converts all of them.
+if [ "${INK2_DRAFT_W8:-0}" = 1 ] && [ -z "${INK2_DRAFT_W8_ONLY+set}" ]; then
+  if [ "$PROFILE_NAME" = gb300 ]; then export INK2_DRAFT_W8_ONLY=gate_up_proj,down_proj,head,fold
+  else export INK2_DRAFT_W8_ONLY=gate_up_proj,head,fold; fi
+fi
 PL=/ink2engine/placement
 if [ -z "${INK2_PLACEMENT:-}" ]; then
   if [ "$PROFILE" = fast ]; then
@@ -411,8 +410,12 @@ if [ "$PROFILE_NAME" = gb300 ]; then export INK2_CONVMIX=${INK2_CONVMIX:-0}; els
 export INK2_DRAFT_FP8=${INK2_DRAFT_FP8:-0}
 # INK2_DRAFT_W8=1 (experiment, off by default): the drafter reads its weights as int8 with one scale per row and bf16
 # activations (ink2/draftw8.py): its five layers, an int8 copy of the LM head for its base logits (the target keeps
-# its bf16 head) and its fold; 0.72 GiB more free GPU memory with drafting (the placement rule above counts it).
+# its bf16 head) and its fold, by default only where int8 is faster (above). Memory each converted weight frees: qkv
+# 0.176, kv_proj_ctx 0.044, o 0.132, gate_up 0.791, down 0.396, the fold 0.048 GiB; the head copy takes 0.863 GiB.
 # INK2_DRAFT_W8_ONLY=<list>: only these (qkv_proj, kv_proj_ctx, o_proj, gate_up_proj, down_proj, head, fold).
+# Measured 12-05 against W8=0 on v1.13 (adjacent boots): rtx-fast quick steps/s +3.7 / +3.4 / +0.7 / +0.6% at 1 / 4 /
+# 8 / 16 requests, unrelated conversations +0.4 / +2.4 / +2.2 / +1.4% tok/s; gb300 (placement pinned) +3.3 / +2.2%
+# steps/s at 1 / 4, conversations +2.7 / +4.3%, KV cache +1.4%; tokens per step by kind of text within noise.
 export INK2_DRAFT_W8=${INK2_DRAFT_W8:-0}
 # INK2_BAND_PEER (default: as INK2_MEGA, which it needs; profiles with an RTX band: fast, BAND4=1): the RTX band as
 # one kernel per decode step that takes each layer's call by itself from a mailbox the routing kernel writes, instead
