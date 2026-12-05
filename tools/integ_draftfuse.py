@@ -6,10 +6,10 @@ the image's methods and with INK2_DRAFT_FUSE's, from the same state:
     the output rows;
   - the trimmed sampling loop (ink2/draftw.py, with INK2_DRAFT_W8's int8 head and fold): the cached draft logits and
     the drafts, at 1 request (3 positions) and 3 requests (1 position).
-Without a GPU the kernels that need one are replaced by torch versions in both runs (the products, flashinfer's
-norms, the attention (it records its inputs and returns q), the image's 8-bit store, its gate / soft-cap / SiLU
-kernels: libdevice); the fused kernels run in Triton's interpreter. With a GPU (--gpu) only the attention is
-replaced (its inputs are compared; it returns q)."""
+The attention is replaced in both runs (it records its inputs and returns q), and so are the products and
+flashinfer's norms (torch code); without a GPU also the image's kernels that need libdevice (its 8-bit store, gate,
+soft-cap, SiLU), and the fused kernels run in Triton's interpreter. With a GPU (--gpu) the image's Triton kernels are
+the real ones, and the fused draft step is also captured in a CUDA graph and replayed."""
 import types
 
 import torch
@@ -125,22 +125,25 @@ def run(dev, gpu):
     DS.plan_decode_attention = lambda *a: 1
     DS.tensor_model_parallel_all_gather = lambda x: x
     DS.all_reduce_add_rmsnorm = lambda x, residual, norm: norm(x, residual)
+
+    # the products and flashinfer's norms as torch code in both runs and on both devices (on the GPU flashinfer's CuTe
+    # DSL kernels would compile for every new shape of this small drafter)
+    def linear(x, w, out=None):
+        y = (x.float() @ w.float().T).to(torch.bfloat16)
+        return out.copy_(y) if out is not None else y
+
+    def rmsnorm(x, w, eps):
+        xf = x.float()
+        inv = 1.0 / torch.sqrt((xf * xf).sum(-1, keepdim=True) / x.shape[-1] + eps)
+        return (xf * inv * w.float()).to(torch.bfloat16)
+
+    def fused_add_rmsnorm(x, residual, w, eps):
+        s = x.float() + residual.float()
+        residual.copy_(s.to(torch.bfloat16))
+        inv = 1.0 / torch.sqrt((s * s).sum(-1, keepdim=True) / s.shape[-1] + eps)
+        x.copy_((s * inv * w.float()).to(torch.bfloat16))
+    DS.linear, DS.rmsnorm, DS.fused_add_rmsnorm = linear, rmsnorm, fused_add_rmsnorm
     if not gpu:
-        def linear(x, w, out=None):
-            y = (x.float() @ w.float().T).to(torch.bfloat16)
-            return out.copy_(y) if out is not None else y
-
-        def rmsnorm(x, w, eps):
-            xf = x.float()
-            inv = 1.0 / torch.sqrt((xf * xf).sum(-1, keepdim=True) / x.shape[-1] + eps)
-            return (xf * inv * w.float()).to(torch.bfloat16)
-
-        def fused_add_rmsnorm(x, residual, w, eps):
-            s = x.float() + residual.float()
-            residual.copy_(s.to(torch.bfloat16))
-            inv = 1.0 / torch.sqrt((s * s).sum(-1, keepdim=True) / s.shape[-1] + eps)
-            x.copy_((s * inv * w.float()).to(torch.bfloat16))
-
         def tanh_i(x):
             e = torch.exp(-2.0 * x.abs())
             t = (1.0 - e) / (1.0 + e)
@@ -186,15 +189,14 @@ def run(dev, gpu):
                 xf = x.float()
                 rstd = torch.rsqrt((xf * xf).sum(-1, keepdim=True) / xf.shape[-1] + self.eps)
                 return (xf * rstd * self.weight[0].float()).to(torch.bfloat16)
-        DS.linear, DS.rmsnorm, DS.fused_add_rmsnorm = linear, rmsnorm, fused_add_rmsnorm
         DS.markov_gate, DS.add_softcap, DS.silu_and_mul = markov_gate, add_softcap, silu_and_mul
         kv8.store_rows = store_rows
     else:
         from vllm.models.inkling2.model import Inkling2RMSNorm
 
-        def TargetNorm(w, eps):                     # noqa: N802
-            m = Inkling2RMSNorm(H, eps, out_dtype=None).to(dev)
-            m.weight.data.copy_(w[None])
+        def TargetNorm(w, eps):                     # noqa: N802  (bf16 weights, as the served model's)
+            m = Inkling2RMSNorm(H, eps, out_dtype=None)
+            m.weight.data = w[None].clone()
             return m
 
     def _write_kv(self, k, v, slot_mapping):
