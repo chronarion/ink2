@@ -22,10 +22,10 @@ import torch  # noqa: E402
 
 from ink2 import draftw8 as W  # noqa: E402
 
-ARGS = [a for a in sys.argv[1:] if not a.startswith("--")]
 QUICK = "--quick" in sys.argv
 WIDE = "--wide" in sys.argv
 OUT = next((sys.argv[i + 1] for i, a in enumerate(sys.argv) if a == "--out"), None)
+ARGS = [a for i, a in enumerate(sys.argv[1:], 1) if not a.startswith("--") and sys.argv[i - 1] != "--out"]
 DEV = torch.device("cuda")
 SHAPES = [("qkv", 8192, 4608, False), ("o", 4608, 6144, False), ("gate_up", 36864, 4608, False),
           ("down", 4608, 18432, False), ("kv_ctx", 2048, 4608, False), ("head", 201024, 4608, False),
