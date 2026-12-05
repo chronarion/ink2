@@ -345,7 +345,9 @@ _CFG = {
     (36864, 4608, 8): (64, 128, 1, 4, 4, 0, 0),
     (36864, 4608, 16): (128, 128, 1, 4, 4, 0, 0),
     (36864, 4608, 32): (128, 128, 1, 4, 4, 0, 0),
-    (36864, 4608, 64): (128, 64, 1, 8, 3, 1, 0),
+    # the swapped orientation of this tile at 64 rows gave wrong values in about 0.1% of outputs at full size (and
+    # replays that differ): the plain orientation of the same tile instead; the Gluon table serves the class anyway
+    (36864, 4608, 64): (128, 64, 1, 8, 3, 0, 0),
     (36864, 4608, 128): (128, 64, 1, 8, 3, 1, 0),
     (201024, 256, 8): (64, 128, 1, 4, 4, 0, 0),
     (201024, 256, 16): (64, 128, 1, 4, 4, 0, 0),
