@@ -377,8 +377,8 @@ def _assembler(arch):
         if tool is not None and tuple(int(x) for x in tool.version.split(".")[:2]) >= _UNPACK_PTXAS:
             with _ptxas(tool.path):
                 scoped = get_ptxas(arch).path == tool.path
-            if scoped:
-                return 2, (tool.path if tool.path != cur.path else None)
+            if scoped:          # (the path even when it is the process's: a later knob change must not reach us)
+                return 2, tool.path
     if CVT_MODE == "unpack":
         raise RuntimeError("INK2_DRAFT_W8_CVT=unpack: no ptxas 13.1 or later")
     return 1, None

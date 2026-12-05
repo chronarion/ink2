@@ -93,9 +93,8 @@ def grid(n, k, bm):
                 for wp in warps:
                     for st in stage_list:
                         for sw in (0, 1):
+                            # (WSPEC: Triton 3.8 compiles this loop the same with and without it; not swept)
                             out.append((bn, bk, sp, wp, st, sw, 0))
-                            if sw and bm >= 64 and bn >= 64:       # (tcgen05 shapes: Triton's warp specialization)
-                                out.append((bn, bk, sp, wp, st, sw, 1))
     return out
 
 

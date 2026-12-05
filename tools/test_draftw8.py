@@ -433,11 +433,12 @@ if "integ" in SECTIONS:
 if "cvt" in SECTIONS:                       # GPU: every code through every widening sequence this GPU has
     import triton
     import triton.language as tl
+    from ink2.draftw8 import _widen
 
     @triton.jit
     def _cvt_kernel(Q, Y, CVT: tl.constexpr):
         i = tl.arange(0, 256)
-        tl.store(Y + i, W._widen(tl.load(Q + i), CVT))
+        tl.store(Y + i, _widen(tl.load(Q + i), CVT))
 
     codes = torch.arange(-128, 128, device=DEV, dtype=torch.int32).to(torch.int8)
     mode, ptxas = W._cvt(DEV)
