@@ -446,10 +446,19 @@ up() {
   # 170 GiB of them). Checked before the start: a server that cannot pin its memory dies late and unclearly.
   local kvh=() kvh_env=() fa4_env=()
   # INK2_FA4_CACHE=1 (default): FA4's compiled prompt-attention kernels kept in the state folder, so that a kernel a
-  # request needed after one start is loaded after the next instead of compiled on the engine's thread
+  # request needed after one start is loaded after the next instead of compiled on the engine's thread. FA4 files them
+  # under a fingerprint of its own sources, the CuTe DSL and tvm_ffi versions and the Python version, and each kernel
+  # by its compile key; neither holds the GPU, the driver, the CUDA toolkit or this engine's code, so the folder's
+  # name is a hash of the image, the driver and the GB300's compute capability and of ink2/ and sitecustomize.py:
+  # another image, driver or engine tree starts a folder of its own
   if [ "${INK2_FA4_CACHE:-1}" = 1 ]; then
-    mkdir -p "$STATE/vllm/fa4"
-    fa4_env=(-e FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED=1 -e FLASH_ATTENTION_CUTE_DSL_CACHE_DIR=/root/.cache/vllm/fa4)
+    local fa4_id
+    fa4_id=$( { docker image inspect --format '{{.Id}}' "$IMG"
+                nvidia-smi --query-gpu=driver_version,compute_cap --format=csv,noheader -i "$GB" 2>/dev/null
+                cat "$E"/ink2/*.py "$E"/sitecustomize.py; } | sha256sum | cut -c1-16)
+    mkdir -p "$STATE/vllm/fa4/$fa4_id"
+    fa4_env=(-e FLASH_ATTENTION_CUTE_DSL_CACHE_ENABLED=1 -e "FLASH_ATTENTION_CUTE_DSL_CACHE_DIR=/root/.cache/vllm/fa4/$fa4_id")
+    log "FA4 kernels kept in the state folder (vllm/fa4/$fa4_id: $(find "$STATE/vllm/fa4/$fa4_id" -name '*.o' 2>/dev/null | wc -l) compiled so far)"
   fi
   if [ "$KV_HOST_GB" != 0 ]; then
     local avail need
