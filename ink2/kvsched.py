@@ -225,3 +225,116 @@ def install(module):
     cls.get_num_new_matched_tokens = get_num_new_matched_tokens
     cls.update_state_after_alloc = update_state_after_alloc
     cls._free_pending_cpu_hit = _free_pending_cpu_hit
+    _install_scan(module)
+
+
+# ---- the store scan over a long range (INK2_KV_SCHED_SCAN_MIN entries of a group or more: 512) ----
+# Each step the connector walks every scheduled request's block table from where it stopped (its store cursor) to
+# what the step has computed, and stores what the host store does not hold yet. A null entry (a window group's block
+# that left the window, a conv-state placeholder) is looked up in the GPU's prefix cache by its hash, in case the block
+# is still there to be stored. A conversation that comes back from GPU memory without having been walked recently
+# (sitecustomize: INK2_KV_HOST_REFRESH_S) starts at cursor 0: at 240K tokens 6 x 60,000 conv-state entries and 5 x
+# 3,750 window entries, one hash lookup each, ~180 ms of the scheduler's time in one step while every other request
+# waits. Here such a range is read the other way round: the entries that are not null are found in one pass over the
+# block ids (numpy), and the null entries the GPU cache could serve are found from the GPU cache's own keys for that
+# group (one pass over the cache, then the request's hashes by position); every entry found that way is classified
+# and stored exactly as the image's loop would, in the same order, and the cursor advances as far as the image's would
+# (to the end, or to the entry where the host store ran out of free blocks).
+SCAN_MIN = int(os.environ.get("INK2_KV_SCHED_SCAN_MIN", "512"))
+
+
+def _install_scan(module):
+    import numpy as np
+    from array import array
+    cls = module.SimpleCPUOffloadScheduler
+    orig = cls._select_eager_blocks_to_store
+    READY = module._StoreAdmission.READY
+    resolve_block_hashes = module.resolve_block_hashes
+
+    def _select_eager_blocks_to_store(self, state, block_ids_by_group):
+        if self.enable_kv_cache_events:
+            return orig(self, state, block_ids_by_group)
+        assert self._gpu_block_pool is not None
+        gpu_pool = self._gpu_block_pool
+        gpu_block_ids = []
+        advanced_per_group = [0] * len(self.cpu_kv_cache_config.kv_cache_groups)
+        request = state.request
+        confirmed_tokens = request.num_computed_tokens - request.num_output_placeholders
+        num_free = self.cpu_block_pool.get_num_free_blocks()
+        by_group = None                   # the GPU cache's keys by group: {group id bytes: [block hash, ...]}
+
+        for g, group_gpu_ids in enumerate(block_ids_by_group):
+            if g not in self.prefix_cacheable_group_ids:
+                continue
+            if len(gpu_block_ids) >= num_free:
+                break
+            group_manager = self.cpu_coordinator.single_type_managers[g]
+            if not group_manager.has_positionally_stable_blocks:
+                continue
+            group_size = self.group_block_sizes[g]
+            cacheable_tokens = self.cpu_coordinator.get_num_cacheable_tokens(confirmed_tokens, g)
+            cacheable_tokens = min(cacheable_tokens, len(request.block_hashes) * self.hash_block_size)
+            ready = min(len(group_gpu_ids), cacheable_tokens // group_size)
+            resolved_hashes = resolve_block_hashes(request.block_hashes, self.hash_block_size, group_size)
+            start = state.num_stored_blocks[g]
+
+            if ready - start < SCAN_MIN:
+                # the image's loop
+                for i, gpu_block_id in enumerate(group_gpu_ids[start:ready], start=start):
+                    gpu_block = gpu_pool.blocks[gpu_block_id]
+                    if gpu_block.is_null:
+                        recovered = self._cached_gpu_block(resolved_hashes, i, g)
+                        if recovered is None:
+                            advanced_per_group[g] += 1
+                            continue
+                        gpu_block = recovered
+                        gpu_block_id = gpu_block.block_id
+                    if self._classify_store_candidate(gpu_block) is not READY:
+                        advanced_per_group[g] += 1
+                        continue
+                    if len(gpu_block_ids) >= num_free:
+                        break
+                    gpu_block_ids.append(gpu_block_id)
+                    advanced_per_group[g] += 1
+                continue
+
+            ids = group_gpu_ids[start:ready]
+            arr = np.frombuffer(array("q", ids), dtype=np.int64)
+            uniq = np.unique(arr)
+            null_ids = np.array([u for u in uniq.tolist() if gpu_pool.blocks[u].is_null], dtype=np.int64)
+            null_mask = np.isin(arr, null_ids)
+            entries = np.flatnonzero(~null_mask).tolist()          # the non-null entries, by offset from start
+            if by_group is None:
+                by_group = {}
+                for key in gpu_pool.cached_block_hash_to_block._cache:
+                    by_group.setdefault(key[-4:], []).append(key[:-4])
+            cached = by_group.get(g.to_bytes(4, "big", signed=False))
+            if cached:
+                k = group_size // self.hash_block_size
+                hs = request.block_hashes[(start + 1) * k - 1:ready * k:k]
+                where = dict(zip(hs, range(len(hs))))
+                found = [where[h] for h in cached if h in where]
+                found = [p for p in found if null_mask[p]]
+                if found:
+                    entries = sorted(entries + found)
+            n_adv = ready - start
+            for p in entries:
+                gpu_block = gpu_pool.blocks[ids[p]]
+                gpu_block_id = ids[p]
+                if gpu_block.is_null:
+                    recovered = self._cached_gpu_block(resolved_hashes, start + p, g)
+                    if recovered is None:
+                        continue
+                    gpu_block = recovered
+                    gpu_block_id = gpu_block.block_id
+                if self._classify_store_candidate(gpu_block) is not READY:
+                    continue
+                if len(gpu_block_ids) >= num_free:
+                    n_adv = p
+                    break
+                gpu_block_ids.append(gpu_block_id)
+            advanced_per_group[g] += n_adv
+
+        return gpu_block_ids, advanced_per_group, None
+
+    cls._select_eager_blocks_to_store = _select_eager_blocks_to_store
