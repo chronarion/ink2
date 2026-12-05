@@ -7,6 +7,10 @@
    sizes from 24 characters up (most cuts) to the default.
 2. The patched renderer against the image's on conversations (tools, tool results, reasoning, names, long blocks):
    the same ids, also from 8 threads at once.
+4. Raw prompts (/v1/completions): the patched `_tokenize_prompt` against the image's on the same texts, with the
+   added tokens' text read as special tokens, under the request options that reach the tokenizer (its truncation to
+   the context length, truncate_prompt_tokens on either side, add_special_tokens off, offsets, the tokenizer's own
+   truncation side), the fast path taken where it should be; also from 8 threads at once.
 """
 import json
 import os
@@ -143,5 +147,111 @@ th = [threading.Thread(target=worker, args=(k,)) for k in range(8)]
 [t.start() for t in th]
 [t.join() for t in th]
 print(f"3. 8 threads at once: {'PASS' if not errs else f'FAIL {errs}'}")
+ok3 = not errs
 
-sys.exit(0 if ok1 and ok2 and not errs else 1)
+# 4. raw prompts: the renderer's _tokenize_prompt, patched against the image's
+from vllm.renderers.base import BaseRenderer  # noqa: E402
+from vllm.renderers.params import TokenizeParams  # noqa: E402
+from vllm.tokenizers.hf import get_cached_tokenizer  # noqa: E402
+
+ctok = get_cached_tokenizer(tok)
+assert R.InklingRenderer._tokenize_prompt is not BaseRenderer._tokenize_prompt
+
+
+class Counted(T.RawTokenizer):
+    taken = 0
+
+    def encode(self, tok, text, kwargs):
+        ids = super().encode(tok, text, kwargs)
+        Counted.taken += ids is not None
+        return ids
+
+
+class Stub:
+    """the renderer's parts that _tokenize_prompt uses"""
+    _wants_offsets = BaseRenderer._wants_offsets
+    _build_tokens_prompt = staticmethod(BaseRenderer._build_tokens_prompt)
+
+    def __init__(self, raw):
+        self._ink2_raw = raw
+
+    def get_tokenizer(self):
+        return ctok
+
+    def _can_produce_offsets(self):
+        return True
+
+
+raw = Counted(ctok)
+assert raw.add_ok and not raw.split
+ours4, image4 = Stub(raw), Stub(None)
+ctx = 1048576
+cases = [TokenizeParams(max_total_tokens=ctx, max_output_tokens=16),
+         TokenizeParams(max_total_tokens=ctx, max_output_tokens=16, add_special_tokens=False),
+         TokenizeParams(max_total_tokens=None),
+         TokenizeParams(max_total_tokens=900, max_output_tokens=16),
+         TokenizeParams(max_total_tokens=ctx, max_output_tokens=16, truncate_prompt_tokens=500),
+         TokenizeParams(max_total_tokens=ctx, max_output_tokens=16, truncate_prompt_tokens=500, truncation_side="left"),
+         TokenizeParams(max_total_tokens=ctx, max_output_tokens=16, truncate_prompt_tokens=-1),
+         TokenizeParams(max_total_tokens=ctx, max_output_tokens=16, return_token_offsets=True)]
+specials = ["<|message_user|>", "<|endoftext|>", "<|content_text|>", "<|end_message|>", "<|message_model|>",
+            "<|content_thinking|>", "<|begin_of_text|>", "<|content_invoke_tool_json|>"]
+g4 = random.Random(11)
+
+
+def raw_text(n):
+    parts = []
+    while sum(map(len, parts)) < n:
+        parts.append(texts[g4.randrange(len(texts))][:g4.choice([50, 900, 9000, 60000])])
+        if g4.random() < 0.5:
+            parts.append(g4.choice(specials) + g4.choice(["", " ", "\n", "\n\n", "  ", "/", "x"]))
+    return "".join(parts)[:n]
+
+
+prompts4 = [raw_text(g4.choice([1500, 2500, 9000, 40000, 200000])) for _ in range(120)]
+prompts4 += [t for t in texts if len(t) >= 2000][:60]
+T.MIN_SPLIT = 2000
+bad = fast_expected = 0
+
+
+def check4(text, ci, params, pieces_):
+    global bad, fast_expected
+    want = BaseRenderer._tokenize_prompt(image4, {"prompt": text}, params)
+    for piece in pieces_:
+        T.PIECE = piece
+        got = R.InklingRenderer._tokenize_prompt(ours4, {"prompt": text}, params)
+        fast_expected += len(text) >= T.MIN_SPLIT and not params.return_token_offsets
+        if got != want:
+            bad += 1
+            print("MISMATCH piece", piece, "case", ci, ctok.truncation_side, repr(text[:100]))
+
+
+for text in prompts4:
+    for ci, params in enumerate(cases):
+        check4(text, ci, params, (24, 300, 700, 8192))
+ctok.truncation_side = "left"
+for text in prompts4[:40]:
+    for ci in (3, 4):
+        check4(text, ci, cases[ci], (300, 8192))
+ctok.truncation_side = "right"
+ok4 = bad == 0 and Counted.taken == fast_expected
+print(f"4. raw prompts: {len(prompts4)} texts x {len(cases)} options x 4 piece sizes (+ left side), fast path "
+      f"{Counted.taken} of {fast_expected}: {'PASS' if ok4 else f'FAIL ({bad})'}")
+
+T.PIECE = 700
+want4 = [BaseRenderer._tokenize_prompt(image4, {"prompt": t}, cases[0]) for t in prompts4]
+errs4 = []
+
+
+def worker4(k):
+    for i in range(k, len(prompts4), 8):
+        if R.InklingRenderer._tokenize_prompt(ours4, {"prompt": prompts4[i]}, cases[0]) != want4[i]:
+            errs4.append(i)
+
+
+th = [threading.Thread(target=worker4, args=(k,)) for k in range(8)]
+[t.start() for t in th]
+[t.join() for t in th]
+print(f"5. raw prompts from 8 threads at once: {'PASS' if not errs4 else f'FAIL {errs4}'}")
+
+sys.exit(0 if ok1 and ok2 and ok3 and ok4 and not errs4 else 1)
