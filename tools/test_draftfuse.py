@@ -379,9 +379,11 @@ if "mctx" in SECTIONS:
         got = F.markov_context(hidden, f_rnn, head.rnn_proj.weight[:, 2 * RANK:], head.rnn_bias, R, NSPEC, NUSE)
         ref = DS.Inkling2MarkovHead.context(head, hidden, f_rnn[:R])[:NUSE]
         err = float((got - ref).abs().max() / ref.abs().max())
+        # an fp32 product over 9,216 columns summed in another order than cuBLAS's: differences of order 1e-5 of the
+        # largest value are rounding (one GPU run measured 1.1e-5); a wrong product is off by far more than 1e-4
         check(f"mctx R={R} n_use={NUSE}: the recurrent head's context of the used positions == the image's "
               f"Inkling2MarkovHead.context (largest difference {err:.1e} of the largest value)",
-              got.shape == ref.shape and err < 1e-5)
+              got.shape == ref.shape and err < 1e-4)
 
 # ---------------------------------------------------------------------------------------------------------- fold
 if "fold" in SECTIONS:
