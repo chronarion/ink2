@@ -1,6 +1,6 @@
 # ink2: Inkling 2 Small on a DGX Station GB300
 
-> **Early release, likely buggy.** This is the sixteenth public version. It has been tested (see
+> **Early release, likely buggy.** This is the seventeenth public version. It has been tested (see
 > [Output quality](#output-quality)), but not under real traffic for long, and it runs a few patches on top of a
 > vLLM preview image. Please report problems as issues.
 
@@ -101,10 +101,12 @@ and 25,544 (5.0 s); `rtx` 28,297 (1.1 s) and 23,883 (5.4 s); `gb300` 27,695 (1.2
 of 30K tokens sent at once are all read after 15.1 s (`rtx-fast`) and 17.3 s (`gb300`).
 
 A conversation that comes back with one more message, its KV cache still in GPU memory, gets its first token after
-69 / 107 ms at 59K / 231K tokens (`rtx-fast`), 134 / 93 ms (`rtx`) and 144 / 90 ms (`gb300`); once other requests
-have pushed it out of GPU memory, 2.1 / 11.3 s, 2.3 / 12.1 s and 2.3 / 12.3 s, or 0.13 / 0.26 s (`rtx-fast`) and
-0.17 / 0.22 s (`gb300`) with the KV cache's second home (see [A larger KV cache](#a-larger-kv-cache);
-`bench/resume_ttft.py`).
+69 / 109 ms at 59K / 231K tokens (`rtx-fast`), 127 / 94 ms (`rtx`) and 166 / 88 ms (`gb300`), the first one after a
+start included (1.12: 0.54-0.64 s, see [How it works](#how-it-works)); once other requests have pushed it out of GPU
+memory, 2.1 / 11.3 s, 2.3 / 12.1 s and 2.3 / 12.3 s, or 0.10 / 0.15 s (`rtx-fast`) and 0.15 / 0.12 s (`gb300`) with
+the KV cache's second home (see [A larger KV cache](#a-larger-kv-cache); `bench/resume_ttft.py`). A raw prompt of 242K
+tokens sent again through `/v1/completions` gets its first token after 92 ms (`rtx-fast`; 1.12: 427 ms;
+`bench/raw_ttft.py`).
 
 Unrelated conversations (`bench/mixed_bench.py`: 52 different prompts of wiki summaries, chat, maths, Chinese and
 code, 1,024 tokens each, temperature 1), generated tokens per second:
@@ -333,14 +335,18 @@ kernels' tests give the same bits wherever the bound between GPU and Grace memor
   keeps 10,464 experts in GPU memory beside the draft model (10,928 with `SPEC=`), `rtx` 10,656 plus a 92 GB band on
   the RTX.
 - **A second home for the KV cache (optional, `KV_HOST_GB`).** vLLM's CPU offload connector, in its simple form that
-  needs no change to the cache's layout, copies every full block of keys and values to pinned Grace memory as the
-  block fills, with the copy engines and in the direction nothing else uses. A conversation whose blocks had to leave
-  GPU memory then comes back as a copy (19 KB per token: 1.2 GB for 64K tokens) instead of being read again. The
-  connector's per-block bookkeeping walks a conversation's copies at most once a minute and does not check blocks it
-  has just copied in. vLLM refuses any connector beside `expandable_segments:True`, a check meant for connectors that
-  register the cache for RDMA; this one copies by address and the server's KV cache is not in PyTorch's allocator, so
-  the check is passed for this connector only. (`INK2_KV_HOST_PAGEIN=1` starts the copy when the request arrives, from
-  the token ids the API server kept; with long messages tokenized in pieces it gains nothing and is off.)
+  needs no change to the cache's layout, copies every full block of keys and values to pinned Grace memory as the block
+  fills, with the copy engines and in the direction nothing else uses. A conversation whose blocks had to leave GPU
+  memory then comes back as a copy (19 KB per token: 1.2 GB for 64K tokens) instead of being read again. The connector's
+  per-block bookkeeping walks a conversation's copies at most once a minute and does not check blocks it has just copied
+  in. For a returning conversation it finds the blocks of each of the cache's groups as the end of that group's list
+  instead of walking every entry (most are empty: 60,000 in each convolution-state group at 240K tokens), and it stores
+  long runs of blocks with one pass over arrays instead of one lookup per block: a 240K-token conversation comes back
+  from the second home after 127 ms instead of 233 ms on `gb300` (`INK2_KV_SCHED`). vLLM refuses any connector beside
+  `expandable_segments:True`, a check meant for connectors that register the cache for RDMA; this one copies by address
+  and the server's KV cache is not in PyTorch's allocator, so the check is passed for this connector only.
+  (`INK2_KV_HOST_PAGEIN=1` starts the copy when the request arrives, from the token ids the API server kept; with long
+  messages tokenized in pieces it gains nothing and is off.)
 - **8-bit keys and values.** For every token, each layer keeps a key and a value of 128 numbers per attention head
   in the KV cache. They are stored as 8-bit whole numbers with one power-of-two scale for every 32 of them (the 8-bit
   integer format of the MX specification, with the scale chosen so that no number is clipped): 8.25 bits per number
@@ -418,7 +424,10 @@ kernels' tests give the same bits wherever the bound between GPU and Grace memor
   start the next the same way (after a line break followed by neither whitespace nor `/`, or before a space that
   follows anything but whitespace), and the pieces are tokenized at once on 16 threads: the same tokens, about 50
   times faster. On `gb300` a 231K-token conversation that comes back gets its first token after 242 ms instead of
-  561, a 59K-token one after 163 instead of 234, and new prompts of 32K and 128K tokens 3% sooner.
+  561, a 59K-token one after 163 instead of 234, and new prompts of 32K and 128K tokens 3% sooner. Raw prompts
+  (`/v1/completions`) are cut the same way; there the text of special tokens stays special (none of them contains
+  or absorbs whitespace, and every cut lies next to a whitespace character) and the tokenizer's truncation applies
+  to the joined tokens: a cached 242K-token raw prompt answers after 92 ms instead of 427.
 - **The first token of a long prompt's answer without decoding the prompt.** The image's detokenizer, which turns
   generated tokens into text, primes its decode stream with the whole prompt, and its first step decodes all of it to
   find where the new text starts: 82 ms for a 231K-token prompt, before the first token of every such request reaches
@@ -431,7 +440,18 @@ kernels' tests give the same bits wherever the bound between GPU and Grace memor
   sends its whole history again, so the hashes of its earlier blocks are those its previous request already had: they
   are now taken over from it (only where the tokens they cover and the LoRA and cache salt all match, so they are the
   hashes vLLM would compute) and only the new blocks are hashed. On `gb300` a 231K-token conversation that comes back
-  gets its first token after 81 ms instead of 171, a 59K-token one after 143 instead of 166.
+  gets its first token after 81 ms instead of 171, a 59K-token one after 143 instead of 166. The previous request is
+  found among recent prompts by fingerprints of their beginnings (one every 4,096 tokens, each over everything before
+  it), so a conversation that comes back after many others, as with many agents at once, is found too (1.11 and 1.12
+  looked at the 8 latest long prompts only).
+- **No compiles in the middle of serving.** The prompt attention merges the pieces of a long context with a kernel
+  that is compiled for each split count. The image compiles it at start-up for 2 pieces only, so the first next turn
+  over a long context compiled its 128-piece version on the engine's thread: about half a second in which every
+  running request waited, after every start. It is now compiled at start-up for every split count a launch reaches,
+  and the prompt attention's compiled kernels are kept in the state directory (in a folder named by the image, the
+  driver, the GPU and the engine code), so a later start loads them: the first long return after a start answers
+  after 71-163 ms instead of 0.54-0.64 s, and `gb300` is ready after 181-255 s instead of 300-390 s
+  (`INK2_FA4_SPLITS`, `INK2_FA4_CACHE`).
 - **Short convolution and residual mix in one kernel (`rtx-fast`, `rtx`).** The image has a fused kernel for the
   short convolution and the following attention-residual mix, used only when the model is split over several GPUs.
   `rtx-fast` and `rtx` use it on one GPU too: two kernels per layer instead of four, 4-6% more decode steps per second
@@ -535,7 +555,22 @@ Checks run on this release (each profile with its defaults; `gb300` / `rtx` / `r
   (`tools/test_tokpar.py`); the server with and without it: the same texts, log-probabilities and prompt lengths for 26
   requests of 7K-231K tokens (`bench/resume_ttft.py`, `gb300`); raw prompts against the image's call: the same ids for
   180 prompts with special tokens' text under 8 request options (truncation to the context, `truncate_prompt_tokens`
-  on either side, no special tokens, offsets) at 4 piece sizes and from 8 threads at once;
+  on either side, no special tokens, offsets) at 4 piece sizes and from 8 threads at once; a 242K-token raw prompt
+  the same 242,462 tokens on 1.12's server and on this one;
+- the prefix fingerprints that find a returning conversation's previous request: vLLM's own hashes for 380 requests
+  of 14 conversations interleaved, some sharing a system prompt of 2.5K or 9K tokens, every return finding its own
+  previous request (`tools/test_hashreuse.py`);
+- the start-up compile and the kept kernels of the prompt attention: 0 kernels compiled while serving three 255K-token
+  conversations that come back behind 8 decoding requests, from an empty folder and from a filled one;
+- the second home's bookkeeping against the image's: the same blocks loaded and stored and the same state of both
+  caches after every step, in 5 cases on a CPU model of the server's cache groups; with
+  `KV_HOST_GB` no errors and no preemptions in the return tests, and the same tokens for a conversation from the
+  second home as from GPU memory;
+- 1.13's release checks in every profile: QA, API options, 16 x 30K-token prompts at once, raw prompts, returns, the
+  decode cells at 1 / 8 / 16 requests (the same code as 1.12: within the spread between starts); in `rtx-fast` also
+  everyday prompts, tool calls, request order (92/96 one stream, 173/192 four), short prompts beside 8 requests
+  (23/23), GSM8K (195/200), needles (7/7) and unrelated conversations; with the second home (`gb300` at 128 GiB,
+  `rtx-fast` at 160) QA, 16 x 30K at once and returns after eviction;
 - the coarse expert plans of long prompt chunks against the image's plans: prompt log-probabilities of 25K-, 30K-
   and 41K-token prompts and the greedy continuation of a 159K-token prompt identical in `gb300`;
 - the tie rule: greedy continuations of a 159K- and a 534K-token prompt identical with the expert set fixed and with
