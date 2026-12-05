@@ -82,6 +82,8 @@ MAX_ROWS = int(os.environ.get("INK2_DRAFT_W8_ROWS", "256"))
 CVT_MODE = os.environ.get("INK2_DRAFT_W8_CVT", "auto")         # auto | unpack | fp32 | plain
 CFG_FILE = os.environ.get("INK2_DRAFT_W8_CFG", "")
 PDL = os.environ.get("INK2_DRAFT_W8_PDL", "1") == "1"
+# the Triton kernel keeps to 32-row (mma.sync) tiles; 0 lets the table's 64- / 128-row tiles run (tests, benches)
+TC_SAFE = os.environ.get("INK2_DRAFT_W8_TC_SAFE", "1") == "1"
 # INK2_DRAFT_W8_ONLY: the weights converted, a comma list of qkv_proj, kv_proj_ctx, o_proj, gate_up_proj, down_proj,
 # head, fold (empty: all). The GPU sweep (12-05, second window, the faster of the two kernels) has int8 ahead of bf16
 # for qkv, gate_up, down, the head and the fold at every row class, o up to 64 rows, kv_proj_ctx at none: the others
@@ -626,7 +628,13 @@ def w8_linear(x, w8, bias=None, rows_per_group=0, out=None, _rot=0, _orig_linear
         with _ptxas(ptxas):
             return _G.launch(x, w8, bias, out, g, p, c, cvt, PDL, WS_ROWS, rot=_rot)
     assert _kind != "gluon", "INK2_DRAFT_W8: this call cannot take the Gluon kernel"
-    bm, bn, bk, split, warps, stages, swap, wspec = config(n, k, m)
+    # More than 32 rows: the 32-row class's tile over several row blocks. Triton's tensor-memory MMA path (64- and
+    # 128-row tiles, or swapped tiles of 64+ weight rows) gave wrong values in a few outputs of the gate_up product
+    # now and then (the MLP's widest weight, 64 and 128 rows), with or without PDL; its 32-row tiles never did. The
+    # Gluon kernel takes these calls by default; this path is the fallback (INK2_DRAFT_W8_GLUON=0 or a GPU without it).
+    bm, bn, bk, split, warps, stages, swap, wspec = config(n, k, min(m, 32) if TC_SAFE else m)
+    if TC_SAFE and ((swap and bn >= 64) or bm > 32):
+        bm, swap = min(bm, 32), 0
     if split > 1:
         p, c = _ws(x.device, n, k, split, -(-n // bn) * -(-m // bm))
         assert c.numel() >= -(-n // bn) * -(-m // bm)
