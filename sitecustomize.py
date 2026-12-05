@@ -208,6 +208,24 @@ if os.environ.get("INK2_KV_HOST") == "1":
             for name in ("get_num_new_matched_tokens", "update_state_after_alloc", "build_connector_meta",
                          "update_connector_output", "request_finished_all_groups"):
                 setattr(cls, name, _timed(getattr(cls, name), "connector." + name))
+            init = cls.__init__
+
+            def __init__(self, *args, **kwargs):
+                # (the KV cache's groups as the connector sees them, once, for CPU models of its bookkeeping)
+                init(self, *args, **kwargs)
+                try:
+                    groups = self.cpu_kv_cache_config.kv_cache_groups
+                    desc = "; ".join(
+                        f"{g}: {type(grp.kv_cache_spec).__name__} block {self.group_block_sizes[g]}"
+                        f"{' window ' + str(grp.kv_cache_spec.sliding_window) if hasattr(grp.kv_cache_spec, 'sliding_window') else ''}"
+                        f", {len(grp.layer_names)} layers, cacheable {g in self.prefix_cacheable_group_ids}, "
+                        f"stable {getattr(self.cpu_coordinator.single_type_managers[g], 'has_positionally_stable_blocks', '?')}"
+                        for g, grp in enumerate(groups))
+                    sys.stderr.write(f"INK2_KVH config: hash block {self.hash_block_size}, block {self.block_size}, "
+                                     f"{self.cpu_block_pool.num_gpu_blocks} host blocks; groups {desc}\n")
+                except Exception as e:  # noqa: BLE001
+                    sys.stderr.write(f"INK2_KVH config: not described ({e!r})\n")
+            cls.__init__ = __init__
 
     _after_import("vllm.v1.simple_kv_offload.manager", _kv_host_refresh)
 
