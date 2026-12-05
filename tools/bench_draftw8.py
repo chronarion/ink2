@@ -178,8 +178,10 @@ def gprecompile(cfgs, n, k, x, w8, bias):
     ws_p, ws_c = W._WS[DEV]
     out = torch.empty((x.shape[0], n), dtype=torch.bfloat16, device=DEV)
 
-    def one(cfg):
-        W._G.launch(x, w8, bias, out, cfg, ws_p, ws_c, cvt, W.PDL, W.WS_ROWS, warmup=True)
+    def one(cfg):           # (the arguments w8_linear passes: the output in place of an unused workspace)
+        split = cfg[2] > 1
+        W._G.launch(x, w8, bias, out, cfg, ws_p if split else out, ws_c if split else out, cvt, W.PDL, W.WS_ROWS,
+                    warmup=True)
     with W._ptxas(ptxas), cf.ThreadPoolExecutor(4) as ex:
         list(ex.map(one, cfgs))
 
